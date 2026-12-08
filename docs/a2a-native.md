@@ -3,7 +3,8 @@
 What it takes for tsukuyomi to be callable over the [Agent2Agent
 protocol](https://a2a-protocol.org), read off
 [a2a-serve](https://github.com/a2aproject/a2a-serve) — the Go server the A2A project ships —
-rather than invented here. Not a specification: the mapping, the pieces, the open question.
+and then re-cut after a conversation with cappy that moved the primitive from the message to
+the wake. Not a specification: the mapping, the pieces, the decisions, and what is still open.
 
 ## What a2a-serve is
 
@@ -15,57 +16,145 @@ Three layers, and the top one is not theirs.
 * **The agent is an executor.** One `Execute` per task returns a stream of events; the library
   turns it into task state and persists it. a2a-serve's executor runs an ACP harness, and its
   `Cancel` cancels that session and the calls the task made to other agents.
-* **Every surface is a messenger.** Telegram, Discord and email implement one trait:
-  `Run(ctx, in chan<- Inbound, report func(error))`, `Send`, `Edit`. An `Inbound` carries
-  `MessageID` (the dedup key), `Identity`, `Conv` (a chat or a thread), text, files, and a
-  `Prepare` that runs once the sender is allowed in — it downloads files and, on Discord,
-  starts a thread and **changes `Conv` to it**. The chat layer sends the message to the agent
-  and renders the returned stream back by editing a message.
+* **Every surface is a messenger.** Telegram, Discord and email implement one interface, five
+  methods:
+
+```go
+type Messenger interface {
+    Name() string
+    Caps() Caps
+    Run(ctx context.Context, in chan<- Inbound, report func(error)) error
+    Send(ctx context.Context, m Outbound) (Ref, error)
+    Edit(ctx context.Context, ref Ref, m Outbound) error
+}
+```
 
 A2A is the transport; chat is one more client of it, living inside the server. That inversion
 is the useful part.
 
+`Caps` is where a platform's surface lives: `Edit`, `Buttons`, `Threads`, `Typing`, `MaxText`,
+`Markdown`, `Stream`. Discord's affordances are capability flags, not A2A extensions, so a
+messenger that cannot edit posts again instead of the protocol growing a feature per platform.
+That is the trick worth copying.
+
+`Inbound` carries `Messenger`, `MessageID` (the dedup key, which becomes the A2A `messageId`),
+`Identity` (`discord:<user id>`), `Name`, `Conv` (a chat, a thread, the root of an email thread
+— the session key), `Direct`, `Text`, `Files`, `Action` (a button click), `Authentic`,
+`ReplyTo`, and a `Prepare` hook that runs only once the sender is allowed in: it downloads
+attachments and, on Discord, starts a thread and **moves `Conv` to it**. A stranger cannot
+make the server download a file. `Outbound` carries `Conv`, `Text`, `Files`, `Question`
+(rendered as buttons where the platform has them), `ReplyTo`, `Subject`, `Literal`. Identity
+pairing is there too, and we do not have it: `Linker`/`LinkHint` bind a chat account to an
+owner with a code, and an unknown sender gets the hint instead of being served.
+
+And the choice to be careful about: **a2a-serve turns every `Inbound` into a task.** Its agent
+always runs a coding run, and a coding run is a task. That is its model, not A2A's —
+`SendMessageResponse` contains either a `Task` or a bare `Message`, and a2a-serve's own
+renderer handles both (a `*a2a.Message` event is sent and ends the turn). Copying the
+every-message-a-task shape would make each Discord message a task, which is the mistake the
+next section exists to avoid.
+
+## The primitive is the wake
+
+A2A is one producer of candidate events among several. Discord, the OpenAI wire, timers,
+routines, child-ends and the NATS bus all produce events, and an event either **wakes** the
+agent or it does not. The store's `wake.reason` records the same choice from the other side —
+`mention`, `dm`, `message`, `relevant`, `steer`, `interaction`, `timer`, `child`, `bus`,
+`start` — and even `message` is a reason: a turn is run *because* a message arrived, not *as*
+the message. A wake points at what caused it: the entry, the timer that came due, or the child
+that ended.
+
+The event does not become a turn when it reaches the wire. It reaches the inbox first. For one
+that carries a message:
+
+1. the adapter writes it into the context log — text, files, caller, place and the platform's
+   `messageId` — whether or not anything will happen;
+2. the gate decides whether it is a wake: the adapter's cheap rules first, then a judge;
+3. only a wake becomes a turn, and the turn is a `message/send`.
+
+A message that arrives while a turn runs is written to the log at once; whether it becomes
+another wake is the gate's call, and the wake queue is where it waits.
+
+The decision: **gating lives below A2A, in the inbox.** The protocol cannot hold it. A2A is
+request/response — a `message/send` is answered with a `Message` or a `Task`, and there is no
+third reply that means "not now". Put the gate inside the protocol and every silence becomes a
+task in a state that means nothing, or a message that lies. Put it below, and silence is the
+absence of a call; "later" is an `Outbound` into a `Conv` the server already knows. No task, no
+continuation: the bot speaks when it has something to say.
+
+### A message is not a task
+
+An earlier draft of this note said task = run. That was the wrong cut, and it is the same trap
+as a2a-serve's every-message-a-task: a run is how a turn is computed, not a thing a caller
+holds.
+
+A chat message is a `Message` in the context it arrived in. Its `messageId` is the platform's,
+and it is the dedupe key: a retried send with the same id does not produce a second turn. The
+answer is a `Message` too — one exchange, however long the model takes. No task is created for
+a conversation.
+
+A task materialises only when the work outlives the exchange: it keeps running after the
+reply, it streams while nobody is waiting, or it waits for a person. In tsukuyomi the thing
+that already has a lifecycle, a cancel and an answer is the **child**, so the decision is:
+
+* `taskId` is a `child` row, not a `run`;
+* `tasks/get` reads the child's state, its brief and its result;
+* `tasks/cancel` stops the child, and under it the run stops at a step boundary;
+* the artifacts are the child's final answer;
+* status updates are the child's state changes.
+
+Cancel keeps the old constraint. `drive` takes no token and `Model::complete` cannot be
+aborted, so a stop is checked at each step boundary and lands after the current model call or
+tool batch, never inside one. What changes is who owns it: `tasks/cancel` stops the child, and
+the child's stop is what reaches the run.
+
+### The unread delta
+
+Because the log is written on arrival, a turn does not carry the conversation. It carries the
+unread delta — the entries added since the last turn the gate let through — as the parts of one
+`message/send`. What the model is shown stays a prompt-assembly question; the wire carries
+only what is new.
+
+That puts one requirement on the store: a message must be writable before a run exists.
+`entry.run` is already optional — "NONE for history carried in from before the run" — and an
+unheard message is the same shape. What `entry` does not have is the message's own identity:
+the platform `messageId` and its caller, which the dedupe and the log both need. One column
+each — the `messageId` keyed for the dedupe — is the first cut.
+
+### Who is owed an answer
+
+A person in a chat place is not owed one. The bot may read ten messages and say nothing; that
+is the ordinary case, not a failure. An agent caller is owed one: its `message/send` is a
+request that has to resolve. An agent's call enters the same inbox — the A2A endpoint is just
+another adapter — and the difference is what the caller is owed, not how the event is handled.
+
+So an agent-addressed event gets either a cheap inline `Message` at once, or a task that stays
+open until the work ends and can be cancelled. That asymmetry is the reason silence works in
+chat and cannot work on the wire — and it is why a task exists at all. Not because a message
+is work, but because a caller is waiting.
+
 ## The mapping
 
-| A2A | a2a-serve | tsukuyomi |
-| --- | --- | --- |
-| contextId | a row in `convs`: one messenger conversation → one context, a fresh `NewContextID()` when it has none | `conversation.key` — already exactly the string `RunStore::load`/`save` take, such as `discord:#147…` |
-| taskId | one task per message batch, keyed alone and grouped by context | one `run` row: one drive of the loop |
-| message | `a2a.Message{ID: messenger:messageID, ContextID}`, plus messenger metadata | an `entry`: role, rig's content parts verbatim |
-| task update | `TaskStatusUpdateEvent` for each state change while the executor streams | a loop event: model call entered or answered, tool batch run, done |
-| artifact | the agent's output, streamed in chunks and coalesced | the run's final messages |
-| tool call | invisible, except as an approval question | `ToolHost::execute`, one `tool_call` row per call |
-| cancel | `CancelTask` → the executor's `Cancel` → the session is canceled → the task is `canceled` | `Run::cancel` (written, unused) and `run.state = cancelled` |
-| input-required | a tool call that needs approval pauses the task | nothing: there are no approvals |
+| A2A | tsukuyomi |
+| --- | --- |
+| contextId | `conversation.key` — the string `RunStore::load`/`save` already take, such as `discord:#147…` |
+| message | an `entry` in that conversation, with its platform `messageId` and caller |
+| message/send | one turn: the unread delta, deduped by `messageId` |
+| a `Message` reply | the turn's answer, rendered into the `Conv` by the adapter |
+| taskId | a `child` row |
+| task status | `child.state` → `submitted`, `working`, `completed`, `failed`, `canceled` |
+| task history | the child's brief and its conversation's entries |
+| artifact | `child.result`, the child's final answer |
+| task update | a `child.state` change, streamed to a caller watching it |
+| cancel | stop the child; the run inside it stops at a step boundary |
+| tool call | `ToolHost::execute`, one `tool_call` row per call |
+| input-required | a child that waits for a person — not in the first pass |
+| push notification | an `Outbound` into a known `Conv`, not an A2A push |
 
-### context is the conversation, task is the run
-
-Keep them apart. A chat or a thread is a context; each message is a task in it. The only join is
-continuation: if the latest task in the context is `input-required`, the next message carries
-its `taskId` and answers it; otherwise it starts a new task in the same context. A second
-message while one is running waits in the conversation's queue — what tsukuyomi's wake queue
-already promises.
-
-So `contextId` = `conversation.key`, `taskId` = the `run` row, and `run.state` is the task
-state: `in_flight` → `working`, `done` → `completed`, `failed` → `failed`, `cancelled` →
-`canceled`. The schema already says it twice: `run.conversation`, and `entry.run` — an entry
-belongs to the run that produced or consumed it.
-
-### a task update is a loop event
-
-The gap. `Driver::drive` returns one `Outcome` when the run ends; an `AgentExecutor` returns a
-stream of events while it runs. A2A wants the stream — submitted, working, terminal — with the
-task's history readable in between. The smallest honest change is an observer on the driver
-that sees each step boundary (model call, tool batch, done) and can write nothing. Observations
-are not checkpoints: an observer that could reach the store would be a second way to break the
-boundary rule.
-
-### cancel is a stop at a boundary
-
-`CancelTask` ends the task `canceled` and stops the work. `Run::cancel` and
-`run.state = cancelled` already exist; nothing tells the driver to stop — `drive` takes no
-token, and `Model::complete` cannot be aborted. First pass: a token checked at each step
-boundary, so a cancel lands after the current model call or tool batch and never inside one.
+The storage branch already has both halves: `wake` and `child` in its orchestration model, and
+`conversation` and `entry` in the loop's. The protocol should read those, not grow a parallel
+task table. That the orchestration model predates this note is the best evidence the primitive
+is right.
 
 ## The transport
 
@@ -80,38 +169,25 @@ boundary, so a cancel lands after the current model call or tool batch and never
    `DefaultRequestHandler`, the `AgentExecutor` and `TaskStore` traits, JSON-RPC and REST
    bindings on axum, SSE. Do not hand-roll the wire format: the state machine, the error
    taxonomy and streaming are exactly what is easy to get subtly wrong.
-4. **The task store.** `TaskStore` is small — create, update, get, list, `begin_cancel`, a
-   `TaskVersion` hook the SDK does not read yet, a `page_size` to honour. a2a-serve keeps an
-   append-only event per task, folds it to the task, and snapshots so a read is one query.
-5. **Streaming is the executor's stream**: SSE on both bindings, and `SubscribeToTask` to
-   re-attach to a running task.
+4. **The task store is the `child` table.** `TaskStore` is small — create, update, get, list,
+   `begin_cancel`, a `TaskVersion` hook the SDK does not read yet, a `page_size`. A child
+   already has a state and a result, so there is no second event log to fold and no snapshot to
+   keep; the row is the task.
+5. **Streaming belongs to the child**: SSE on both bindings, and `SubscribeToTask` to re-attach
+   to a running one. A turn is one exchange and needs neither.
 
 ## What can be reused unchanged
 
 * **The driver's boundary rule.** A task-store write is not a run checkpoint; the typestate
   (`Run<Settled>`/`Run<Unsettled>`, `ToolBatch::settle`) stays as it is.
-* **The `RunStore` pair.** A task's status derives from the run, its history from the entries.
 * **The `ToolHost`.** JSON in, JSON out, out of process; A2A never needs to see it.
 * **The model boundary.** A2A is a transport; it does not know a provider.
+* **The child's rows.** Its conversation, brief and result already exist; the task view is a
+  read over them.
 
-One caveat: the store writes a conversation's messages only when a turn ends, and a run's
-prompt lives in the checkpoint, which is opaque on purpose. `GetTask` on a *working* task must
-show its history, so the write path has to record the prompt when the run starts — the schema's
-`entry`, which is an observation, not the resumption.
-
-## The open question: is a thread a context or a task?
-
-a2a-serve's answer is thread = context. `Prepare` starts a Discord thread and moves `Conv` to
-it; the thread then gets a fresh contextId, its own history, and each message is a task.
-
-tsukuyomi's `conversation.parent` — "a thread or side conversation continuing another" —
-suggests the other shape: a thread continues the parent's history, so the contextId names the
-channel, and `contextId` stops being a one-to-one name for a conversation key.
-
-My vote: thread = context for the first pass. The A2A view and the store agree one-to-one, and
-`parent` is left to the channel layer. It is also the hardest choice to reverse once clients
-read history by contextId, so make it deliberately rather than inherit it from the first
-Discord adapter.
+The first reading had a caveat here: the store wrote a conversation's messages only when a
+turn ended, so `GetTask` on a working task could not show its history. The arrival log removes
+it — the message is written when it comes, before any run exists.
 
 ## What not to implement in the first pass
 
@@ -122,7 +198,7 @@ Discord adapter.
   agents.**
 * **Pairing, sign-in and per-listener policies**: one token and an allowlist prove the design.
 * **Per-caller containers, workspaces and egress policy**: one process, one workspace.
-* **Artifact chunk streaming and coalescing**: one artifact per turn, its last chunk marked.
+* **Artifact chunk streaming and coalescing**: one artifact per child, its last chunk marked.
 * **gRPC and protobuf.**
 * **`ListTasks` beyond what the store needs**: `get` and `cancel` correct first.
 
@@ -143,10 +219,35 @@ checkpoint — but it is the closest implementation of the executor half, and wo
 before writing ours. It wraps rig's loop; the official SDK does not, which is the
 difference that decides it.
 
+## The open questions
+
+**Provenance.** A turn the judge decided on: whose is it — the person who spoke, or the bot's
+own judgement? It decides what identity the turn's `message/send` carries, and what a later
+reader of the log thinks happened. "The bot woke itself to this" is a different record from
+"cappy said this", and the log should not quietly say one when it means the other.
+
+**How long an agent request may stay open.** A child can run for twenty minutes; an HTTP
+request cannot. Either the task is created on arrival and the caller polls, or the connection
+holds for a bounded time and the wire answers it with a timeout. No answer yet, and the
+timeout is a number somebody will have to defend.
+
+**Is `Conv` the place or a session key?** The first draft voted thread = context, which makes
+`Conv` the place address. It breaks the moment a Discord thread and a DM are meant to be one
+session: `conversation.parent` exists for exactly that, and then two places share one context.
+Which one `Conv` names is not settled.
+
+**A mention in a place the bot was not invited to.** Being mentioned is a stronger signal than
+the judge's, but the gate is what decides a wake. Does a mention bypass the gate, or only raise
+the prior? And what does the adapter do when the place is one it cannot write to?
+
 ## The decisions worth arguing
 
 1. **Depend on `a2a-server-lf` rather than write the transport.**
-2. **Task = run, history = entries, prompt recorded at run start** — one record of the turn
-   instead of two, but the store changes before the transport is useful.
-3. **Thread = context**, which decides what `conversation.parent` is allowed to mean.
-4. **Cancel at a step boundary**, without growing a second cancellation path to hide it.
+2. **The wake is the primitive; the gate stays below the protocol, in the inbox.**
+3. **A chat message is a `Message` in its context, not a task. A task is a child.**
+4. **The log is written on arrival, and the send carries the unread delta**, deduped by
+   `messageId`.
+5. **"Later" is an unsolicited `Outbound`**, not a task continuation.
+6. **Cancel stops the child, and the run inside it stops at a step boundary.**
+
+Task = run, the first draft's second decision, is withdrawn; decision 3 replaces it.
