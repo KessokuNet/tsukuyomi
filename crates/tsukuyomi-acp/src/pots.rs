@@ -433,29 +433,37 @@ impl Events {
     }
 
     /// Take one whole event out of the buffer, if it holds one.
+    ///
+    /// A block with no `data:` is not an event — the channel opens every stream with
+    /// `retry: 3000`, which is a field for a browser's `EventSource` and nothing to read
+    /// here — so it is taken and the next block is looked at, in the same buffer. Returning
+    /// "nothing yet" with an event still in the buffer would wait for bytes that may never
+    /// come: the live channel sends its hello in the same chunk as its retry line.
     fn take_event(&mut self) -> Result<Option<Event>> {
-        let Some(end) = event_boundary(&self.buffer) else {
-            return Ok(None);
-        };
-        let block: Vec<u8> = self.buffer.drain(..end).collect();
-        // The blank line that ended the block, and any other line break before the next
-        // one: a line break is never content, so skipping all of them cannot eat an event.
-        let skip = self
-            .buffer
-            .iter()
-            .position(|byte| *byte != b'\r' && *byte != b'\n')
-            .unwrap_or(self.buffer.len());
-        self.buffer.drain(..skip);
-        let text = String::from_utf8_lossy(&block);
-        let Some(raw) = RawEvent::parse(&text) else {
-            // A block with no `data:` is a comment or a `retry:` line.
-            return Ok(None);
-        };
-        let event = raw.into_event()?;
-        if let Some(id) = event.id {
-            self.last_id = Some(id);
+        loop {
+            let Some(end) = event_boundary(&self.buffer) else {
+                return Ok(None);
+            };
+            let block: Vec<u8> = self.buffer.drain(..end).collect();
+            // The blank line that ended the block, and any other line break before the
+            // next one: a line break is never content, so skipping all of them cannot eat
+            // an event.
+            let skip = self
+                .buffer
+                .iter()
+                .position(|byte| *byte != b'\r' && *byte != b'\n')
+                .unwrap_or(self.buffer.len());
+            self.buffer.drain(..skip);
+            let text = String::from_utf8_lossy(&block);
+            let Some(raw) = RawEvent::parse(&text) else {
+                continue;
+            };
+            let event = raw.into_event()?;
+            if let Some(id) = event.id {
+                self.last_id = Some(id);
+            }
+            return Ok(Some(event));
         }
-        Ok(Some(event))
     }
 }
 
@@ -633,6 +641,25 @@ mod tests {
     fn a_block_without_data_is_not_an_event() {
         assert!(RawEvent::parse(": ping\n").is_none());
         assert!(RawEvent::parse("retry: 3000\n").is_none());
+    }
+
+    #[test]
+    fn a_retry_line_and_an_event_in_one_chunk_give_the_event() {
+        // What the live channel sends first: the retry line, a blank line, and the hello,
+        // in a single chunk. A reader that stops at "nothing yet" after the retry line
+        // waits forever for a second chunk that is already here.
+        let mut events = Events {
+            stream: Box::pin(futures_util::stream::empty()),
+            buffer: b"retry: 3000\n\nevent: hello\ndata: {\"type\":\"hello\",\"at\":7}\n\n".to_vec(),
+            last_id: None,
+        };
+        let event = events
+            .take_event()
+            .expect("a parse")
+            .expect("the hello after the retry line");
+        assert_eq!(event.at, 7);
+        assert!(matches!(event.frame, Frame::Hello { .. }));
+        assert!(events.buffer.is_empty());
     }
 
     #[test]

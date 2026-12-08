@@ -33,7 +33,7 @@
 //! become `tsukuyomi-foo`); `--room` pins one explicitly, and is the escape hatch when
 //! that matters.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
