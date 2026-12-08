@@ -16,6 +16,8 @@ tsukuyomi-toolhost = { path = "crates/tsukuyomi-toolhost", version = "0.1.0" }
 tsukuyomi-codemode = { path = "crates/tsukuyomi-codemode", version = "0.1.0" }
 
 rig-agent = "0.47.2"
+# The official SurrealDB client: 4.x, because the server is 4.0.1.
+surrealdb = "4.0.2"
 rig-core = { version = "0.47.2", features = ["reqwest"] }
 
 async-trait = "0.1.83"
