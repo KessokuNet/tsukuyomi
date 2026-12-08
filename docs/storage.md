@@ -343,8 +343,12 @@ Server `surrealdb-4.0.1` (the fleet's), namespace `tsukuyomi` created for this w
   the same body did not exist afterwards), which is what makes "the DDL ran" and "the ledger
   row exists" one fact.
 * The two uniqueness rules above fired when they should and did not fire when they should not.
-* `EXPLAIN` on the twelve queries listed: index scans, a `FullTextScan`, a `KnnTopK` for the
-  KNN operator, and a `Filter → Sort` for the shape `rig-surrealdb` runs (the finding).
+* `EXPLAIN` on the queries whose plan was worth checking — the run in flight (`run_open`), the
+  transcript (`entry_conversation_seq`), the wake queue (`wake_state_at`), fulltext
+  (`memory_text_ft`), spans by trace (`span_trace`), embeddings by kind
+  (`embedding_kind_at`), the KNN operator (`KnnTopK`) and the shape `rig-surrealdb` runs
+  (`Filter → Sort`, the finding). The rest are plain equality or range scans on the same
+  pattern; they return the right rows, and their plans were not individually inspected.
 * A full fixture episode (conversation, run, step, entries, tool call, wake, child, timer,
   routines, trace, spans, memory, artifact, embedding) inserted and exported, twice, in a
   scratch database that was then removed.
