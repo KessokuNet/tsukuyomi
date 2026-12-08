@@ -341,3 +341,62 @@ async fn a_cancelled_call_answers_aborted_and_stops_its_command() {
     server.abort();
     clean(&directory, &socket);
 }
+
+#[tokio::test]
+async fn a_stdio_client_that_closes_its_input_still_gets_its_answers() {
+    use std::process::Stdio;
+    use tokio::process::Command;
+
+    let directory = scratch("half-close");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_tsukuyomi-toolserver"))
+        .args(["--stdio", "--host", "stdio-host"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("the server starts");
+    let mut stdin = child.stdin.take().expect("a stdin");
+    let stdout = child.stdout.take().expect("a stdout");
+    let mut lines = BufReader::new(stdout).lines();
+
+    // Everything the client has to say, in one go, then the end of its input: this is what
+    // `ssh <host> tsukuyomi-toolserver --stdio` looks like from behind a pipe.
+    stdin
+        .write_all(
+            format!(
+                "{}\n{}\n",
+                json!({"type": "hello", "protocol": 1, "cwd": directory.display().to_string()}),
+                json!({
+                    "type": "call",
+                    "id": 11,
+                    "method": "tool.call",
+                    "args": {"name": "bash", "arguments": {"command": "echo answered"}},
+                }),
+            )
+            .as_bytes(),
+        )
+        .await
+        .expect("a hello and a call");
+    drop(stdin);
+
+    let mut welcome = false;
+    let result = loop {
+        let Some(line) = lines.next_line().await.expect("a read") else {
+            panic!("the server closed before answering");
+        };
+        let frame: Value = serde_json::from_str(&line).expect("json");
+        match frame["type"].as_str() {
+            Some("welcome") => welcome = true,
+            Some("event") => {}
+            Some("result") => break frame,
+            other => panic!("a frame this test does not take: {other:?}"),
+        }
+    };
+    assert!(welcome, "the client was greeted");
+    assert_eq!(result["id"], 11);
+    assert_eq!(result["value"]["output"], "answered\n");
+
+    let _ = tokio::time::timeout(TIMEOUT, child.wait()).await;
+    clean(&directory, &directory.join("unused.sock"));
+}

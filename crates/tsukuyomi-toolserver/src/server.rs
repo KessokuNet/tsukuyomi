@@ -50,6 +50,23 @@ pub const COMMANDS: [&str; 2] = ["tool.list", "tool.call"];
 /// How long a cancelled connection's calls have to answer before they are left behind.
 const DRAIN: Duration = Duration::from_secs(5);
 
+/// How long a `--stdio` client's calls may still take after it closed its input.
+///
+/// A client on stdin and stdout closes stdin when it has said everything it has to say and
+/// then waits for the answers — `ssh <host> tsukuyomi-toolserver --stdio` behind a pipe does
+/// exactly that — so the calls already accepted are finished rather than thrown away. A
+/// socket client that hangs up is gone, and its calls are cancelled at once.
+const HALF_CLOSE: Duration = Duration::from_secs(60);
+
+/// What the end of a client's input means.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HalfClose {
+    /// The client is gone: stop its calls.
+    Cancel,
+    /// The client stopped writing and is waiting to be answered: finish them.
+    Finish,
+}
+
 /// One tool server: the name it answers to and the tools it serves.
 ///
 /// Cheap to clone (an `Arc` inside): one clone per connection.
@@ -146,15 +163,31 @@ impl Server {
         }
     }
 
-    /// Serve one client on stdin and stdout, until it hangs up.
+    /// Serve one client on stdin and stdout, until it stops writing and its calls are done.
     pub async fn serve_stdio(self) -> std::io::Result<()> {
         let stdin = tokio::io::stdin();
         let stdout = tokio::io::stdout();
-        self.serve_stream(stdin, stdout).await
+        self.serve_half_close(stdin, stdout, HalfClose::Finish)
+            .await
     }
 
     /// Serve one client on a pair of streams: what both transports do once they have one.
     pub async fn serve_stream<R, W>(self, reader: R, writer: W) -> std::io::Result<()>
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
+        self.serve_half_close(reader, writer, HalfClose::Cancel)
+            .await
+    }
+
+    /// The one connection loop, told what the end of the client's input means.
+    async fn serve_half_close<R, W>(
+        self,
+        reader: R,
+        writer: W,
+        half_close: HalfClose,
+    ) -> std::io::Result<()>
     where
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
@@ -240,6 +273,13 @@ impl Server {
             }
         }
 
+        // A client that hung up is gone; one that stopped writing is waiting for answers.
+        if half_close == HalfClose::Finish {
+            let deadline = tokio::time::Instant::now() + HALF_CLOSE;
+            while !in_flight.lock().await.is_empty() && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
         for (_, cancel) in in_flight.lock().await.drain() {
             let _ = cancel.send(());
         }
@@ -356,7 +396,6 @@ impl Server {
         };
         drop(events);
         let _ = forward.await;
-        in_flight.lock().await.remove(&id);
 
         let frame = match outcome {
             Ok(value) => Frame::Result {
@@ -379,6 +418,7 @@ impl Server {
             },
         };
         let _ = frames.send(frame);
+        in_flight.lock().await.remove(&id);
     }
 
     /// The method table.
