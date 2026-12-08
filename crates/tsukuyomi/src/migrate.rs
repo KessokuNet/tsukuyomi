@@ -37,6 +37,7 @@ use sha2::{Digest, Sha256};
 use tsukuyomi_store::{SurrealConfig, SurrealRunStore};
 
 /// One migration file, embedded in the binary.
+#[derive(Debug)]
 pub struct Migration {
     /// The file's name without `.surql`, which is also its ledger key.
     pub name: &'static str,

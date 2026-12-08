@@ -2443,6 +2443,7 @@ dependencies = [
  "rig-agent",
  "rig-core",
  "serde_json",
+ "sha2",
  "tokio",
  "tsukuyomi-codemode",
  "tsukuyomi-core",
