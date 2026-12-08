@@ -405,12 +405,6 @@ impl Subscription for RoomSubscription {
     }
 }
 
-/// The places a checkout can be read at, for `check`'s report: what a directory would be
-/// called under each prefix, which is the one question that is confusing when it is wrong.
-pub fn room_preview(prefix: &str, cwd: &Path) -> (String, PathBuf) {
-    (room_for(prefix, cwd), cwd.to_path_buf())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

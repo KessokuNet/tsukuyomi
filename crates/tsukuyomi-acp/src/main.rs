@@ -48,7 +48,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use tsukuyomi_acp::pots::{DEFAULT_BASE, Pots};
+use tsukuyomi_acp::pots::{DEFAULT_BASE, Frame, Pots};
 use tsukuyomi_acp::sessions::{DEFAULT_PREFIX, Session, WebSessions, session_for};
 use tsukuyomi_acp::tools;
 use tsukuyomi_acp::{Server, ServerConfig};
@@ -183,6 +183,37 @@ async fn check(arguments: &Arguments, pots: &Pots) -> Result<()> {
                 Err(error) => {
                     failures += 1;
                     println!("place: FAILED: {error:#}");
+                }
+            }
+            // The stream is the half of the API a prompt depends on and the half a health
+            // check cannot see: open it, read the hello, and close it again.
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                async {
+                    let mut events = pots.stream(session.room(), None).await?;
+                    events.next().await
+                },
+            )
+            .await
+            {
+                Ok(Ok(Some(event))) => match event.frame {
+                    Frame::Hello { working, newest, .. } => println!(
+                        "stream: hello, the bot is {} (newest frame {newest})",
+                        if working { "working here" } else { "idle" }
+                    ),
+                    other => println!("stream: opened, first frame {other:?}"),
+                },
+                Ok(Ok(None)) => {
+                    failures += 1;
+                    println!("stream: closed before its hello");
+                }
+                Ok(Err(error)) => {
+                    failures += 1;
+                    println!("stream: FAILED: {error:#}");
+                }
+                Err(_) => {
+                    failures += 1;
+                    println!("stream: no hello within 5 seconds");
                 }
             }
         }
