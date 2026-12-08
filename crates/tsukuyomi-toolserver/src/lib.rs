@@ -35,6 +35,14 @@
 //! `read`, `write`, `edit`, `grep`, `find`, `bash`. [`tools`] says per tool where this
 //! server is faithful to the TypeScript originals and where it deliberately differs.
 //!
+//! # pots' environment surface
+//!
+//! A pots bot whose runtime lives somewhere other than its files asks its host to be its
+//! `ExecutionEnv`: run this command, read this file, watch this directory. Those calls are
+//! [`env`] — pots' own `env-rpc` methods, argument for argument, so `settings.toolHosts`
+//! can point a bot at this server and `use kikuri` works with no pots change. `welcome`
+//! lists them beside `tool.list` and `tool.call`.
+//!
 //! # This host's own MCP servers
 //!
 //! The config carries an `mcp` list of servers that belong to *this* machine — a child
@@ -47,10 +55,13 @@
 #![forbid(unsafe_code)]
 
 pub mod config;
+pub mod decode;
+pub mod env;
 pub mod mcp;
 pub mod server;
 pub mod tools;
 
 pub use config::Config;
-pub use server::{COMMANDS, HANDSHAKE_TIMEOUT, Server};
+pub use env::Env;
+pub use server::{HANDSHAKE_TIMEOUT, Server, TOOL_COMMANDS, commands};
 pub use tools::{Registry, Session, ToolError};

@@ -278,7 +278,6 @@ async fn a_stdio_client_round_trips_without_a_socket() {
 
     drop(stdin);
     let _ = tokio::time::timeout(TIMEOUT, child.wait()).await;
-
 }
 
 #[tokio::test]
@@ -404,5 +403,36 @@ async fn a_stdio_client_that_closes_its_input_still_gets_its_answers() {
     assert_eq!(result["value"]["output"], "answered\n");
 
     let _ = tokio::time::timeout(TIMEOUT, child.wait()).await;
+}
 
+#[tokio::test]
+async fn the_greeting_lists_pots_environment_methods_beside_the_tools() {
+    let directory = scratch("commands");
+    let socket = directory.join("tools.sock");
+    let server = serve(&socket, "test-host").await;
+
+    let connection = Connection::connect(&socket, Hello::default())
+        .await
+        .expect("the host greets");
+    let commands = &connection.welcome().commands;
+    for method in [
+        "tool.list",
+        "tool.call",
+        "exec",
+        "readTextFile",
+        "listDir",
+        "watch",
+    ] {
+        assert!(
+            commands.iter().any(|command| command == method),
+            "welcome lists {method}: {commands:?}"
+        );
+    }
+    assert!(
+        commands.len() >= 32,
+        "the two tool methods and pots' thirty: {commands:?}"
+    );
+
+    drop(connection);
+    server.abort();
 }

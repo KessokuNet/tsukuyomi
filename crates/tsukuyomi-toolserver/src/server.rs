@@ -41,11 +41,18 @@ use crate::tools::{EventSender, Registry, Session, ToolError};
 /// How long the greeting may take before the connection is taken for broken.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The methods this host serves, as `welcome` lists them.
-///
-/// `exec` and the rest of pots' environment surface are not here yet: this host serves the
-/// agent's *tools*, and pots' own host still serves its execution environment.
-pub const COMMANDS: [&str; 2] = ["tool.list", "tool.call"];
+/// The methods this host serves besides pots' environment surface, as `welcome` lists them.
+pub const TOOL_COMMANDS: [&str; 2] = ["tool.list", "tool.call"];
+
+/// Everything `welcome` lists: the tool methods and the environment methods pots' own host
+/// serves, so a client that is greeted knows both halves are here.
+pub fn commands() -> Vec<String> {
+    TOOL_COMMANDS
+        .iter()
+        .chain(crate::env::METHODS.iter())
+        .map(|name| name.to_string())
+        .collect()
+}
 
 /// How long a cancelled connection's calls have to answer before they are left behind.
 const DRAIN: Duration = Duration::from_secs(5);
@@ -167,7 +174,8 @@ impl Server {
     pub async fn serve_stdio(self) -> std::io::Result<()> {
         let stdin = tokio::io::stdin();
         let stdout = tokio::io::stdout();
-        self.serve_half_close(stdin, stdout, HalfClose::Finish).await
+        self.serve_half_close(stdin, stdout, HalfClose::Finish)
+            .await
     }
 
     /// Serve one client on a pair of streams: what both transports do once they have one.
@@ -176,7 +184,8 @@ impl Server {
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
     {
-        self.serve_half_close(reader, writer, HalfClose::Cancel).await
+        self.serve_half_close(reader, writer, HalfClose::Cancel)
+            .await
     }
 
     /// The one connection loop, told what the end of the client's input means.
@@ -206,12 +215,13 @@ impl Server {
         });
 
         let mut lines = BufReader::new(reader).lines();
-        let Some(session) = self.greet(&mut lines, &frames).await? else {
+        let Some((session, env)) = self.greet(&mut lines, &frames).await? else {
             drop(frames);
             let _ = tokio::time::timeout(DRAIN, writer_task).await;
             return Ok(());
         };
         let session = Arc::new(session);
+        let env = Arc::new(env);
 
         // One cancel sender per call in flight: `cancel` fires it, the call's task races it
         // against the tool, and the connection end fires them all.
@@ -249,6 +259,7 @@ impl Server {
                         method,
                         args,
                         session: Arc::clone(&session),
+                        env: Arc::clone(&env),
                         frames: frames.clone(),
                         in_flight: Arc::clone(&in_flight),
                     };
@@ -293,7 +304,7 @@ impl Server {
         &self,
         lines: &mut tokio::io::Lines<BufReader<R>>,
         frames: &mpsc::UnboundedSender<Frame>,
-    ) -> std::io::Result<Option<Session>>
+    ) -> std::io::Result<Option<(Session, crate::env::Env)>>
     where
         R: AsyncRead + Unpin,
     {
@@ -351,15 +362,20 @@ impl Server {
         session.shell_env = shell_env.unwrap_or_default();
         session.bot = bot;
 
+        let env = crate::env::Env::new(
+            session.cwd.clone(),
+            session.shell_env.clone(),
+            frames.clone(),
+        );
         let _ = frames.send(Frame::Welcome {
             protocol: PROTOCOL,
             uid: current_uid(),
             pots: self.shared.version.clone(),
-            commands: COMMANDS.iter().map(|name| name.to_string()).collect(),
+            commands: commands(),
             host_name: Some(self.shared.host_name.clone()),
             tools: self.shared.registry.definitions(),
         });
-        Ok(Some(session))
+        Ok(Some((session, env)))
     }
 
     /// One call: dispatch it, answer it, and keep the connection's book in order.
@@ -369,6 +385,7 @@ impl Server {
             method,
             args,
             session,
+            env,
             frames,
             in_flight,
         } = call;
@@ -389,7 +406,7 @@ impl Server {
         });
 
         let outcome = tokio::select! {
-            outcome = self.dispatch(&method, args, &session, Some(&events)) => outcome,
+            outcome = self.dispatch(id, &method, args, &session, &env, Some(&events)) => outcome,
             _ = cancel => Err(ToolError::execution("aborted", "the call was cancelled")),
         };
         drop(events);
@@ -411,7 +428,7 @@ impl Server {
                     code: error.code,
                     message: error.message,
                     path: error.path,
-                    spill_path: None,
+                    spill_path: error.spill_path,
                 }),
             },
         };
@@ -422,9 +439,11 @@ impl Server {
     /// The method table.
     async fn dispatch(
         &self,
+        id: u64,
         method: &str,
         args: Option<Value>,
         session: &Session,
+        env: &crate::env::Env,
         events: Option<&EventSender>,
     ) -> Result<Value, ToolError> {
         match method {
@@ -445,6 +464,12 @@ impl Server {
                     .call(name, &arguments, session, events)
                     .await
             }
+            // pots' environment surface: a runtime in a container, or on another machine,
+            // asks the host to be its `ExecutionEnv`.
+            other if crate::env::METHODS.contains(&other) => {
+                let args = args.unwrap_or_else(|| json!({}));
+                env.call(id, other, &args, events).await
+            }
             other => Err(ToolError::protocol(format!("no such method: {other}"))),
         }
     }
@@ -456,6 +481,7 @@ struct Call {
     method: String,
     args: Option<Value>,
     session: Arc<Session>,
+    env: Arc<crate::env::Env>,
     frames: mpsc::UnboundedSender<Frame>,
     in_flight: Arc<Mutex<HashMap<u64, oneshot::Sender<()>>>>,
 }

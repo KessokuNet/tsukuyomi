@@ -139,6 +139,8 @@ pub struct ToolError {
     pub message: String,
     /// The file it was about, when it was about one.
     pub path: Option<String>,
+    /// Where a command's complete output went, for a failure that carries one.
+    pub spill_path: Option<String>,
 }
 
 impl ToolError {
@@ -149,6 +151,7 @@ impl ToolError {
             code: code.into(),
             message: message.into(),
             path: None,
+            spill_path: None,
         }
     }
 
@@ -171,6 +174,7 @@ impl ToolError {
             code: code.into(),
             message: message.into(),
             path: None,
+            spill_path: None,
         }
     }
 
@@ -181,7 +185,14 @@ impl ToolError {
             code: "protocol".to_string(),
             message: message.into(),
             path: None,
+            spill_path: None,
         }
+    }
+
+    /// The same failure, carrying where a command's complete output went.
+    pub fn with_spill(mut self, spill_path: Option<String>) -> Self {
+        self.spill_path = spill_path;
+        self
     }
 }
 
@@ -201,7 +212,8 @@ impl<'a> Args<'a> {
         Self { value }
     }
 
-    fn get(&self, key: &str) -> Option<&'a Value> {
+    /// One raw argument, when it is there and not null.
+    pub fn get(&self, key: &str) -> Option<&'a Value> {
         self.value.get(key).filter(|value| !value.is_null())
     }
 

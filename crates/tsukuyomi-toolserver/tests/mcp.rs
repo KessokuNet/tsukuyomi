@@ -76,17 +76,20 @@ fn scratch(name: &str) -> Scratch {
     Scratch(directory)
 }
 
-fn fake() -> McpServerConfig {
-    let directory = scratch("fake");
+/// The fake server's config, and the directory it lives in: the directory has to outlive the
+/// child that runs the script in it, so it is returned with the config.
+fn fake(name: &str) -> (Scratch, McpServerConfig) {
+    let directory = scratch(name);
     let script = directory.join("server.py");
     std::fs::write(&script, FAKE_SERVER).expect("a server");
-    McpServerConfig {
+    let config = McpServerConfig {
         name: "fake".to_string(),
         command: Some("python3".to_string()),
         args: vec![script.display().to_string()],
         env: BTreeMap::new(),
         url: None,
-    }
+    };
+    (directory, config)
 }
 
 #[tokio::test]
@@ -100,7 +103,8 @@ async fn an_mcp_child_is_started_and_its_tools_proxied() {
         return;
     }
 
-    let host = Arc::new(McpHost::connect(&[fake()]).await);
+    let (_directory, config) = fake("fake");
+    let host = Arc::new(McpHost::connect(&[config]).await);
     let registry = Registry::builtin().with_mcp(Arc::clone(&host));
 
     let tools = registry.definitions();
@@ -180,9 +184,10 @@ async fn the_greeting_carries_the_mcp_tools_too() {
         return;
     }
 
-    let directory = scratch("greeting");
-    let socket = directory.join("tools.sock");
-    let host = Arc::new(McpHost::connect(&[fake()]).await);
+    let socket_dir = scratch("greeting-socket");
+    let socket = socket_dir.join("tools.sock");
+    let (_directory, config) = fake("greeting");
+    let host = Arc::new(McpHost::connect(&[config]).await);
     let server = Server::new("test-host").with_registry(Registry::builtin().with_mcp(host));
     let serving = socket.clone();
     let task = tokio::spawn(async move {
