@@ -1,0 +1,128 @@
+//! The boundary rule, as behaviour rather than prose.
+//!
+//! Two things are worth proving about it:
+//!
+//! * a checkpoint written after a tool batch, loaded again, wants a **model** call — rig
+//!   re-emits an open `CallTools`, and the whole point of `settle` is that it cannot be
+//!   open;
+//! * a batch with a call unanswered has no way to become a checkpoint.
+
+use async_trait::async_trait;
+use rig_core::completion::CompletionRequest;
+use tsukuyomi_core::model::has_tool_result;
+use tsukuyomi_core::{
+    Checkpoint, Driver, Error, FileRunStore, Model, ModelReply, Run, RunConfig, RunSpec, RunStore,
+    Step, Stop, ToolDef, ToolHost,
+};
+
+const CONVERSATION: &str = "boundary";
+
+/// Calls `say` twice on its first turn, then answers once it is answered.
+struct CallsTwice;
+
+#[async_trait]
+impl Model for CallsTwice {
+    async fn complete(&self, request: CompletionRequest) -> tsukuyomi_core::Result<ModelReply> {
+        if has_tool_result(&request) {
+            return Ok(ModelReply::text("answered"));
+        }
+        ModelReply::tool_calls(vec![
+            ("call-a", "say", serde_json::json!({ "text": "first" })),
+            ("call-b", "say", serde_json::json!({ "text": "second" })),
+        ])
+    }
+}
+
+struct Say;
+
+#[async_trait]
+impl ToolHost for Say {
+    async fn definitions(&self) -> tsukuyomi_core::Result<Vec<ToolDef>> {
+        Ok(vec![ToolDef::new("say", "say it", serde_json::json!({}))])
+    }
+
+    async fn execute(
+        &self,
+        _name: &str,
+        _arguments: &serde_json::Value,
+    ) -> tsukuyomi_core::Result<serde_json::Value> {
+        Ok(serde_json::json!({ "ok": true }))
+    }
+}
+
+fn config() -> RunConfig {
+    RunConfig::new(RunSpec::default())
+        .with_tools(&[ToolDef::new("say", "say it", serde_json::json!({}))])
+        .expect("a tool list")
+}
+
+#[tokio::test]
+async fn a_checkpoint_after_tools_wants_a_model_call_not_the_tools_again() {
+    let store = FileRunStore::new(
+        std::env::temp_dir().join(format!("tsukuyomi-boundary-{}", std::process::id())),
+    );
+
+    let driver = Driver::new(&CallsTwice, &Say, &store);
+    driver
+        .drive(CONVERSATION, &config(), "go", Stop::AfterFirstToolBatch)
+        .await
+        .expect("the half turn");
+
+    let checkpoint = store
+        .load(CONVERSATION)
+        .await
+        .expect("a read")
+        .run
+        .expect("a checkpoint is on disk");
+    assert_eq!(checkpoint.turn(), 1, "one model call behind it");
+    assert!(!checkpoint.is_done());
+
+    // The property: a resumed run's next step is asking the model, never running the batch
+    // it already ran. rig re-emits an *open* step; `settle` closed it.
+    let mut run = checkpoint.into_unsettled();
+    match run.step(&config()).expect("a step") {
+        Step::Model { .. } => {}
+        Step::Tools(_) => panic!("a settled run must not ask for its tools again"),
+        Step::Done(_) => panic!("the run is not done"),
+    }
+}
+
+#[tokio::test]
+async fn a_batch_with_a_call_unanswered_cannot_be_settled() {
+    let mut run = Run::start("go")
+        .with_history(std::iter::empty())
+        .into_unsettled();
+
+    // Ask the model; the stub answers with two calls.
+    let Step::Model { request, .. } = run.step(&config()).expect("a model step") else {
+        panic!("a fresh run asks the model first");
+    };
+    let reply = CallsTwice.complete(*request).await.expect("an answer");
+    run.accept(reply).expect("the turn is accepted");
+
+    let Step::Tools(mut batch) = run.step(&config()).expect("a tool step") else {
+        panic!("a turn with two calls asks for tools next");
+    };
+    assert_eq!(batch.open().len(), 2);
+
+    batch
+        .answer(0, serde_json::json!({"ok": true}))
+        .expect("answer the first");
+    // The second call is still open — and one open call is a side effect that has not
+    // happened yet, so there is no checkpoint to be had.
+    match batch.settle(run) {
+        Err(Error::OpenToolCall { index }) => assert_eq!(index, 1),
+        Err(other) => panic!("wrong error: {other}"),
+        Ok(_) => panic!("a batch with an open call must not settle"),
+    }
+}
+
+#[tokio::test]
+async fn a_checkpoint_survives_being_written_and_read() {
+    let run = Run::start("hello");
+    let checkpoint = run.checkpoint();
+    let json = checkpoint.to_json().expect("a checkpoint serializes");
+    let read = Checkpoint::from_json(&json).expect("and reads back");
+    assert_eq!(read.turn(), 0);
+    assert!(!read.is_done());
+}

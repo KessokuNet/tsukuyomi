@@ -1,0 +1,139 @@
+//! A [`ToolHost`] whose tools are served over the socket.
+//!
+//! # What is pots's and what is ours
+//!
+//! The framing, the token beside the socket and the `hello`/`welcome` handshake are pots's
+//! (`src/core/env-rpc.ts` and `src/agent/tool-host.ts` in the gateway), and the client here
+//! speaks them unchanged.
+//!
+//! The two *methods* this host calls are not pots's yet: the live host serves the
+//! execution environment — `exec`, `readTextFile`, `writeFile`, `listDir`, `watch`, … —
+//! and has no "list the agent's tools" or "run the agent's tool" method. Those arrived on
+//! the gateway after the socket was written, and are still moving. So `tool.list` and
+//! `tool.call` are this crate's convention over pots's framing, named in
+//! [`Methods`] so a host that picks other names can be reached without a recompile, and
+//! the day the host grows a real tool surface the default names change in one line.
+//!
+//! ```text
+//! → {"type":"hello","protocol":1,"token":"…","bot":"kaguya"}
+//! ← {"type":"welcome","protocol":1,"uid":700,"pots":"…","commands":["exec","tool.list","tool.call"]}
+//! → {"type":"call","id":1,"method":"tool.list"}
+//! ← {"type":"result","id":1,"ok":true,"value":[{"name":"bash","description":"…","parameters":{}}]}
+//! → {"type":"call","id":2,"method":"tool.call","args":{"name":"bash","arguments":{"command":"ls"}}}
+//! ← {"type":"result","id":2,"ok":true,"value":{"stdout":"…"}}
+//! ```
+
+use std::time::Duration;
+
+use async_trait::async_trait;
+use tokio::sync::Mutex;
+use tsukuyomi_core::{Error as CoreError, Result as CoreResult, ToolDef, ToolHost};
+
+use crate::client::{Connection, Hello};
+use crate::error::Error;
+
+/// How long one tool call may take before the client gives up waiting.
+///
+/// Generous on purpose: a `bash` call that builds something is a legitimate tool call, and
+/// a caller that needs a shorter deadline should say so per host rather than be surprised.
+pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// The two methods a tsukuyomi tool host answers. See the [module docs](self) for why they
+/// are not pots's yet.
+#[derive(Debug, Clone)]
+pub struct Methods {
+    /// The method that lists tool definitions.
+    pub list: String,
+    /// The method that runs one.
+    pub call: String,
+}
+
+impl Default for Methods {
+    fn default() -> Self {
+        Self {
+            list: "tool.list".to_string(),
+            call: "tool.call".to_string(),
+        }
+    }
+}
+
+/// A tool host reached over its socket.
+pub struct SocketToolHost {
+    connection: Mutex<Connection>,
+    methods: Methods,
+    call_timeout: Duration,
+    /// The definitions the host gave, asked for once: a run advertises the same tools for
+    /// every turn it takes.
+    definitions: Mutex<Option<Vec<ToolDef>>>,
+}
+
+impl SocketToolHost {
+    /// A host on an open connection.
+    pub fn new(connection: Connection) -> Self {
+        Self {
+            connection: Mutex::new(connection),
+            methods: Methods::default(),
+            call_timeout: DEFAULT_CALL_TIMEOUT,
+            definitions: Mutex::new(None),
+        }
+    }
+
+    /// Connect to the socket at `socket` and greet it; see [`Connection::connect`].
+    pub async fn connect(socket: impl AsRef<std::path::Path>, hello: Hello) -> Result<Self, Error> {
+        Ok(Self::new(Connection::connect(socket, hello).await?))
+    }
+
+    /// Use other method names than [`Methods::default`].
+    pub fn with_methods(mut self, methods: Methods) -> Self {
+        self.methods = methods;
+        self
+    }
+
+    /// Wait this long for one call instead of [`DEFAULT_CALL_TIMEOUT`].
+    pub fn with_call_timeout(mut self, timeout: Duration) -> Self {
+        self.call_timeout = timeout;
+        self
+    }
+}
+
+#[async_trait]
+impl ToolHost for SocketToolHost {
+    async fn definitions(&self) -> CoreResult<Vec<ToolDef>> {
+        let mut cached = self.definitions.lock().await;
+        if let Some(definitions) = cached.as_ref() {
+            return Ok(definitions.clone());
+        }
+        let value = self
+            .connection
+            .lock()
+            .await
+            .call(&self.methods.list, None, self.call_timeout)
+            .await
+            .map_err(tool_host_error)?;
+        let definitions: Vec<ToolDef> = serde_json::from_value(value).map_err(|error| {
+            CoreError::Tool(format!(
+                "the host's tool list is not tool definitions: {error}"
+            ))
+        })?;
+        *cached = Some(definitions.clone());
+        Ok(definitions)
+    }
+
+    async fn execute(
+        &self,
+        name: &str,
+        arguments: &serde_json::Value,
+    ) -> CoreResult<serde_json::Value> {
+        let args = serde_json::json!({ "name": name, "arguments": arguments });
+        self.connection
+            .lock()
+            .await
+            .call(&self.methods.call, Some(args), self.call_timeout)
+            .await
+            .map_err(tool_host_error)
+    }
+}
+
+fn tool_host_error(error: Error) -> CoreError {
+    CoreError::Tool(error.to_string())
+}

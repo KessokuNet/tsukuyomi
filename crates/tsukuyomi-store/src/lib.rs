@@ -1,0 +1,360 @@
+//! SurrealDB as the place a tsukuyomi turn survives a restart.
+//!
+//! Two records per conversation, both keyed by the conversation's id:
+//!
+//! * `tsukuyomi_run` — the run in flight, as the opaque text of a
+//!   [`Checkpoint`](tsukuyomi_core::Checkpoint). It is kept as rig wrote it rather than
+//!   spread over columns: rig versions its own format (`RUN_FORMAT`) and refuses a run
+//!   from another version *by name*, which only works if nothing between here and there has
+//!   reinterpreted the bytes.
+//! * `tsukuyomi_conversation` — the finished turns' messages, which the loop owns (a rig
+//!   run is one turn; a conversation is many).
+//!
+//! [`RunStore::load`] reads the pair in one request and [`RunStore::save`] writes it in
+//! one, because the trait's unit is the pair: a turn that ends clears the run *and* appends
+//! its messages, and half of that is either a lost turn or a repeated one.
+//!
+//! Talking to the server over its HTTP `/sql` endpoint rather than through the Rust SDK is
+//! a stand-in, not a preference: a store is three statements, and the SDK is a large
+//! dependency that would bring its own transport, TLS and async story into a crate with two
+//! methods. The SDK is also where a real transaction lives — see the `TODO(transact)` in
+//! [`SurrealRunStore::save`].
+
+use std::fmt;
+
+use async_trait::async_trait;
+use rig_core::completion::Message;
+use serde_json::Value;
+use tsukuyomi_core::{Checkpoint, Error, Result, RunStore, Stored, TurnState};
+
+/// The table a run in flight lives in.
+pub const RUN_TABLE: &str = "tsukuyomi_run";
+/// The table a conversation lives in.
+pub const CONVERSATION_TABLE: &str = "tsukuyomi_conversation";
+
+/// How to authenticate to the server.
+#[derive(Clone)]
+pub enum Auth {
+    /// `Authorization: Basic <base64 of user:pass>`, already encoded.
+    BasicBase64(String),
+    /// `Authorization: Basic` from a user and password, encoded here.
+    Basic { user: String, password: String },
+    /// `Authorization: Bearer <token>`.
+    Bearer(String),
+}
+
+impl Auth {
+    /// The header value this auth sends.
+    pub fn header(&self) -> String {
+        match self {
+            Self::BasicBase64(encoded) => format!("Basic {encoded}"),
+            Self::Basic { user, password } => {
+                format!("Basic {}", base64(&format!("{user}:{password}")))
+            }
+            Self::Bearer(token) => format!("Bearer {token}"),
+        }
+    }
+
+    /// Read an auth from a pots-style value: an already-encoded Basic credential, a
+    /// `user:password`, or a token with a scheme in front of it.
+    pub fn from_secret(secret: &str) -> Self {
+        let secret = secret.trim();
+        if let Some(encoded) = secret.strip_prefix("Basic ") {
+            return Self::BasicBase64(encoded.trim().to_string());
+        }
+        if let Some(token) = secret.strip_prefix("Bearer ") {
+            return Self::Bearer(token.trim().to_string());
+        }
+        if let Some((user, password)) = secret.split_once(':') {
+            return Self::Basic {
+                user: user.to_string(),
+                password: password.to_string(),
+            };
+        }
+        Self::BasicBase64(secret.to_string())
+    }
+}
+
+// A secret in a debug print is a secret in a log.
+impl fmt::Debug for Auth {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("Auth([redacted])")
+    }
+}
+
+/// Where the store is and who it is.
+#[derive(Debug, Clone)]
+pub struct SurrealConfig {
+    /// The server, such as `https://surreal.chi1.cappuchino.xyz`.
+    pub url: String,
+    /// The namespace.
+    pub namespace: String,
+    /// The database.
+    pub database: String,
+    /// Who the store is.
+    pub auth: Auth,
+}
+
+impl SurrealConfig {
+    /// The configuration pots itself uses, from the environment: `SURREAL_URL` (default
+    /// `https://surreal.chi1.cappuchino.xyz`), `SURREAL_NS` and `SURREAL_DB` (default
+    /// `kaguya`), and `SURREALDB_AUTH` (or `SURREAL_AUTH`) for the credential — the same
+    /// variable name `/var/lib/kaguya/.pots/secrets/surrealdb-kaguya.env` holds.
+    pub fn from_env() -> Result<Self> {
+        let get = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
+        let auth = get("SURREALDB_AUTH")
+            .or_else(|| get("SURREAL_AUTH"))
+            .ok_or_else(|| {
+                Error::Store("no SURREALDB_AUTH (or SURREAL_AUTH) in the environment".to_string())
+            })?;
+        Ok(Self {
+            url: get("SURREAL_URL")
+                .unwrap_or_else(|| "https://surreal.chi1.cappuchino.xyz".to_string()),
+            namespace: get("SURREAL_NS").unwrap_or_else(|| "kaguya".to_string()),
+            database: get("SURREAL_DB").unwrap_or_else(|| "kaguya".to_string()),
+            auth: Auth::from_secret(&auth),
+        })
+    }
+}
+
+/// A [`RunStore`] in SurrealDB.
+#[derive(Debug, Clone)]
+pub struct SurrealRunStore {
+    client: reqwest::Client,
+    config: SurrealConfig,
+}
+
+impl SurrealRunStore {
+    /// A store for `config`.
+    pub fn new(config: SurrealConfig) -> Self {
+        Self {
+            client: reqwest::Client::new(),
+            config,
+        }
+    }
+
+    /// A store configured from the environment; see [`SurrealConfig::from_env`].
+    pub fn from_env() -> Result<Self> {
+        Ok(Self::new(SurrealConfig::from_env()?))
+    }
+
+    /// Run SurrealQL and return the last statement's result.
+    ///
+    /// The endpoint takes the query as the body, with no separate variable mechanism, so
+    /// every value is written into the query as a JSON literal — which is also valid
+    /// SurrealQL — rather than interpolated by hand.
+    async fn query(&self, query: &str) -> Result<Value> {
+        let url = format!("{}/sql", self.config.url.trim_end_matches('/'));
+        let response = self
+            .client
+            .post(url)
+            .header("surreal-ns", &self.config.namespace)
+            .header("surreal-db", &self.config.database)
+            .header("authorization", self.config.auth.header())
+            .header("accept", "application/json")
+            .header("content-type", "text/plain")
+            .body(query.to_string())
+            .send()
+            .await
+            .map_err(|error| Error::Store(format!("the query could not be sent: {error}")))?;
+
+        let status = response.status();
+        let body = response
+            .text()
+            .await
+            .map_err(|error| Error::Store(format!("the answer could not be read: {error}")))?;
+        if !status.is_success() {
+            return Err(Error::Store(format!(
+                "SurrealDB answered {status}: {}",
+                body.trim()
+            )));
+        }
+        let statements: Vec<StatementResult> = serde_json::from_str(&body).map_err(|error| {
+            Error::Store(format!("the answer is not a statement list: {error}"))
+        })?;
+        let mut last = Value::Null;
+        for statement in statements {
+            if statement.status != "OK" {
+                // A failing statement answers with the reason in `result` (a string) or in
+                // `details`; either way the whole statement is the useful report.
+                let reason = match &statement.result {
+                    Value::String(text) => text.clone(),
+                    other => other.to_string(),
+                };
+                return Err(Error::Store(format!(
+                    "SurrealDB refused a statement: {reason}"
+                )));
+            }
+            last = statement.result;
+        }
+        Ok(last)
+    }
+}
+
+#[async_trait]
+impl RunStore for SurrealRunStore {
+    async fn load(&self, conversation: &str) -> Result<Stored> {
+        // One request each, and the run first: a process that finds a run in flight has
+        // the history to resume it with one read behind, not a second round trip.
+        let run = self
+            .query(&format!(
+                "SELECT VALUE checkpoint FROM {};",
+                record(RUN_TABLE, conversation)
+            ))
+            .await?;
+        let messages = self
+            .query(&format!(
+                "SELECT VALUE messages FROM {};",
+                record(CONVERSATION_TABLE, conversation)
+            ))
+            .await?;
+
+        let run = match run.get(0) {
+            Some(Value::String(json)) => Some(Checkpoint::from_json(json)?),
+            None | Some(Value::Null) => None,
+            Some(other) => {
+                return Err(Error::Store(format!(
+                    "the stored run is not a checkpoint string: {other}"
+                )));
+            }
+        };
+        let messages = match messages.get(0) {
+            Some(Value::Array(_)) => serde_json::from_value(messages[0].clone())?,
+            None | Some(Value::Null) => Vec::<Message>::new(),
+            Some(other) => {
+                return Err(Error::Store(format!(
+                    "the stored conversation is not an array: {other}"
+                )));
+            }
+        };
+        Ok(Stored { run, messages })
+    }
+
+    async fn save(&self, conversation: &str, state: TurnState<'_>) -> Result<()> {
+        let run = match state.run {
+            Some(checkpoint) => format!(
+                "UPSERT {} SET checkpoint = {}, updated_at = time::now();",
+                record(RUN_TABLE, conversation),
+                literal(&Value::String(checkpoint.to_json()?)),
+            ),
+            // The end of a turn: the run is gone and its messages are kept, and these two
+            // must not come apart.
+            None => format!("DELETE {};", record(RUN_TABLE, conversation)),
+        };
+        let messages = format!(
+            "UPSERT {} SET messages = {}, updated_at = time::now();",
+            record(CONVERSATION_TABLE, conversation),
+            literal(&serde_json::to_value(state.messages)?),
+        );
+        // TODO(transact): one transaction for run + messages.
+        //
+        // A multi-statement body is *not* one: the server answers each statement and keeps
+        // the ones that succeeded (checked against 4.x over `/sql`: with the second
+        // statement failing, the first one's row is there afterwards). Only an explicit
+        // `BEGIN TRANSACTION; …; COMMIT TRANSACTION;` at the start of the body is atomic,
+        // and a `THROW` anywhere inside aborts the whole of it — but an aborted explicit
+        // transaction reports `Cannot COMMIT: the transaction was aborted due to a prior
+        // error`, and the HTTP endpoint gives no way to tell that apart from a plain
+        // failure, nor a session to retry on. The SurrealDB SDK (4.0.2) has the real thing
+        // — `Surreal::begin()`, `Transaction::query/commit/cancel`, with drop as an async
+        // rollback — so the fix is a `transact` helper over it, in this crate, and this
+        // pair of writes inside it. Until then: the writes are ordered run-then-messages,
+        // so a failure in between leaves the run in flight and the turn replayable rather
+        // than lost.
+        self.query(&format!("{run}\n{messages}")).await?;
+        Ok(())
+    }
+}
+
+/// One statement's answer from `/sql`.
+#[derive(Debug, serde::Deserialize)]
+struct StatementResult {
+    status: String,
+    #[serde(default)]
+    result: Value,
+}
+
+/// A record id as SurrealQL: `type::record("table", "id")`, both parts quoted as JSON
+/// strings (which SurrealQL reads the same way).
+fn record(table: &str, id: &str) -> String {
+    format!(
+        "type::record({}, {})",
+        literal(&Value::String(table.to_string())),
+        literal(&Value::String(id.to_string()))
+    )
+}
+
+/// A value as a SurrealQL literal. JSON is a subset of what SurrealDB parses, so the
+/// serialized form is used rather than anything hand-escaped.
+fn literal(value: &Value) -> String {
+    value.to_string()
+}
+
+/// Base64 for a Basic credential: no dependency for eight lines of arithmetic.
+fn base64(text: &str) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk[0],
+            chunk.get(1).copied().unwrap_or(0),
+            chunk.get(2).copied().unwrap_or(0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        out.push(ALPHABET[(n >> 18) as usize & 63] as char);
+        out.push(ALPHABET[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            ALPHABET[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPHABET[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_of_as_known_string() {
+        assert_eq!(base64("user:pass"), "dXNlcjpwYXNz");
+        assert_eq!(base64("a"), "YQ==");
+        assert_eq!(base64("ab"), "YWI=");
+        assert_eq!(base64("abc"), "YWJj");
+    }
+
+    #[test]
+    fn a_secret_is_read_as_the_auth_it_is() {
+        assert!(matches!(
+            Auth::from_secret("kaguya:hunter2"),
+            Auth::Basic { .. }
+        ));
+        assert!(matches!(
+            Auth::from_secret("dXNlcjpwYXNz"),
+            Auth::BasicBase64(_)
+        ));
+        assert!(matches!(
+            Auth::from_secret("Bearer abc.def"),
+            Auth::Bearer(_)
+        ));
+        assert_eq!(
+            Auth::from_secret("kaguya:hunter2").header(),
+            "Basic a2FndXlhOmh1bnRlcjI="
+        );
+    }
+
+    #[test]
+    fn an_id_is_quoted_so_it_cannot_end_the_query() {
+        assert_eq!(
+            record(RUN_TABLE, "a\"b; DELETE tsukuyomi_run"),
+            "type::record(\"tsukuyomi_run\", \"a\\\"b; DELETE tsukuyomi_run\")"
+        );
+    }
+}

@@ -1,0 +1,33 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97.1"
+license = "AGPL-3.0-or-later"
+repository = "https://git.cappuchino.xyz/KessokuNet/tsukuyomi"
+
+[workspace.dependencies]
+tsukuyomi-core = { path = "crates/tsukuyomi-core", version = "0.1.0" }
+tsukuyomi-store = { path = "crates/tsukuyomi-store", version = "0.1.0" }
+tsukuyomi-toolhost = { path = "crates/tsukuyomi-toolhost", version = "0.1.0" }
+tsukuyomi-codemode = { path = "crates/tsukuyomi-codemode", version = "0.1.0" }
+
+rig-agent = "0.47.2"
+rig-core = { version = "0.47.2", features = ["reqwest"] }
+
+async-trait = "0.1.83"
+anyhow = "1.0.105"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.17"
+tokio = { version = "1.48", features = ["macros", "rt-multi-thread", "io-util", "net", "fs", "sync"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+print_stdout = "allow"

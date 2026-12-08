@@ -1,0 +1,23 @@
+//! tsukuyomi's tool host, reached over a unix socket.
+//!
+//! The loop ([`tsukuyomi_core`]) does not own a tool: it asks a
+//! [`ToolHost`](tsukuyomi_core::ToolHost) what exists and hands it the calls the model
+//! makes. In tsukuyomi that host is a socket outside the runtime, because a runtime inside
+//! a container must reach the files, the shell and the programs of the machine it serves.
+//!
+//! * [`protocol`] — the frames, field for field as pots writes them.
+//! * [`client`] — connect, greet, call, cancel.
+//! * [`socket`] — [`SocketToolHost`], the [`ToolHost`](tsukuyomi_core::ToolHost) impl, and
+//!   the honest note about which methods are pots's and which are ours yet.
+
+#![forbid(unsafe_code)]
+
+pub mod client;
+pub mod error;
+pub mod protocol;
+pub mod socket;
+
+pub use client::{Connection, Hello, Welcome};
+pub use error::{Error, Result};
+pub use protocol::{Frame, PROTOCOL, WireError};
+pub use socket::{Methods, SocketToolHost};

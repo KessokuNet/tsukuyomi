@@ -1,0 +1,19 @@
+[package]
+name = "tsukuyomi-toolhost"
+description = "The client for tsukuyomi's tool-host socket: NDJSON frames, JSON tool definitions, one call at a time."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+tsukuyomi-core.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "net", "sync", "fs"] }
+
+[lints]
+workspace = true

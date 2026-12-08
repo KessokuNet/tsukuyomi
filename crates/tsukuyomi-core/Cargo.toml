@@ -1,0 +1,22 @@
+[package]
+name = "tsukuyomi-core"
+description = "The tsukuyomi agent loop: rig's step machine, driven, with the persist boundary as a type."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+rig-agent.workspace = true
+rig-core.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,31 @@
+[package]
+name = "tsukuyomi"
+description = "The tsukuyomi agent: channels, wakes and children, wired around the core loop."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "tsukuyomi"
+path = "src/lib.rs"
+
+[[bin]]
+name = "tsukuyomi"
+path = "src/main.rs"
+
+[dependencies]
+tsukuyomi-core.workspace = true
+tsukuyomi-store.workspace = true
+tsukuyomi-toolhost.workspace = true
+tsukuyomi-codemode.workspace = true
+async-trait.workspace = true
+anyhow.workspace = true
+rig-agent.workspace = true
+rig-core.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true
