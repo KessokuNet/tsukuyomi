@@ -6,9 +6,14 @@
 //! answer, `cancel` to stop waiting.
 //!
 //! These are pots' own frames, field for field, because the socket they travel on is pots's
-//! ([`crate::socket`] says what a tsukuyomi tool host adds to them).
+//! ([`crate::socket`] says what a tsukuyomi tool host adds to them). Two fields of `welcome`
+//! are ours and not pots's — the host's name and the tools it serves, so that a client has
+//! the catalog the moment it is greeted — and both are optional, so a host that writes
+//! pots' greeting unchanged still satisfies this file.
 
 use serde::{Deserialize, Serialize};
+
+use tsukuyomi_core::ToolDef;
 
 /// The version of the framing this crate speaks. A peer that speaks another is refused
 /// rather than guessed at.
@@ -52,6 +57,16 @@ pub enum Frame {
         /// The methods the host serves.
         #[serde(default)]
         commands: Vec<String>,
+        /// What the host calls itself: the name the agent prefixes its tools with when it
+        /// merges several hosts into one catalog. Added after pots' frames were written, so
+        /// optional and ignored by a host or client that does not know it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_name: Option<String>,
+        /// The tools the host serves, in the greeting: the definitions a client would
+        /// otherwise have to ask for with `tool.list`. Empty from a host that does not
+        /// describe them yet, which is why `tool.list` stays.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        tools: Vec<ToolDef>,
     },
 
     /// The host's refusal, after which the socket closes.

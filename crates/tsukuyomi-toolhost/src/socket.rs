@@ -16,7 +16,8 @@
 //!
 //! ```text
 //! → {"type":"hello","protocol":1,"token":"…","bot":"kaguya"}
-//! ← {"type":"welcome","protocol":1,"uid":700,"pots":"…","commands":["exec","tool.list","tool.call"]}
+//! ← {"type":"welcome","protocol":1,"uid":700,"pots":"…","commands":["exec","tool.list","tool.call"],
+//!    "host_name":"kikuri","tools":[{"name":"bash","description":"…","parameters":{}}]}
 //! → {"type":"call","id":1,"method":"tool.list"}
 //! ← {"type":"result","id":1,"ok":true,"value":[{"name":"bash","description":"…","parameters":{}}]}
 //! → {"type":"call","id":2,"method":"tool.call","args":{"name":"bash","arguments":{"command":"ls"}}}
@@ -103,18 +104,25 @@ impl ToolHost for SocketToolHost {
         if let Some(definitions) = cached.as_ref() {
             return Ok(definitions.clone());
         }
-        let value = self
-            .connection
-            .lock()
-            .await
-            .call(&self.methods.list, None, self.call_timeout)
-            .await
-            .map_err(tool_host_error)?;
-        let definitions: Vec<ToolDef> = serde_json::from_value(value).map_err(|error| {
-            CoreError::Tool(format!(
-                "the host's tool list is not tool definitions: {error}"
-            ))
-        })?;
+        // A host that greeted with its catalog has answered already; `tool.list` is for the
+        // ones that greet with pots' frames alone.
+        let greeted = self.connection.lock().await.welcome().tools.clone();
+        let definitions = if greeted.is_empty() {
+            let value = self
+                .connection
+                .lock()
+                .await
+                .call(&self.methods.list, None, self.call_timeout)
+                .await
+                .map_err(tool_host_error)?;
+            serde_json::from_value(value).map_err(|error| {
+                CoreError::Tool(format!(
+                    "the host's tool list is not tool definitions: {error}"
+                ))
+            })?
+        } else {
+            greeted
+        };
         *cached = Some(definitions.clone());
         Ok(definitions)
     }

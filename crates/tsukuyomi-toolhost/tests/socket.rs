@@ -192,3 +192,36 @@ async fn a_missing_token_is_sent_as_no_token() {
     server.await.expect("the server ends");
     let _ = std::fs::remove_file(&socket);
 }
+
+#[tokio::test]
+async fn a_catalog_in_the_greeting_is_used_without_asking_for_it() {
+    let socket = a_socket_path("catalog.sock");
+    let listener = UnixListener::bind(&socket).expect("a socket");
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("a connection");
+        let (read, mut write) = stream.into_split();
+        let mut lines = BufReader::new(read).lines();
+        let _ = lines.next_line().await;
+        write
+            .write_all(
+                b"{\"type\":\"welcome\",\"protocol\":1,\"uid\":700,\"pots\":\"x\",\"commands\":[\"tool.call\"],\"host_name\":\"kikuri\",\"tools\":[{\"name\":\"read\",\"description\":\"read a file\",\"parameters\":{\"type\":\"object\"}}]}\n",
+            )
+            .await
+            .expect("a write");
+        // A client that asks for the catalog anyway proves the greeting was not used.
+        if let Some(line) = lines.next_line().await.expect("a read") {
+            panic!("the client asked for what the greeting carried: {line}");
+        }
+    });
+
+    let host = SocketToolHost::connect(&socket, Hello::default())
+        .await
+        .expect("the host connects");
+    let definitions = host.definitions().await.expect("the tools");
+    assert_eq!(definitions.len(), 1);
+    assert_eq!(definitions[0].name, "read");
+
+    drop(host);
+    server.await.expect("the server ends");
+    let _ = std::fs::remove_file(&socket);
+}

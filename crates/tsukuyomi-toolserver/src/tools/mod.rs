@@ -1,0 +1,398 @@
+//! The tools a host serves, and the way a call reaches one.
+//!
+//! # The built-ins, and where they come from
+//!
+//! pots (`src/agent/`, and pi-durable's `tools/` under it) already has these tools and
+//! their JSON shapes are what its models and code-mode scripts are written against, so
+//! this crate keeps them:
+//!
+//! | tool | faithful to pots | deliberately different |
+//! |------|------------------|------------------------|
+//! | `read` | `path`/`offset` (1-indexed)/`limit`, 2000 lines or 50 KB truncated from the head, the same continuation notices, images as an `{type, data, mimeType}` block | no image resizing (pots resizes for the model before sending); a BOM is dropped instead of shown |
+//! | `write` | creates parents, overwrites, `Successfully wrote to <path>` | — |
+//! | `edit` | exact text only, every `oldText` unique and non-overlapping, pots' error wording verbatim | no fuzzy fallback (pots retries with normalized quotes, dashes and trailing space); no diff in the answer |
+//! | `grep` | runs `rg --json` with pots' flags, its output format `path:line: text`, the match limit, context window and truncation notices | — |
+//! | `find` | glob relative to the search path, paths relative to it, 1000 results, the same notices | walks with the `ignore` crate instead of `fd` (fd is not installed everywhere, `ignore` is the engine behind it), `.git` itself is skipped |
+//! | `bash` | `bash -c`, combined stdout and stderr, the last 2000 lines or 50 KB retained, the full output spilled to a file when it is cut, `timeout` in seconds | notices (`Full output: …`, `Command exited with code N`) go in the text, because the wire has no diagnostics channel; output streams as `event` frames while the command runs |
+//!
+//! # What a call answers
+//!
+//! The `value` of a `result` frame is one JSON value, and it is the shape pots defines for
+//! the tool where pots defines one: `read` a string (or the image block), `write` a string,
+//! `grep` and `find` their text, `bash` pots' own `{output, truncated, fullOutputPath?,
+//! exitCode}`. `edit` has no pots shape of its own — pots puts its message in the content
+//! and a diff in `details` — so it answers `{output, path, replacements, firstChangedLine}`.
+
+pub mod bash;
+pub mod edit;
+pub mod find;
+pub mod grep;
+pub mod read;
+pub mod truncate;
+pub mod write;
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use serde_json::{Value, json};
+use tokio::sync::mpsc::UnboundedSender;
+use tsukuyomi_core::ToolDef;
+
+/// Which of a command's two streams a chunk came on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stream {
+    /// Standard output.
+    Stdout,
+    /// Standard error.
+    Stderr,
+}
+
+impl Stream {
+    /// The word the wire uses for it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Stream::Stdout => "stdout",
+            Stream::Stderr => "stderr",
+        }
+    }
+}
+
+/// Where a running tool puts the output it produces before it answers.
+///
+/// A tool call answers in one frame, but a command writes as it goes: `bash` sends this
+/// side chunk by chunk, and the server turns each into an `event` frame for the call it
+/// belongs to.
+pub type EventSender = UnboundedSender<(Stream, String)>;
+
+/// What a connection's calls run as: where, and with whose environment.
+#[derive(Debug, Clone, Default)]
+pub struct Session {
+    /// The working directory relative paths resolve against and commands run in.
+    pub cwd: PathBuf,
+    /// The environment overlaid on the host's own for every command.
+    pub shell_env: BTreeMap<String, String>,
+    /// The bot whose commands these are, when the client named one.
+    pub bot: Option<String>,
+}
+
+impl Session {
+    /// A session in `cwd`.
+    pub fn new(cwd: impl Into<PathBuf>) -> Self {
+        Self {
+            cwd: cwd.into(),
+            shell_env: BTreeMap::new(),
+            bot: None,
+        }
+    }
+
+    /// The path a tool argument names, as this session sees it: absolute stays, relative
+    /// joins the working directory, and a leading `~/` is the host's home.
+    pub fn resolve(&self, path: &str) -> PathBuf {
+        if let Some(home) = std::env::var_os("HOME") {
+            if let Some(rest) = path.strip_prefix("~/") {
+                return PathBuf::from(home).join(rest);
+            }
+            if path == "~" {
+                return PathBuf::from(home);
+            }
+        }
+        let path = Path::new(path);
+        if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            self.cwd.join(path)
+        }
+    }
+}
+
+/// Which kind of failure a call had, as the wire's `WireError.kind` names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// A file could not be read, written or found.
+    File,
+    /// A command or a process failed.
+    Execution,
+    /// The call itself made no sense: an unknown method, an argument of the wrong shape.
+    Protocol,
+}
+
+impl Kind {
+    /// The word the wire uses for it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Kind::File => "file",
+            Kind::Execution => "execution",
+            Kind::Protocol => "protocol",
+        }
+    }
+}
+
+/// A tool call that failed, in the shape the wire carries it.
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("{message}")]
+pub struct ToolError {
+    /// File, execution or protocol.
+    pub kind: Kind,
+    /// The error class's own code, such as `not_found`, `timeout` or `protocol`.
+    pub code: String,
+    /// What went wrong, in the words a model should read.
+    pub message: String,
+    /// The file it was about, when it was about one.
+    pub path: Option<String>,
+}
+
+impl ToolError {
+    /// A file failure.
+    pub fn file(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            kind: Kind::File,
+            code: code.into(),
+            message: message.into(),
+            path: None,
+        }
+    }
+
+    /// A file failure about one path.
+    pub fn file_at(
+        code: impl Into<String>,
+        path: impl AsRef<Path>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            path: Some(path.as_ref().display().to_string()),
+            ..Self::file(code, message)
+        }
+    }
+
+    /// A command or process failure.
+    pub fn execution(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            kind: Kind::Execution,
+            code: code.into(),
+            message: message.into(),
+            path: None,
+        }
+    }
+
+    /// A call this host cannot take.
+    pub fn protocol(message: impl Into<String>) -> Self {
+        Self {
+            kind: Kind::Protocol,
+            code: "protocol".to_string(),
+            message: message.into(),
+            path: None,
+        }
+    }
+}
+
+/// A tool call's arguments, checked as they are read.
+///
+/// pots does the same thing in `Args` (`src/agent/tool-host.ts`): a client this host does
+/// not recognise is a mistake, not a caller, so a wrong shape is a protocol failure with
+/// the key's name in it.
+#[derive(Debug, Clone, Copy)]
+pub struct Args<'a> {
+    value: &'a Value,
+}
+
+impl<'a> Args<'a> {
+    /// The arguments of a call.
+    pub fn new(value: &'a Value) -> Self {
+        Self { value }
+    }
+
+    fn get(&self, key: &str) -> Option<&'a Value> {
+        self.value.get(key).filter(|value| !value.is_null())
+    }
+
+    /// A string.
+    pub fn text(&self, key: &str) -> Result<&'a str, ToolError> {
+        match self.get(key) {
+            Some(Value::String(text)) => Ok(text),
+            Some(_) => Err(ToolError::protocol(format!("{key} is not a string"))),
+            None => Err(ToolError::protocol(format!("{key} is required"))),
+        }
+    }
+
+    /// A string, when it was given.
+    pub fn optional_text(&self, key: &str) -> Result<Option<&'a str>, ToolError> {
+        match self.get(key) {
+            Some(Value::String(text)) => Ok(Some(text)),
+            Some(_) => Err(ToolError::protocol(format!("{key} is not a string"))),
+            None => Ok(None),
+        }
+    }
+
+    /// A number.
+    pub fn number(&self, key: &str) -> Result<f64, ToolError> {
+        match self.get(key) {
+            Some(Value::Number(number)) => number
+                .as_f64()
+                .filter(|number| number.is_finite())
+                .ok_or_else(|| ToolError::protocol(format!("{key} is not a number"))),
+            Some(_) => Err(ToolError::protocol(format!("{key} is not a number"))),
+            None => Err(ToolError::protocol(format!("{key} is required"))),
+        }
+    }
+
+    /// A number, when it was given.
+    pub fn optional_number(&self, key: &str) -> Result<Option<f64>, ToolError> {
+        match self.get(key) {
+            Some(_) => Ok(Some(self.number(key)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// A boolean, when it was given.
+    pub fn optional_bool(&self, key: &str) -> Result<bool, ToolError> {
+        match self.get(key) {
+            Some(Value::Bool(value)) => Ok(*value),
+            Some(_) => Err(ToolError::protocol(format!("{key} is not a boolean"))),
+            None => Ok(false),
+        }
+    }
+
+    /// A list.
+    pub fn array(&self, key: &str) -> Result<&'a Vec<Value>, ToolError> {
+        match self.get(key) {
+            Some(Value::Array(values)) => Ok(values),
+            Some(_) => Err(ToolError::protocol(format!("{key} is not a list"))),
+            None => Err(ToolError::protocol(format!("{key} is required"))),
+        }
+    }
+}
+
+/// The future a built-in answers with, borrowing the session and the arguments it was
+/// called with.
+pub(crate) type RunFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, ToolError>> + Send + 'a>>;
+
+/// One built-in: session, arguments and the place output goes in, out comes the answer.
+pub(crate) type RunFn =
+    for<'a> fn(&'a Session, &'a Value, Option<&'a EventSender>) -> RunFuture<'a>;
+
+/// One tool: what the model is told, and what runs.
+struct Entry {
+    definition: ToolDef,
+    run: Run,
+}
+
+/// How a call reaches its tool.
+enum Run {
+    /// A built-in in this crate.
+    Builtin(RunFn),
+    /// An MCP tool of one of this host's own servers.
+    #[allow(
+        dead_code,
+        reason = "the session that serves MCP tools arrives with its client"
+    )]
+    Mcp { server: String, tool: String },
+}
+
+/// The tools a host serves.
+///
+/// Built-in definitions are fixed; [`Registry::with_mcp`] adds what this host's own MCP
+/// servers describe, under `<server>.<tool>` names, so the catalog the greeting carries is
+/// complete and the agent side only has to prefix the host.
+pub struct Registry {
+    entries: Vec<Entry>,
+}
+
+impl std::fmt::Debug for Registry {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_list()
+            .entries(self.entries.iter().map(|entry| &entry.definition.name))
+            .finish()
+    }
+}
+
+impl Default for Registry {
+    fn default() -> Self {
+        Self::builtin()
+    }
+}
+
+impl Registry {
+    /// The six built-ins of pots.
+    pub fn builtin() -> Self {
+        let entries = vec![
+            entry(read::definition(), |session, args, events| {
+                Box::pin(read::call(session, args, events))
+            }),
+            entry(write::definition(), |session, args, events| {
+                Box::pin(write::call(session, args, events))
+            }),
+            entry(edit::definition(), |session, args, events| {
+                Box::pin(edit::call(session, args, events))
+            }),
+            entry(grep::definition(), |session, args, events| {
+                Box::pin(grep::call(session, args, events))
+            }),
+            entry(find::definition(), |session, args, events| {
+                Box::pin(find::call(session, args, events))
+            }),
+            entry(bash::definition(), |session, args, events| {
+                Box::pin(bash::call(session, args, events))
+            }),
+        ];
+        Self { entries }
+    }
+
+    /// The definitions to advertise, in the greeting and from `tool.list`.
+    pub fn definitions(&self) -> Vec<ToolDef> {
+        self.entries
+            .iter()
+            .map(|entry| entry.definition.clone())
+            .collect()
+    }
+
+    /// Whether a tool of this name is served.
+    pub fn contains(&self, name: &str) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| entry.definition.name == name)
+    }
+
+    /// Run one tool call.
+    pub async fn call(
+        &self,
+        name: &str,
+        arguments: &Value,
+        session: &Session,
+        events: Option<&EventSender>,
+    ) -> Result<Value, ToolError> {
+        let entry = self
+            .entries
+            .iter()
+            .find(|entry| entry.definition.name == name)
+            .ok_or_else(|| ToolError::protocol(format!("no such tool: {name}")))?;
+        match &entry.run {
+            Run::Builtin(run) => run(session, arguments, events).await,
+            Run::Mcp { server, tool } => Err(ToolError::protocol(format!(
+                "the MCP tool {server}.{tool} is advertised but no session serves it"
+            ))),
+        }
+    }
+}
+
+fn entry(definition: ToolDef, run: RunFn) -> Entry {
+    Entry {
+        definition,
+        run: Run::Builtin(run),
+    }
+}
+
+/// A tool's schema: every built-in takes an object, and unknown keys are passed over as
+/// pots passes them over (`{open: true}`), so a caller that adds a hint does not fail.
+pub(crate) fn schema(properties: Value, required: &[&str]) -> Value {
+    let mut object = json!({
+        "type": "object",
+        "properties": properties,
+        "additionalProperties": true,
+    });
+    if !required.is_empty() {
+        object["required"] = json!(required);
+    }
+    object
+}

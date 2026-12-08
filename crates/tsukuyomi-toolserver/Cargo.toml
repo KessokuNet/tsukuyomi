@@ -1,0 +1,32 @@
+[package]
+name = "tsukuyomi-toolserver"
+description = "The host side of tsukuyomi's tool protocol: one machine's tools, on a unix socket or over --stdio."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "tsukuyomi-toolserver"
+path = "src/main.rs"
+
+[dependencies]
+tsukuyomi-core.workspace = true
+anyhow.workspace = true
+base64 = "0.23"
+clap = { version = "4.6", features = ["derive"] }
+globset = "0.4"
+ignore = "0.4"
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-std", "process", "time"] }
+toml = "1.2"
+tsukuyomi-toolhost.workspace = true
+
+[dev-dependencies]
+tsukuyomi-toolhost.workspace = true
+
+[lints]
+workspace = true

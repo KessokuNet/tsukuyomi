@@ -41,6 +41,11 @@ pub struct Welcome {
     pub pots: String,
     /// The methods the host serves.
     pub commands: Vec<String>,
+    /// What the host calls itself, when it said: the prefix the agent gives its tools.
+    pub host_name: Option<String>,
+    /// The tools the host described in the greeting; empty when it describes none and the
+    /// catalog has to be asked for with `tool.list`.
+    pub tools: Vec<tsukuyomi_core::ToolDef>,
 }
 
 /// A greeted connection to a tool host.
@@ -81,6 +86,8 @@ impl Connection {
                 uid: -1,
                 pots: String::new(),
                 commands: Vec::new(),
+                host_name: None,
+                tools: Vec::new(),
             },
         };
 
@@ -103,6 +110,8 @@ impl Connection {
                 uid,
                 pots,
                 commands,
+                host_name,
+                tools,
             } => {
                 if protocol != PROTOCOL {
                     return Err(Error::Protocol {
@@ -115,6 +124,8 @@ impl Connection {
                     uid,
                     pots,
                     commands,
+                    host_name,
+                    tools,
                 };
                 Ok(connection)
             }

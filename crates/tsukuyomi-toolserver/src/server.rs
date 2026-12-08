@@ -1,0 +1,472 @@
+//! The server: greet a client, then answer its calls until it goes away.
+//!
+//! # The two transports
+//!
+//! [`Server::serve_unix`] listens on a unix socket: mode 0600, beside a token file mode
+//! 0600 that the greeting must carry, because a socket in a directory only its owner may
+//! enter with a token only its owner may read is the whole of the authentication.
+//!
+//! [`Server::serve_stdio`] serves one client on stdin and stdout, for
+//! `ssh <host> tsukuyomi-toolserver --stdio`. Nothing else changes: same frames, same
+//! greeting, same calls. There is no token because ssh has already decided who is on the
+//! other end — a token here would be a secret on a command line and no more than that.
+//!
+//! # One connection
+//!
+//! The `hello` comes first: the protocol must be [`PROTOCOL`], the token (on a socket) the
+//! one beside it, and the answer is `welcome` with the host's name, its version, the
+//! methods it serves and every tool it has. A client that cannot be greeted is answered
+//! with `bye` and disconnected, naming both protocol versions when that is the reason.
+//!
+//! After that each `call` runs in its own task, so a `bash` that builds something does not
+//! hold the `read` behind it, and each call's output arrives as `event` frames before its
+//! `result`. `cancel` stops a call: the task is told, the tool future is dropped, and a
+//! running child dies with it.
+
+use std::collections::HashMap;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{Mutex, mpsc, oneshot};
+use tsukuyomi_core::ToolDef;
+use tsukuyomi_toolhost::protocol::{Frame, MAX_FRAME_BYTES, PROTOCOL, WireError};
+
+use crate::tools::{EventSender, Registry, Session, ToolError};
+
+/// How long the greeting may take before the connection is taken for broken.
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The methods this host serves, as `welcome` lists them.
+///
+/// `exec` and the rest of pots' environment surface are not here yet: this host serves the
+/// agent's *tools*, and pots' own host still serves its execution environment.
+pub const COMMANDS: [&str; 2] = ["tool.list", "tool.call"];
+
+/// How long a cancelled connection's calls have to answer before they are left behind.
+const DRAIN: Duration = Duration::from_secs(5);
+
+/// One tool server: the name it answers to and the tools it serves.
+///
+/// Cheap to clone (an `Arc` inside): one clone per connection.
+#[derive(Clone)]
+pub struct Server {
+    shared: Arc<Shared>,
+}
+
+struct Shared {
+    host_name: String,
+    version: String,
+    token: Option<String>,
+    registry: Registry,
+}
+
+impl Server {
+    /// A server with the six built-in tools, answering to `host_name`.
+    pub fn new(host_name: impl Into<String>) -> Self {
+        Self {
+            shared: Arc::new(Shared {
+                host_name: host_name.into(),
+                version: env!("CARGO_PKG_VERSION").to_string(),
+                token: None,
+                registry: Registry::builtin(),
+            }),
+        }
+    }
+
+    /// Serve these tools instead of the built-ins.
+    pub fn with_registry(mut self, registry: Registry) -> Self {
+        self.shared_mut().registry = registry;
+        self
+    }
+
+    /// Say this version instead of the crate's own.
+    pub fn with_version(mut self, version: impl Into<String>) -> Self {
+        self.shared_mut().version = version.into();
+        self
+    }
+
+    /// Require this token in the greeting. [`Server::serve_unix`] makes one of its own.
+    pub fn with_token(mut self, token: impl Into<String>) -> Self {
+        self.shared_mut().token = Some(token.into());
+        self
+    }
+
+    /// What this host calls itself.
+    pub fn host_name(&self) -> &str {
+        &self.shared.host_name
+    }
+
+    fn shared_mut(&mut self) -> &mut Shared {
+        Arc::get_mut(&mut self.shared).expect("a server is given its settings before it is cloned")
+    }
+
+    /// Serve on a unix socket until the process ends, one task per connection.
+    pub async fn serve_unix(self, socket: impl AsRef<Path>) -> anyhow::Result<()> {
+        let socket = socket.as_ref();
+        if let Ok(metadata) = std::fs::symlink_metadata(socket) {
+            if !metadata.file_type().is_socket() {
+                anyhow::bail!("{} exists and is not a socket", socket.display());
+            }
+            if metadata.uid() as i64 != current_uid() {
+                anyhow::bail!("{} belongs to another user", socket.display());
+            }
+            if answers(socket).await {
+                anyhow::bail!(
+                    "another tsukuyomi tool server already serves {}",
+                    socket.display()
+                );
+            }
+            std::fs::remove_file(socket)?;
+        }
+        let listener = UnixListener::bind(socket)?;
+        // Only this user may connect, and only this user may read the token: either alone
+        // would do, and neither is assumed.
+        std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600))?;
+        let token = match &self.shared.token {
+            Some(token) => token.clone(),
+            None => random_token()?,
+        };
+        let token_path = token_path(socket);
+        std::fs::write(&token_path, format!("{token}\n"))?;
+        std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600))?;
+        let server = self.with_token(token);
+
+        loop {
+            let (stream, _) = listener.accept().await?;
+            let connection = server.clone();
+            tokio::spawn(async move {
+                let (reader, writer) = stream.into_split();
+                let _ = connection.serve_stream(reader, writer).await;
+            });
+        }
+    }
+
+    /// Serve one client on stdin and stdout, until it hangs up.
+    pub async fn serve_stdio(self) -> std::io::Result<()> {
+        let stdin = tokio::io::stdin();
+        let stdout = tokio::io::stdout();
+        self.serve_stream(stdin, stdout).await
+    }
+
+    /// Serve one client on a pair of streams: what both transports do once they have one.
+    pub async fn serve_stream<R, W>(self, reader: R, writer: W) -> std::io::Result<()>
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
+        let (frames, mut outbox) = mpsc::unbounded_channel::<Frame>();
+        let writer_task = tokio::spawn(async move {
+            let mut writer = writer;
+            while let Some(frame) = outbox.recv().await {
+                let Ok(mut line) = serde_json::to_string(&frame) else {
+                    continue;
+                };
+                line.push('\n');
+                if writer.write_all(line.as_bytes()).await.is_err() {
+                    break;
+                }
+                let _ = writer.flush().await;
+            }
+        });
+
+        let mut lines = BufReader::new(reader).lines();
+        let Some(session) = self.greet(&mut lines, &frames).await? else {
+            drop(frames);
+            let _ = tokio::time::timeout(DRAIN, writer_task).await;
+            return Ok(());
+        };
+        let session = Arc::new(session);
+
+        // One cancel sender per call in flight: `cancel` fires it, the call's task races it
+        // against the tool, and the connection end fires them all.
+        let in_flight: Arc<Mutex<HashMap<u64, oneshot::Sender<()>>>> = Arc::default();
+        loop {
+            let line = match lines.next_line().await {
+                Ok(Some(line)) => line,
+                Ok(None) => break,
+                Err(_) => break,
+            };
+            if line.trim().is_empty() {
+                continue;
+            }
+            if line.len() > MAX_FRAME_BYTES {
+                let _ = frames.send(Frame::Bye {
+                    reason: format!("a frame longer than {MAX_FRAME_BYTES} bytes"),
+                });
+                break;
+            }
+            let frame: Frame = match serde_json::from_str(&line) {
+                Ok(frame) => frame,
+                Err(error) => {
+                    let _ = frames.send(Frame::Bye {
+                        reason: format!("a frame this host cannot read: {error}"),
+                    });
+                    break;
+                }
+            };
+            match frame {
+                Frame::Call { id, method, args } => {
+                    let (cancel_tx, cancel_rx) = oneshot::channel();
+                    in_flight.lock().await.insert(id, cancel_tx);
+                    let call = Call {
+                        id,
+                        method,
+                        args,
+                        session: Arc::clone(&session),
+                        frames: frames.clone(),
+                        in_flight: Arc::clone(&in_flight),
+                    };
+                    let server = self.clone();
+                    tokio::spawn(async move { server.run_call(call, cancel_rx).await });
+                }
+                Frame::Cancel { id } => {
+                    if let Some(cancel) = in_flight.lock().await.remove(&id) {
+                        let _ = cancel.send(());
+                    }
+                }
+                Frame::Hello { .. } => {
+                    let _ = frames.send(Frame::Bye {
+                        reason: "this host is already greeted".to_string(),
+                    });
+                    break;
+                }
+                // A client has no answers to give and no events to send.
+                _ => {}
+            }
+        }
+
+        for (_, cancel) in in_flight.lock().await.drain() {
+            let _ = cancel.send(());
+        }
+        drop(frames);
+        let _ = tokio::time::timeout(DRAIN, writer_task).await;
+        Ok(())
+    }
+
+    /// The greeting: read the first frame, and answer `welcome` or `bye`.
+    ///
+    /// `None` means the connection was refused, and the `bye` has been sent.
+    async fn greet<R>(
+        &self,
+        lines: &mut tokio::io::Lines<BufReader<R>>,
+        frames: &mpsc::UnboundedSender<Frame>,
+    ) -> std::io::Result<Option<Session>>
+    where
+        R: AsyncRead + Unpin,
+    {
+        let first = match tokio::time::timeout(HANDSHAKE_TIMEOUT, lines.next_line()).await {
+            Ok(Ok(Some(line))) => line,
+            Ok(Ok(None)) => return Ok(None),
+            Ok(Err(error)) => return Err(error),
+            Err(_) => {
+                let _ = frames.send(Frame::Bye {
+                    reason: format!("no hello within {HANDSHAKE_TIMEOUT:?}"),
+                });
+                return Ok(None);
+            }
+        };
+        let frame: Frame = match serde_json::from_str(&first) {
+            Ok(frame) => frame,
+            Err(error) => {
+                let _ = frames.send(Frame::Bye {
+                    reason: format!("the first frame is not a hello: {error}"),
+                });
+                return Ok(None);
+            }
+        };
+        let Frame::Hello {
+            protocol,
+            token,
+            bot,
+            cwd,
+            shell_env,
+        } = frame
+        else {
+            let _ = frames.send(Frame::Bye {
+                reason: "the first frame is not a hello".to_string(),
+            });
+            return Ok(None);
+        };
+        if protocol != PROTOCOL {
+            let _ = frames.send(Frame::Bye {
+                reason: format!("this host speaks protocol {PROTOCOL}, the client {protocol}"),
+            });
+            return Ok(None);
+        }
+        if let Some(expected) = &self.shared.token
+            && token.as_deref() != Some(expected.as_str())
+        {
+            let _ = frames.send(Frame::Bye {
+                reason: "not the owner of this socket".to_string(),
+            });
+            return Ok(None);
+        }
+        let mut session = Session::new(match cwd {
+            Some(cwd) => PathBuf::from(cwd),
+            None => std::env::current_dir()?,
+        });
+        session.shell_env = shell_env.unwrap_or_default();
+        session.bot = bot;
+
+        let _ = frames.send(Frame::Welcome {
+            protocol: PROTOCOL,
+            uid: current_uid(),
+            pots: self.shared.version.clone(),
+            commands: COMMANDS.iter().map(|name| name.to_string()).collect(),
+            host_name: Some(self.shared.host_name.clone()),
+            tools: self.shared.registry.definitions(),
+        });
+        Ok(Some(session))
+    }
+
+    /// One call: dispatch it, answer it, and keep the connection's book in order.
+    async fn run_call(&self, call: Call, cancel: oneshot::Receiver<()>) {
+        let Call {
+            id,
+            method,
+            args,
+            session,
+            frames,
+            in_flight,
+        } = call;
+        let (events, mut streamed) = mpsc::unbounded_channel::<(crate::tools::Stream, String)>();
+        // Output is forwarded from its own task, and joined before the answer, so a
+        // client reading the wire sees a call's events before its result.
+        let events_out = frames.clone();
+        let forward = tokio::spawn(async move {
+            while let Some((stream, text)) = streamed.recv().await {
+                let _ = events_out.send(Frame::Event {
+                    id,
+                    event: "output".to_string(),
+                    stream: Some(stream.as_str().to_string()),
+                    text: Some(text),
+                    change: None,
+                });
+            }
+        });
+
+        let outcome = tokio::select! {
+            outcome = self.dispatch(&method, args, &session, Some(&events)) => outcome,
+            _ = cancel => Err(ToolError::execution("aborted", "the call was cancelled")),
+        };
+        drop(events);
+        let _ = forward.await;
+        in_flight.lock().await.remove(&id);
+
+        let frame = match outcome {
+            Ok(value) => Frame::Result {
+                id,
+                ok: true,
+                value: Some(value),
+                error: None,
+            },
+            Err(error) => Frame::Result {
+                id,
+                ok: false,
+                value: None,
+                error: Some(WireError {
+                    kind: error.kind.as_str().to_string(),
+                    code: error.code,
+                    message: error.message,
+                    path: error.path,
+                    spill_path: None,
+                }),
+            },
+        };
+        let _ = frames.send(frame);
+    }
+
+    /// The method table.
+    async fn dispatch(
+        &self,
+        method: &str,
+        args: Option<Value>,
+        session: &Session,
+        events: Option<&EventSender>,
+    ) -> Result<Value, ToolError> {
+        match method {
+            "tool.list" => serde_json::to_value::<Vec<ToolDef>>(self.shared.registry.definitions())
+                .map_err(|error| ToolError::protocol(format!("the tool list: {error}"))),
+            "tool.call" => {
+                let args = args.unwrap_or_else(|| json!({}));
+                let name = args
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| ToolError::protocol("tool.call needs a tool name"))?;
+                let arguments = match args.get("arguments") {
+                    Some(arguments) => arguments.clone(),
+                    None => json!({}),
+                };
+                self.shared
+                    .registry
+                    .call(name, &arguments, session, events)
+                    .await
+            }
+            other => Err(ToolError::protocol(format!("no such method: {other}"))),
+        }
+    }
+}
+
+/// One call in flight, as the task that answers it sees it.
+struct Call {
+    id: u64,
+    method: String,
+    args: Option<Value>,
+    session: Arc<Session>,
+    frames: mpsc::UnboundedSender<Frame>,
+    in_flight: Arc<Mutex<HashMap<u64, oneshot::Sender<()>>>>,
+}
+
+/// `<socket>.token`: where the token that goes beside the socket lives, as pots puts it.
+pub fn token_path(socket: &Path) -> PathBuf {
+    let mut path = socket.as_os_str().to_owned();
+    path.push(".token");
+    PathBuf::from(path)
+}
+
+/// This process's uid.
+///
+/// From `/proc/self` rather than `getuid()`, because the workspace forbids `unsafe` and a
+/// libc call without it needs another crate. On a Linux host where this server is meant to
+/// run, the owner of this process is the owner of `/proc/self`.
+fn current_uid() -> i64 {
+    std::fs::metadata("/proc/self")
+        .map(|metadata| metadata.uid() as i64)
+        .unwrap_or(-1)
+}
+
+/// A token only this user can read: 32 bytes of `/dev/urandom`, base64url.
+fn random_token() -> std::io::Result<String> {
+    use base64::Engine;
+    use std::io::Read;
+    let mut bytes = [0u8; 32];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes))
+}
+
+/// Whether something already answers on this socket.
+async fn answers(socket: &Path) -> bool {
+    matches!(
+        tokio::time::timeout(Duration::from_millis(500), UnixStream::connect(socket)).await,
+        Ok(Ok(_))
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::token_path;
+    use std::path::Path;
+
+    #[test]
+    fn the_token_sits_beside_the_socket() {
+        assert_eq!(
+            token_path(Path::new("/run/user/700/tools.sock")),
+            Path::new("/run/user/700/tools.sock.token")
+        );
+    }
+}
