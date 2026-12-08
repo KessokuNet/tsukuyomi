@@ -29,10 +29,28 @@ use tsukuyomi_toolhost::{Connection, Hello, SocketToolHost};
 /// The socket a tool server listens on without being told: the user's runtime directory,
 /// beside pots' own sockets.
 pub fn default_socket() -> PathBuf {
-    match std::env::var_os("XDG_RUNTIME_DIR") {
-        Some(runtime) => PathBuf::from(runtime).join("tsukuyomi-tools.sock"),
+    if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
+        return PathBuf::from(runtime).join("tsukuyomi-tools.sock");
+    }
+    match runtime_directory() {
+        Some(runtime) => runtime.join("tsukuyomi-tools.sock"),
         None => PathBuf::from("/tmp/tsukuyomi-tools.sock"),
     }
+}
+
+/// `/run/user/<uid>`, for a process started without the session's environment (an
+/// `ssh host command`, a unit that did not import it): the directory is the one the user's
+/// uid names, not a guess.
+#[cfg(unix)]
+fn runtime_directory() -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let uid = std::fs::metadata("/proc/self").ok()?.uid();
+    Some(PathBuf::from(format!("/run/user/{uid}")))
+}
+
+#[cfg(not(unix))]
+fn runtime_directory() -> Option<PathBuf> {
+    None
 }
 
 /// A tool host for a session in `cwd`, as the loop will take it.

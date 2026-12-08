@@ -261,6 +261,10 @@ pub struct Me {
 #[derive(Debug, Clone, Deserialize)]
 pub struct Place {
     /// The place's address, `web:#<name>`.
+    ///
+    /// The list calls this field `place` and `POST /api/places` calls it `address`; they
+    /// are the same string, and both are accepted rather than making the caller care.
+    #[serde(alias = "address")]
     pub place: String,
     /// The room's name, what follows `web:#`.
     pub name: String,
