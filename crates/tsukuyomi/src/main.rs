@@ -7,6 +7,7 @@
 //!
 //! ```text
 //! tsukuyomi --help
+//! tsukuyomi migrate [--dry-run] [--to NAME]
 //! tsukuyomi __offline-half --dir DIR    (hidden: run a turn to its first checkpoint, print, exit)
 //! tsukuyomi __offline-finish --dir DIR  (hidden: resume that turn, finish it, print)
 //! ```
@@ -22,9 +23,15 @@ Usage:
   tsukuyomi <command> [options]
 
 Commands:
+  migrate    Apply schema/migrations to the configured database, in order, once each.
+             --dry-run  say what would be applied, write nothing
+             --to NAME  stop after the named migration (such as 0003_orchestration)
   run        Run as a bot: open the configured channels, take wakes, answer. (not yet)
   --help     This text.
   --version  Print the version.
+
+migrate reads SURREAL_URL, SURREAL_NS, SURREAL_DB and SURREALDB_AUTH (see tsukuyomi-store),
+and creates the namespace and database if they are not there.
 
 Nothing is wired to a chat surface yet: `crates/tsukuyomi` has the channels, wakes and
 children modules as stubs, and the loop (`tsukuyomi-core`) is complete and tested. See
@@ -53,6 +60,27 @@ async fn main() -> anyhow::Result<()> {
         }
         "--version" | "-V" => {
             println!("tsukuyomi {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        "migrate" => {
+            let dry_run = rest.iter().any(|argument| argument == "--dry-run");
+            let up_to = match rest.iter().position(|argument| argument == "--to") {
+                Some(index) => match rest.get(index + 1) {
+                    Some(name) => Some(name.as_str()),
+                    None => bail!("--to needs a migration name, such as 0003_orchestration"),
+                },
+                None => None,
+            };
+            let names = tsukuyomi::migrate::run(up_to, dry_run).await?;
+            if names.is_empty() {
+                println!("nothing to apply: the schema is up to date");
+            }
+            for name in names {
+                println!(
+                    "{} {name}",
+                    if dry_run { "would apply" } else { "applied" }
+                );
+            }
             Ok(())
         }
         "run" => bail!(

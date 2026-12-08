@@ -138,6 +138,15 @@ impl SurrealRunStore {
         Ok(Self::new(SurrealConfig::from_env()?))
     }
 
+    /// Run SurrealQL and fail on the first statement that did not succeed.
+    ///
+    /// The same door [`RunStore::save`] uses, opened for the statements that are not a save:
+    /// `tsukuyomi migrate` applies each migration file through this, with its ledger row in
+    /// the same body so the two are one transaction.
+    pub async fn execute(&self, query: &str) -> Result<Value> {
+        self.query(query).await
+    }
+
     /// Run SurrealQL and return the last statement's result.
     ///
     /// The endpoint takes the query as the body, with no separate variable mechanism, so

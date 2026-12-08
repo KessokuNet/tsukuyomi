@@ -1,0 +1,360 @@
+# Storage: the tsukuyomi schema
+
+tsukuyomi keeps its state in its own SurrealDB namespace — **namespace `tsukuyomi`, database
+`kaguya`** — separate from pots' store (`kaguya`/`kaguya`, whose tables are `pots_gw_*`,
+`bot_*`, `memory`, `decision`, …). Nothing here reads, writes or migrates that one; it is
+kept where it is, ad-hoc, because that is what it has always been, and a rewrite is the
+moment to stop.
+
+The shape is in `schema/migrations/*.surql` and is applied by `tsukuyomi migrate`. This
+document says what each table is for, why it is shaped that way, what is deliberately not
+modelled, and where the one-way doors are.
+
+Everything below was applied to a live SurrealDB 4.0.1 while it was written: the file list
+in `schema/migrations/` is the schema that ran, not a proposal. "Verified" in this document
+means "run against that server", with the command or the plan quoted.
+
+## Applying it
+
+```sh
+SURREAL_URL=… SURREAL_NS=tsukuyomi SURREAL_DB=kaguya SURREALDB_AUTH=… \
+  tsukuyomi migrate            # apply what is not applied yet
+  tsukuyomi migrate --dry-run  # say what would be applied
+  tsukuyomi migrate --to 0003_orchestration
+```
+
+`SURREAL_NS`/`SURREAL_DB` are read through `tsukuyomi-store`'s `SurrealConfig`, so the
+runner, the run store and everything else move together when the namespace does.
+
+The runner (`crates/tsukuyomi/src/migrate.rs`):
+
+* **creates the namespace and database** with one `DEFINE DATABASE IF NOT EXISTS … COMPATIBILITY 4`
+  — a fresh server needs nothing before it, and one that already has the schema is unaffected;
+* applies **each file and its ledger row in one request and one explicit transaction**
+  (`BEGIN … COMMIT`), so "the DDL ran" and "it is recorded" are one fact. A multi-statement
+  body alone is *not* atomic — the server keeps the statements that succeeded — which is why
+  the transaction is explicit;
+* **reads the ledger first** and skips what is applied. A file whose checksum differs from
+  the one it was applied with is refused, not re-applied: forward-only in practice, not just
+  in the title;
+* keeps the files in the binary (`include_str!`), so `tsukuyomi migrate` cannot be run
+  against a schema directory that the running code was not built from.
+
+Why a subcommand and not surrealkit: the schema is part of the binary that depends on it,
+and the runner is ~150 lines with no new process to trust. surrealkit is the right answer if
+we later want static schema checks or a declarative diff — not a second source of truth
+today.
+
+**Idempotent, twice.** Every statement in every file is `IF NOT EXISTS`, so a file re-sent
+by hand converges (verified: all five files re-sent verbatim, every statement `OK`); and the
+ledger means the runner does not send it at all (verified: second run printed `skip` for all
+five).
+
+## The rules that decide the shape
+
+**1. A record field for the mandatory parent; an edge for the many-to-many.**
+An entry's conversation, a step's run, a tool call's step: every row has exactly one, every
+row is read with it, and an edge row per message would double the write and the table. So
+those are `record<…>` fields — and because SurrealDB projects through them, a flat export
+stays one query:
+
+```surql
+SELECT seq, role, text, step.model, step.provider, step.input_tokens
+  FROM entry WHERE conversation = $c ORDER BY seq;
+```
+
+An edge is for what carries a payload, is many-to-many, or is what you traverse: `spawned`
+(a conversation started a child), `about` (what a memory is about), `cited` (the message a
+memory came from), `carried` (a message carried a file).
+
+**2. Denormalise exactly what an export reads, and say which column is the truth.**
+`step.model` is what answered a call; `run.model` is what the run was configured with.
+`step.conversation` and `tool_call.run` are copies of what a traversal would give, because
+"every call in this conversation by model" and "every tool call in this run" are the two
+queries the dataset is made of, and both are indexed reads instead of two hops.
+
+**3. A computed field beats a rule the write path must remember.**
+`run.open` is the conversation while the run is in flight and `NONE` once it is not;
+`embedding.kind` is the source table name, derived with `record::tb($this.source)`. Neither
+can disagree with the record it is about, because neither is written by hand.
+
+**4. Uniqueness that is only true sometimes is a unique index on a computed `option`.**
+SurrealDB does not index `NONE` for uniqueness, so a field that is `NONE` except where the
+rule applies *is* a partial unique index. Two rules are enforced by the database rather than
+by the code:
+
+| rule | how | verified |
+| --- | --- | --- |
+| one run in flight per conversation | `run.open` + `UNIQUE` | a second in-flight run is refused: `Database index run_open already contains conversation:dm` |
+| one timer per `request_id`, and any number without one | `timer.request_id` + `UNIQUE` (NONE is not indexed) | the second `req-abc` refused; two timers with no id both accepted |
+
+**5. What the crate owns stays one column.**
+`run.checkpoint` is rig's `AgentRun` text (rig checks its own format version — reinterpreting
+it here would defeat that). `step.raw_request`/`raw_response` are the provider payloads.
+`entry.content` is rig's content parts, verbatim. What the *dataset* needs is typed; what the
+*library* needs is opaque, and stays that way on purpose.
+
+## The tables
+
+### The loop
+
+| table | holds |
+| --- | --- |
+| `conversation` | the id the loop is driven by (`key`, unique — exactly the string `RunStore::load` takes), the surface it belongs to, entry count and last activity |
+| `run` | one drive of the loop: `state`, `checkpoint` while in flight, turns, resumes, token totals, stop reason, error |
+| `entry` | one message of the transcript: `role`, `text`, rig's `content` parts, `seq` (unique per conversation), the run and step that produced it |
+| `step` | one model call: provider, model, four token counts, latency, stop reason, request size, raw request/response |
+| `tool_call` | one call of a batch: host, name, arguments, structured result, the text the model read, duration, ok/error, malformed |
+
+`entry` and `step` are separate tables rather than one, because a call can produce several
+entries (text plus two tool calls) and one entry can be read by several calls (the history),
+and because the thing Aperture wants a row per is the *call*.
+
+### Surfaces
+
+| table | holds |
+| --- | --- |
+| `place` | a channel, dm, group, thread, the terminal: `address` (unique), `channel`, `kind`, display name |
+| `person` | one platform identity: `address` (unique), `channel`, names, `bot` |
+
+### Orchestration
+
+| table | holds |
+| --- | --- |
+| `wake` | a reason to run a turn: `reason`, `trigger` (the entry/timer/child that caused it), the wake text verbatim, `state`, the run it started |
+| `child` | a background worker: brief, profile, model, state, outcome, its final answer, its own conversation (unique) |
+| `timer` | a wake at a time: `due_at`, note, state, `set_by`, `request_id` (unique when set) |
+| `routine` | a scheduled job: interval or cron, command/note, `next_at`, `failing` |
+| `routine_run` | one firing: result, exit code, last output lines, the child or wake it produced |
+
+### Traces
+
+| table | holds |
+| --- | --- |
+| `trace` | one episode: `trace_id` (unique), name, the conversation/run/wake it belongs to, root span, status |
+| `span` | one interval: `span_id` (unique), trace, `parent`, name, status, error, `attributes` as **data**, links, start/end |
+
+`attributes` is an object here, not a JSON string in a string column as it is in pots'
+`pots_gw_spans`: a dataset you cannot filter is a log. A span tree is a `parent` pointer and
+not an edge — a self-edge would double the rows of the highest-volume table here for a
+traversal nothing does.
+
+### Knowledge
+
+| table | holds |
+| --- | --- |
+| `memory` | a fact kept on purpose: `text`, `kind`, `quoted`, `at`, `superseded_by` |
+| `artifact` | a kept file: name, type, size, `sha256` (unique — the same bytes put twice are one artifact), bucket and key, extracted text |
+| `embedding` | one embedded text in the exact shape `rig-surrealdb` reads, plus `source` and `column` |
+
+### Edges and the ledger
+
+`spawned` (conversation → child), `about` (memory → person/place/conversation), `cited`
+(memory → entry), `carried` (entry → artifact), `schema_migration` (name, checksum,
+applied_at).
+
+## The queries this exists for
+
+Each of these is a query the code will actually run; each has the index that answers it.
+The plans are quoted from `EXPLAIN` on the live 4.0.1 server.
+
+| query | plan |
+| --- | --- |
+| the run in flight: `SELECT * FROM run WHERE open = $conversation` | `IndexScan … index: run_open` |
+| the transcript: `SELECT * FROM entry WHERE conversation = $c ORDER BY seq` | `IndexScan … index: entry_conversation_seq` (ordered, no sort) |
+| the wake queue: `SELECT * FROM wake WHERE state = 'pending' ORDER BY at LIMIT 1` | `IndexScan … index: wake_state_at` |
+| timers that came due: `WHERE state = 'armed' AND due_at <= time::now()` | `timer_state_due` |
+| routines due: `WHERE next_at <= time::now()` | `routine_next_at` |
+| children at work: `WHERE state = 'working'` | `child_state` |
+| fulltext memory: `SELECT text, search::score(1) FROM memory WHERE text @@ 'rust sdk'` | `FullTextScan … index: memory_text_ft` |
+| vector recall: `WHERE embedding <\|10,COSINE\|> $q` | `KnnTopK [field: embedding, k: 10, distance: Cosine]` |
+| spans of a trace: `WHERE trace = $t ORDER BY start_at` | `IndexScan … index: span_trace` |
+| spans of a conversation: `WHERE conversation = $c ORDER BY start_at` | `span_conversation` |
+| embeddings by kind: `WHERE kind = 'memory'` | `IndexScan … index: embedding_kind_at` |
+| one episode, whole | the export below |
+
+An episode, in one statement (verified against fixture data):
+
+```surql
+LET $c = conversation:dm;
+RETURN {
+  conversation: (SELECT key, kind FROM $c),
+  runs:     (SELECT id, state, turns FROM run WHERE conversation = $c ORDER BY started_at),
+  steps:    (SELECT run, turn, model, provider, input_tokens, output_tokens, latency_ms, stop_reason
+               FROM step WHERE conversation = $c ORDER BY at),
+  tool_calls: (SELECT run, name, arguments, result, duration_ms, ok FROM tool_call
+               WHERE run IN (SELECT VALUE id FROM run WHERE conversation = $c) ORDER BY at),
+  transcript: (SELECT seq, role, text FROM entry WHERE conversation = $c ORDER BY seq)
+};
+```
+
+## Recall: `rig-surrealdb` 0.47.2
+
+Read at `rig-surrealdb-0.47.2/src/lib.rs` (378 lines), fetched from
+`https://static.crates.io/crates/rig-surrealdb/rig-surrealdb-0.47.2.crate`. Everything below
+is from that source or from running it against 4.0.1 — not from memory.
+
+**What it writes.** `insert_documents` serialises each document to a JSON **string** and
+`.create()`s one record per document with exactly three fields:
+
+```rust
+struct CreateRecord { document: String, embedded_text: String, embedding: Vec<f64> }
+```
+
+The table defaults to `documents` and is configurable (`SurrealVectorStore::new(…, Some("embedding"), …)`).
+`.create()` with no id means **a random record id per insert**, so re-embedding the same text
+twice is two rows that nothing can tell apart — and nothing can delete.
+
+**What it reads.** `top_n`/`top_n_ids` run:
+
+```surql
+SELECT id, document, embedded_text, vector::similarity::cosine($vec, embedding) AS distance
+  FROM type::table($tablename)
+ WHERE vector::similarity::cosine($vec, embedding) >= $threshold AND $filter
+ ORDER BY distance DESC LIMIT $limit
+```
+
+Three things follow, all checked:
+
+1. **Its bundled example migration contradicts it.** `examples/migrations.surql` declares
+   `DEFINE FIELD document TYPE object`, while the code writes a string. Following the
+   example gives a SCHEMAFULL table that rejects every insert. We pin `document TYPE string`.
+2. **The filter does not filter.** `$filter` is bound as a *string* (`SurrealSearchFilter`
+   renders a predicate into one). On 4.0.1 a string bound into `WHERE … AND $filter` is
+   truthy, so every row passes: `LET $f = "n = 99"; SELECT * FROM rows WHERE true AND $f`
+   returned all rows. The crate's `eq`/`gt`/`contains`/`matches`/`regex` filter builders are
+   therefore decoration on this server.
+3. **The vector index is never used.** The score is `vector::similarity::cosine` in `WHERE`
+   and `ORDER BY`, and the plan is `Filter → Sort → Limit` over a `TableScan`; `KnnTopK`
+   appears only for the `<|K,DIST|>` operator. At 10⁵ rows a scan is fine, at 10⁷ it is not.
+
+And one risk to settle before wiring, not a schema matter: the crate pins **`surrealdb` 3.3.5**
+(`protocol-ws`, `kv-mem`) while the server is **4.0.1** and the SDK's newest is 4.0.2. Whether
+a 3.3.5 WebSocket client talks to a 4.0.1 server is **unverified** here — there is no Rust
+toolchain on this machine, and it is not something `curl` can answer.
+
+### The choice: the vector store is the seam for recall, not the record store
+
+`memory`, `artifact` and `entry` are typed tables. `embedding` is a separate index table that
+points at them:
+
+```
+embedding: source (record, required) · column ("text", "about", "text#3") · kind (computed)
+          · document (string, rig's JSON) · embedded_text · embedding[1024] · model · hash
+```
+
+and `rig-surrealdb` reads it by being constructed with that table name. Why this and not a
+`documents` table that *is* the memory:
+
+* a vector store as the record store makes every schema change a re-embedding — the moment
+  `memory` gains a column, the row that carries it is the row that carries the vector;
+* its ids are random, so a hit cannot be tied back to a record except by parsing `document`
+  — and re-embedding duplicates;
+* one record can deserve several embeddings (`text`, `about`, later chunked `text#3`), which
+  a one-row-per-document table cannot express without inventing ids.
+
+The cost of the choice is that `insert_documents` **cannot** be the writer: `source` is
+required, and rig's insert does not set it (verified: a row written with exactly its three
+fields is refused with `Expected record<memory|artifact|entry> but found NONE`). tsukuyomi
+writes `embedding` itself — upsert keyed by `(source, column)`, `hash` to skip unchanged
+text, `document` filled so a `top_n::<T>` hit can be mapped back — and uses the crate as the
+*read* seam. If a later decision wants the crate's writer, the migration is one line
+(`source TYPE option<record>`), and the price is stated above: no link back, duplicates on
+re-embed, no way to delete a stale one.
+
+### Where a hand-rolled `VectorStore` would be needed
+
+Three needs, all plausible, none of which the crate can serve on this server:
+
+* **hybrid retrieval** — BM25 from `memory_text_ft` and KNN from `embedding_vector`, fused
+  by rank, in one query; the crate only does the vector half;
+* **graph-restricted recall** — "memory about this person", `WHERE ->about->person CONTAINS $p`,
+  or "this conversation's artifacts"; the crate's filter path is inert (finding 2);
+* **the index actually being used** — `<|K,COSINE|>` instead of a scan (finding 3).
+
+The schema is shaped so that a hand-rolled `impl VectorStore` (or a plain query in
+`tsukuyomi-store`) costs nothing extra: `source`/`column`/`kind` are there, both the fulltext
+and the vector index are on the tables the query would read, and `search::score(1)` gives
+BM25 scores the same way `vector::similarity::cosine` gives similarity scores.
+
+## Changing the schema, forward-only
+
+* **Add a column, a table, an index:** a new file in `schema/migrations/`, `IF NOT EXISTS`,
+  and one line in `MIGRATIONS`.
+* **Change a column's type or default:** `DEFINE FIELD OVERWRITE …` in a new file. It changes
+  the check on future writes; it does **not** convert a byte that is already stored. A
+  tightening is a data migration wearing a schema change's clothes — write both.
+* **Remove something:** `REMOVE FIELD`/`REMOVE TABLE` in a new file, after the code that
+  reads it is gone. The ledger keeps the sequence visible.
+* **Never edit an applied file.** It is refused by checksum, and the refusal is the point:
+  the file is the record of what a database has lived through.
+
+## The one-way doors of SCHEMAFULL
+
+Schemaful is a bet that the code's shapes are worth enforcing. What it costs, honestly:
+
+* **A write that misses a field fails in the agent loop, at the worst moment.** That is why
+  the loose things are loose on purpose: `entry.content` and `step.raw_*` and `span.attributes`
+  are `FLEXIBLE` objects, and every field that could legitimately be absent is `option<…>`.
+  The strict fields are the ones the code cannot do without anyway.
+* **Enum types make states a migration.** Adding a `wake.reason` is a schema change. That is
+  deliberate — states are a state machine, and an unlisted one is a bug — but it is a real
+  friction the day a new channel needs a new kind of wake.
+* **A `record<A | B>` union closes the set of tables an edge may point at.** A new knowledge
+  table that a memory should be able to be "about" is a migration before it is a feature.
+* **Renames are a three-migration dance** (add, backfill, remove) instead of a `UPDATE`.
+* **Permissions are not modelled.** The runtime uses the root credential, and every table
+  defaults to `PERMISSIONS NONE`, so any other user gets nothing — safe, but the day there is
+  a scoped user, that is a permission migration across all 22 tables.
+* **The schema is per database, including analyzers.** `tsukuyomi_text` had to be defined in
+  this namespace; a second deployment (a staging namespace, a second bot) gets its own copy,
+  because `DEFINE ANALYZER` does not cross databases.
+
+## Not modelled yet, deliberately
+
+* **Platform events as a table.** What the model saw is `entry`; why it ran is `wake`. A
+  third copy of a Discord payload would be a third thing to keep consistent, for a replay
+  feature nobody has asked for. `wake.raw` keeps the payload that made a wake confusing.
+* **Cross-channel identity.** `person` is one row per address; the same human on Discord and
+  Slack is two rows. When it matters, copy the shape the fleet's own store uses (a stable
+  name plus a `handles[]` array), not an `identity` column invented here.
+* **Tenants and row-level permissions.** One bot, one namespace, root credential.
+* **Tool catalogues.** The tool host advertises definitions per run; `tool_call` records what
+  was called. "What existed" versus "what was called" is not answerable yet.
+* **Prompts as records.** The preamble is inside `step.raw_request`, not a versioned
+  `prompt` row.
+* **Compaction.** A summarised conversation currently looks like entries disappearing and
+  `seq` renumbering; there is no `compaction` row saying it happened.
+* **Money.** Tokens are recorded; prices move, so a price belongs in a lookup joined at query
+  time, never in `step`.
+* **Session-per-client surfaces.** An ACP channel — an editor driving the agent, one session
+  per client with its own cwd and identity — would be a `conversation` of kind `acp` keyed by
+  the client, with `place`/`person` replaced by a client id; the loop needs nothing new, but
+  the key is the channel module's decision (`channels.rs` already says so), not the store's.
+
+## What was verified, and how
+
+Server `surrealdb-4.0.1` (the fleet's), namespace `tsukuyomi` created for this work.
+
+* All five files applied in order through the same preflight/transaction/ledger shape as
+  `migrate`: five ledger rows, `INFO FOR DB` shows 22 tables and the `tsukuyomi_text` analyzer.
+* Re-run: all five `skip`. Re-sent verbatim without the ledger: every statement `OK`.
+* A deliberate duplicate in a transaction rolled back the whole file (the table created by
+  the same body did not exist afterwards), which is what makes "the DDL ran" and "the ledger
+  row exists" one fact.
+* The two uniqueness rules above fired when they should and did not fire when they should not.
+* `EXPLAIN` on the twelve queries listed: index scans, a `FullTextScan`, a `KnnTopK` for the
+  KNN operator, and a `Filter → Sort` for the shape `rig-surrealdb` runs (the finding).
+* A full fixture episode (conversation, run, step, entries, tool call, wake, child, timer,
+  routines, trace, spans, memory, artifact, embedding) inserted and exported, twice, in a
+  scratch database that was then removed.
+* The 1024 dimensions are `embed.qwen3`'s and the fleet's own: the pots store's `embedding`
+  table has 89,979 rows under a `DISKANN DIMENSION 1024` index, written by the worker whose
+  subject is `embed.qwen3`.
+
+Not verified, and needing a build somewhere with a toolchain: `crates/tsukuyomi/src/migrate.rs`
+has never been compiled (there is no Rust toolchain on the machine this was written on), and
+`Cargo.lock` needs a refresh for the `sha2` dependency (`0.11.3` is already resolved in it via
+another crate, so the lock diff is the one added edge). The unit tests in that module cover
+the ordering, the skip, the drift refusal and `--to`; they are the part most worth running
+first.
