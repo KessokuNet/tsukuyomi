@@ -314,8 +314,9 @@ impl Server {
         if text.trim().is_empty() {
             return Err(invalid("the prompt is empty: send a text block"));
         }
+        let sender = cx.clone();
         cx.spawn(async move {
-            let answer = follow(&sessions, &session, &live, text, timeout, &cx).await;
+            let answer = follow(&sessions, &session, &live, text, timeout, &sender).await;
             responder.respond_with_result(answer)
         })?;
         Ok(())

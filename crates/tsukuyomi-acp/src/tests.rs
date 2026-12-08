@@ -350,12 +350,17 @@ where
                 },
                 agent_client_protocol::on_receive_notification!(),
             )
-            .connect_with(client, async |cx| body(cx, collected).await),
+            .connect_with(client, async |cx| {
+                body(cx, collected)
+                    .await
+                    .map_err(|error| acp::Error::internal_error().data(error.to_string()))
+            }),
     )
     .await;
     running.abort();
     match result {
-        Ok(answer) => answer,
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => anyhow::bail!("the client ended with {error}"),
         Err(_) => anyhow::bail!("the connection did not finish in 20 seconds (a hang)"),
     }
 }
