@@ -223,15 +223,51 @@ Three things follow, all checked:
    renders a predicate into one). On 4.0.1 a string bound into `WHERE … AND $filter` is
    truthy, so every row passes: `LET $f = "n = 99"; SELECT * FROM rows WHERE true AND $f`
    returned all rows. The crate's `eq`/`gt`/`contains`/`matches`/`regex` filter builders are
-   therefore decoration on this server.
+   therefore decoration — on this server and, as the probe below shows, on its own.
 3. **The vector index is never used.** The score is `vector::similarity::cosine` in `WHERE`
-   and `ORDER BY`, and the plan is `Filter → Sort → Limit` over a `TableScan`; `KnnTopK`
-   appears only for the `<|K,DIST|>` operator. At 10⁵ rows a scan is fine, at 10⁷ it is not.
+   and `ORDER BY`, so the plan is a `TableScan` with a sort on top of it (4.0.1:
+   `Filter → Sort → Limit`; 3.3.5 fuses the predicate into the scan and sorts what it finds);
+   `KnnTopK` appears only for the `<|K,DIST|>` operator. At 10⁵ rows a scan is fine, at 10⁷ it
+   is not.
 
-And one risk to settle before wiring, not a schema matter: the crate pins **`surrealdb` 3.3.5**
-(`protocol-ws`, `kv-mem`) while the server is **4.0.1** and the SDK's newest is 4.0.2. Whether
-a 3.3.5 WebSocket client talks to a 4.0.1 server is **unverified** here — there is no Rust
-toolchain on this machine, and it is not something `curl` can answer.
+### It cannot be used against this server
+
+The crate pins **`surrealdb` 3.3.5** (`protocol-ws`, `kv-mem`); the fleet's server is
+**4.0.1**. That is not a suspicion any more: a probe built with the crate and that exact client
+is refused when it connects.
+
+```text
+Error: connecting over wss
+Caused by: server version `4.0.1` does not match the range supported by the client
+           `>=3.0.0-alpha.1, <4.0.0`
+```
+
+The check is `Surreal::check_server_version` in `surrealdb-3.3.5/src/lib.rs`, it runs during
+connect, and it has no off switch — its only escape is a server configured to deny the
+`version` RPC, which is not something to do to a bot's storage. `rig-surrealdb`'s newest
+published version is 0.47.2, so no release pins the 4.x SDK yet.
+
+The same probe against the crate's **own** embedded 3.3.5 engine shows the rest of the findings
+are the crate's and not the server's:
+
+| what the probe did | what happened on 3.3.5 |
+| --- | --- |
+| insert through the crate's example schema (`document TYPE object`) | refused: `Expected object but found '"pasta carbonara"'` |
+| insert three documents into a rig-shaped table | three rows, ids `plain:du54fw1rvn015odlei7u`, `plain:f1wv7714lc4lhwn3b0gs`, `plain:xyiavteizmi85mrxn9jb` — random, as read from the source |
+| insert the same document again | four rows: re-embedding duplicates and there is no row to delete |
+| `top_n` | works: 2 hits, best score 0.9962 |
+| `top_n` with `SurrealSearchFilter::eq("embedded_text", "nothing matches this")` | 2 hits — the filter does nothing on its own engine either |
+| `EXPLAIN` on the query the crate runs, with the predicate written inline instead of bound | `TableScan … pre_decode_filter: no, topk_pushdown: no` |
+
+The last row is the useful one: the predicate filters when it is part of the query, and the
+filter builder's string bind is what neutralises it. So a fork of the crate has a two-line fix
+for that, and none for the version gap.
+
+Taking the crate also takes `surrealdb`'s `kv-mem` engine, which brings `object_store` (ring)
+and `jsonwebtoken` (aws-lc-rs): **both** rustls providers end up enabled, and the process
+panics on its first TLS connection unless something calls `CryptoProvider::install_default`.
+That is a wiring consequence, not a schema one, but it is the kind of thing a build finds and
+a review does not.
 
 ### The choice: the vector store is the seam for recall, not the record store
 
@@ -254,8 +290,9 @@ and `rig-surrealdb` reads it by being constructed with that table name. Why this
   a one-row-per-document table cannot express without inventing ids.
 
 The cost of the choice is that `insert_documents` **cannot** be the writer: `source` is
-required, and rig's insert does not set it (verified: a row written with exactly its three
-fields is refused with `Expected record<memory|artifact|entry> but found NONE`). tsukuyomi
+required, and rig's insert does not set it. Against this schema the crate's own insert is
+refused on the first required field it does not write — `hash`, and `source` after it — so the
+writer is ours whatever the crate does. tsukuyomi
 writes `embedding` itself — upsert keyed by `(source, column)`, `hash` to skip unchanged
 text, `document` filled so a `top_n::<T>` hit can be mapped back — and uses the crate as the
 *read* seam. If a later decision wants the crate's writer, the migration is one line
@@ -264,7 +301,9 @@ re-embed, no way to delete a stale one.
 
 ### Where a hand-rolled `VectorStore` would be needed
 
-Three needs, all plausible, none of which the crate can serve on this server:
+Three needs, none of which the crate can serve on this server — and, after the version check
+above, three reasons a hand-rolled `impl VectorStore` over `surrealdb` 4.x is the live option
+rather than the fallback:
 
 * **hybrid retrieval** — BM25 from `memory_text_ft` and KNN from `embedding_vector`, fused
   by rank, in one query; the crate only does the vector half;
@@ -356,9 +395,10 @@ Server `surrealdb-4.0.1` (the fleet's), namespace `tsukuyomi` created for this w
   table has 89,979 rows under a `DISKANN DIMENSION 1024` index, written by the worker whose
   subject is `embed.qwen3`.
 
-Not verified, and needing a build somewhere with a toolchain: `crates/tsukuyomi/src/migrate.rs`
-has never been compiled (there is no Rust toolchain on the machine this was written on), and
-`Cargo.lock` needs a refresh for the `sha2` dependency (`0.11.3` is already resolved in it via
-another crate, so the lock diff is the one added edge). The unit tests in that module cover
-the ordering, the skip, the drift refusal and `--to`; they are the part most worth running
-first.
+* The migrations were built and tested: `cargo check -p tsukuyomi --all-targets` and
+  `cargo test --workspace` are clean, and the six tests in `migrate.rs` — ordering, skip, drift
+  refusal, `--to`, checksum, identifier — pass. `Cargo.lock` gained the one edge (`sha2`,
+  already resolved at 0.11.3), no new package.
+* `rig-surrealdb` 0.47.2 was built and run twice: refused by the 4.0.1 server at connect, then
+  run against its own embedded 3.3.5 engine for the table above. That probe is not in the
+  repository; it is a throwaway crate, and what it proved is here.
