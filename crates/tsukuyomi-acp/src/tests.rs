@@ -353,7 +353,7 @@ where
             .connect_with(client, async |cx| {
                 body(cx, collected)
                     .await
-                    .map_err(|error| acp::Error::internal_error().data(error.to_string()))
+                    .map_err(|error| agent_client_protocol::Error::internal_error().data(error.to_string()))
             }),
     )
     .await;
