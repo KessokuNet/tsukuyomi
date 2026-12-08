@@ -282,10 +282,6 @@ enum Run {
     /// A built-in in this crate.
     Builtin(RunFn),
     /// An MCP tool of one of this host's own servers.
-    #[allow(
-        dead_code,
-        reason = "the session that serves MCP tools arrives with its client"
-    )]
     Mcp { server: String, tool: String },
 }
 
@@ -296,6 +292,9 @@ enum Run {
 /// complete and the agent side only has to prefix the host.
 pub struct Registry {
     entries: Vec<Entry>,
+    /// The MCP servers this host runs, when it has any: their tools are entries too, and
+    /// the calls go through here.
+    mcp: Option<std::sync::Arc<crate::mcp::McpHost>>,
 }
 
 impl std::fmt::Debug for Registry {
@@ -336,7 +335,25 @@ impl Registry {
                 Box::pin(bash::call(session, args, events))
             }),
         ];
-        Self { entries }
+        Self { entries, mcp: None }
+    }
+
+    /// Add the tools of this host's own MCP servers, as `<server>.<tool>`.
+    ///
+    /// A name a built-in already has is left alone: the host's own tools are what it
+    /// promises, and an MCP server cannot take `read` away from it.
+    pub fn with_mcp(mut self, mcp: std::sync::Arc<crate::mcp::McpHost>) -> Self {
+        for (server, tool, definition) in mcp.catalog() {
+            if self.contains(&definition.name) {
+                continue;
+            }
+            self.entries.push(Entry {
+                definition,
+                run: Run::Mcp { server, tool },
+            });
+        }
+        self.mcp = Some(mcp);
+        self
     }
 
     /// The definitions to advertise, in the greeting and from `tool.list`.
@@ -369,9 +386,12 @@ impl Registry {
             .ok_or_else(|| ToolError::protocol(format!("no such tool: {name}")))?;
         match &entry.run {
             Run::Builtin(run) => run(session, arguments, events).await,
-            Run::Mcp { server, tool } => Err(ToolError::protocol(format!(
-                "the MCP tool {server}.{tool} is advertised but no session serves it"
-            ))),
+            Run::Mcp { server, tool } => match &self.mcp {
+                Some(mcp) => mcp.call(server, tool, arguments).await,
+                None => Err(ToolError::protocol(format!(
+                    "the MCP tool {server}.{tool} is advertised but no server serves it"
+                ))),
+            },
         }
     }
 }

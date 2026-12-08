@@ -34,10 +34,20 @@
 //! The built-ins are pots' own, with the same JSON shapes and the same words:
 //! `read`, `write`, `edit`, `grep`, `find`, `bash`. [`tools`] says per tool where this
 //! server is faithful to the TypeScript originals and where it deliberately differs.
+//!
+//! # This host's own MCP servers
+//!
+//! The config carries an `mcp` list of servers that belong to *this* machine — a child
+//! process speaking MCP on its stdin and stdout, or (in the config, and refusing clearly
+//! until it is wired) a streamable-HTTP endpoint. Their tools join the catalog as
+//! `<server>.<tool>`, so the greeting is everything a client needs: the agent prefixes the
+//! host's name when it merges catalogs, and a server never has to know about host prefixes.
+//! [`mcp`] says how a call is proxied.
 
 #![forbid(unsafe_code)]
 
 pub mod config;
+pub mod mcp;
 pub mod server;
 pub mod tools;
 

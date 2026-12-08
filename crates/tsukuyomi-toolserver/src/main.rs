@@ -13,6 +13,9 @@
 use std::path::PathBuf;
 
 use clap::Parser;
+use std::sync::Arc;
+
+use tsukuyomi_toolserver::mcp::McpHost;
 use tsukuyomi_toolserver::{Config, Registry, Server};
 
 #[derive(Debug, Parser)]
@@ -58,7 +61,11 @@ async fn main() -> anyhow::Result<()> {
         .or_else(|| config.host_name.clone())
         .unwrap_or_else(machine_name);
 
-    let registry = Registry::builtin();
+    let mut registry = Registry::builtin();
+    if !config.mcp.is_empty() {
+        let mcp = McpHost::connect(&config.mcp).await;
+        registry = registry.with_mcp(Arc::new(mcp));
+    }
     let server = Server::new(host_name.clone()).with_registry(registry);
 
     if arguments.stdio {
