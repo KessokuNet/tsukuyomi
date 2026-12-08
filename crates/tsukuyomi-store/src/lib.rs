@@ -14,11 +14,22 @@
 //! one, because the trait's unit is the pair: a turn that ends clears the run *and* appends
 //! its messages, and half of that is either a lost turn or a repeated one.
 //!
-//! Talking to the server over its HTTP `/sql` endpoint rather than through the Rust SDK is
-//! a stand-in, not a preference: a store is three statements, and the SDK is a large
-//! dependency that would bring its own transport, TLS and async story into a crate with two
-//! methods. The SDK is also where a real transaction lives — see the `TODO(transact)` in
-//! [`SurrealRunStore::save`].
+//! # Two stores, two shapes
+//!
+//! The schema the rewrite is moving to — `schema/migrations`, applied by `tsukuyomi migrate` —
+//! is described as Rust types in [`model`], one type per table, and used through the three
+//! calls in [`typed`]. That is the store to build on, and it talks to the server through the
+//! official `surrealdb` 4.x SDK.
+//!
+//! [`SurrealRunStore`] above is the older pair store: two tables (`tsukuyomi_run`,
+//! `tsukuyomi_conversation`) that the schema does not define, written with the checkpoint and
+//! the message list as their only columns, over the HTTP `/sql` endpoint. It stays because the
+//! loop is driven through it today and its behaviour is what `tests/resume.rs` proves; it is
+//! the thing [`model`] will replace, not a second description of it. Nothing in this crate
+//! writes one shape both ways.
+
+pub mod model;
+pub mod typed;
 
 use std::fmt;
 
@@ -26,6 +37,8 @@ use async_trait::async_trait;
 use rig_core::completion::Message;
 use serde_json::Value;
 use tsukuyomi_core::{Checkpoint, Error, Result, RunStore, Stored, TurnState};
+
+pub use typed::TypedStore;
 
 /// The table a run in flight lives in.
 pub const RUN_TABLE: &str = "tsukuyomi_run";

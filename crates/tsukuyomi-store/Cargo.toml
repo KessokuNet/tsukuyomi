@@ -14,6 +14,11 @@ reqwest.workspace = true
 rig-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# The official client for the schema's shapes; 4.x because the server is 4.0.1 and rig's
+# pinned 3.3.5 refuses it (proved in docs/storage.md).
+surrealdb.workspace = true
+# Only to choose a TLS provider: see `typed::connect`. Both are compiled into this tree.
+rustls = "0.23"
 
 [dev-dependencies]
 tokio.workspace = true

@@ -34,7 +34,10 @@ use std::collections::BTreeMap;
 
 use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
-use tsukuyomi_store::{SurrealConfig, SurrealRunStore};
+use surrealdb::Connection;
+use surrealdb::Surreal;
+use tsukuyomi_store::model::SchemaMigration;
+use tsukuyomi_store::{SurrealConfig, typed};
 
 /// One migration file, embedded in the binary.
 #[derive(Debug)]
@@ -126,12 +129,12 @@ pub fn to_apply<'a>(
 /// Apply the migrations that are not in the ledger yet, and return their names.
 ///
 /// With `dry_run`, nothing is written and the answer is what *would* be applied.
-pub async fn apply(
-    store: &SurrealRunStore,
+pub async fn apply<C: Connection>(
+    db: &Surreal<C>,
     up_to: Option<&str>,
     dry_run: bool,
 ) -> Result<Vec<String>> {
-    let applied = read_ledger(store).await?;
+    let applied = read_ledger(db).await?;
     let todo = to_apply(&applied, MIGRATIONS, up_to)?;
     let names: Vec<String> = todo.iter().map(|m| m.name.to_string()).collect();
     if dry_run {
@@ -150,10 +153,14 @@ pub async fn apply(
              CREATE type::record(\"{LEDGER}\", \"{name}\") SET name = \"{name}\", checksum = \"{sum}\";\n\
              COMMIT TRANSACTION;"
         );
-        store
-            .execute(&body)
+        db.query(body)
             .await
             .map_err(|error| anyhow::anyhow!("{error}"))
+            .and_then(|response| {
+                response
+                    .check()
+                    .map_err(|error| anyhow::anyhow!("{error}"))
+            })
             .with_context(|| format!("applying {name}"))?;
     }
     Ok(names)
@@ -162,45 +169,100 @@ pub async fn apply(
 /// Create the namespace and database if they are not there, then apply everything pending.
 pub async fn run(up_to: Option<&str>, dry_run: bool) -> Result<Vec<String>> {
     let mut config = SurrealConfig::from_env().map_err(|error| anyhow::anyhow!("{error}"))?;
+    // `SurrealConfig`'s defaults are the older pair store's (`kaguya`/`kaguya`), and a
+    // migration command that inherits them is one typo away from applying this schema into
+    // pots' database. The schema's home is `tsukuyomi`/`kaguya`, so that is the default here
+    // and the other one is refused.
+    config.namespace = env_or("SURREAL_NS", "tsukuyomi");
+    config.database = env_or("SURREAL_DB", "kaguya");
+    refuse_the_pots_namespace(
+        &config.namespace,
+        std::env::var("TSUKUYOMI_MIGRATE_ALLOW_ANY").as_deref() == Ok("1"),
+    )?;
     // The database and namespace names come from configuration, not from a message, but a
     // bare identifier is what the statement takes and a name with a dash is not one.
-    let database = identifier(&config.database)?.to_string();
-    let namespace = identifier(&config.namespace)?.to_string();
-    config.database = database;
-    config.namespace = namespace;
+    identifier(&config.database).map_err(|error| anyhow::anyhow!("{error}"))?;
+    identifier(&config.namespace).map_err(|error| anyhow::anyhow!("{error}"))?;
+    let db = typed::connect(&config)
+        .await
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    bootstrap(&db, &config.database).await?;
+    apply(&db, up_to, dry_run).await
+}
 
-    // A database and its namespace are not created by using them, and DEFINE DATABASE is
-    // the one statement that makes both: a fresh server needs nothing before this.
+/// Make the namespace and database exist, pinned to the query-language level the files were
+/// written for. A fresh server needs nothing before this, and a server that has them is
+/// unchanged.
+pub async fn bootstrap<C: Connection>(db: &Surreal<C>, database: &str) -> Result<()> {
+    identifier(database)?;
     let bootstrap = format!(
-        "DEFINE DATABASE IF NOT EXISTS {} COMPATIBILITY {COMPATIBILITY};",
-        config.database
+        "DEFINE DATABASE IF NOT EXISTS {database} COMPATIBILITY {COMPATIBILITY};"
     );
-    let store = SurrealRunStore::new(config);
-    store
-        .execute(&bootstrap)
+    db.query(bootstrap)
         .await
         .map_err(|error| anyhow::anyhow!("{error}"))
+        .and_then(|response| {
+            response
+                .check()
+                .map_err(|error| anyhow::anyhow!("{error}"))
+        })
         .context("creating the database")?;
-    apply(&store, up_to, dry_run).await
+    Ok(())
 }
 
 /// What the ledger holds, as name → checksum. An empty answer when the ledger does not exist
 /// yet, which is the first run.
-async fn read_ledger(store: &SurrealRunStore) -> Result<BTreeMap<String, String>> {
-    let value = store
-        .execute(&format!("SELECT name, checksum FROM {LEDGER};"))
-        .await
-        .map_err(|error| anyhow::anyhow!("{error}"))
-        .context("reading the migration ledger")?;
-    let mut applied = BTreeMap::new();
-    for row in value.as_array().map(Vec::as_slice).unwrap_or_default() {
-        let name = row.get("name").and_then(|value| value.as_str());
-        let checksum = row.get("checksum").and_then(|value| value.as_str());
-        if let (Some(name), Some(checksum)) = (name, checksum) {
-            applied.insert(name.to_string(), checksum.to_string());
-        }
+async fn read_ledger<C: Connection>(db: &Surreal<C>) -> Result<BTreeMap<String, String>> {
+    // The whole row, not two columns: `SchemaMigration` is the table's shape, and a
+    // projection would decode against a shape it is not. (A query that only wants a part
+    // of a row says so with its own struct — see docs/storage.md.)
+    let statement = format!("SELECT * FROM {LEDGER};");
+    let mut response = match db.query(statement).await {
+        Ok(response) => response,
+        // A database nothing has been applied to does not have the ledger table, and reading
+        // a table that is not there is an error in 4.x rather than an empty answer. That is
+        // the first run, not a failure.
+        Err(error) if no_such_table(&error) => return Ok(BTreeMap::new()),
+        Err(error) => return Err(anyhow::anyhow!("{error}")).context("reading the migration ledger"),
+    };
+    let rows: Vec<SchemaMigration> = match response.take(0) {
+        Ok(rows) => rows,
+        Err(error) if no_such_table(&error) => return Ok(BTreeMap::new()),
+        Err(error) => return Err(anyhow::anyhow!("{error}")).context("reading the migration ledger"),
+    };
+    Ok(rows.into_iter().map(|row| (row.name, row.checksum)).collect())
+}
+
+/// Whether an error is the server saying the ledger table does not exist yet.
+fn no_such_table(error: &dyn std::error::Error) -> bool {
+    let text = error.to_string();
+    text.contains(LEDGER) && text.contains("does not exist")
+}
+
+/// A variable's value, or `fallback` when it is unset or empty.
+fn env_or(name: &str, fallback: &str) -> String {
+    std::env::var(name)
+        .ok()
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| fallback.to_string())
+}
+
+/// Refuse to apply this schema into pots' namespace.
+///
+/// `kaguya` is the store the bot has been running on since before the rewrite: 285 tables of
+/// ad-hoc shapes, and a `person`, `place`, `memory` and `artifact` that are not these. A
+/// schema applied there would collide with them table by table. The override exists for a
+/// deliberate migration of that data, and for nothing else.
+fn refuse_the_pots_namespace(namespace: &str, allowed: bool) -> Result<()> {
+    if namespace == "kaguya" && !allowed {
+        bail!(
+            "refusing to apply this schema to namespace `kaguya`: that is pots' store, whose \
+             `person`, `place`, `memory` and `artifact` are not this schema's. Set SURREAL_NS to \
+             the namespace you mean (default `tsukuyomi`), or TSUKUYOMI_MIGRATE_ALLOW_ANY=1 to \
+             override this check on purpose"
+        );
     }
-    Ok(applied)
+    Ok(())
 }
 
 /// A name usable as a bare identifier in SurrealQL.
@@ -282,6 +344,14 @@ mod tests {
         assert!(to_apply(&applied, &migrations, Some("0001_base")).unwrap().is_empty());
 
         assert!(to_apply(&BTreeMap::new(), &migrations, Some("9999_nope")).is_err());
+    }
+
+    #[test]
+    fn the_pots_namespace_is_refused_unless_allowed() {
+        assert!(refuse_the_pots_namespace("tsukuyomi", false).is_ok());
+        assert!(refuse_the_pots_namespace("typetest_thing", false).is_ok());
+        assert!(refuse_the_pots_namespace("kaguya", false).is_err());
+        assert!(refuse_the_pots_namespace("kaguya", true).is_ok());
     }
 
     #[test]

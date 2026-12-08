@@ -17,14 +17,20 @@ means "run against that server", with the command or the plan quoted.
 ## Applying it
 
 ```sh
-SURREAL_URL=… SURREAL_NS=tsukuyomi SURREAL_DB=kaguya SURREALDB_AUTH=… \
-  tsukuyomi migrate            # apply what is not applied yet
-  tsukuyomi migrate --dry-run  # say what would be applied
-  tsukuyomi migrate --to 0003_orchestration
+SURREALDB_AUTH=… tsukuyomi migrate            # apply what is not applied yet
+SURREALDB_AUTH=… tsukuyomi migrate --dry-run  # say what would be applied
+SURREALDB_AUTH=… tsukuyomi migrate --to 0003_orchestration
 ```
 
-`SURREAL_NS`/`SURREAL_DB` are read through `tsukuyomi-store`'s `SurrealConfig`, so the
-runner, the run store and everything else move together when the namespace does.
+`SURREAL_URL`, `SURREALDB_AUTH` (or `SURREAL_AUTH`) and the namespace and database come from
+the same `SurrealConfig` the store reads, and the command **defaults to `tsukuyomi`/`kaguya`
+and refuses namespace `kaguya`** — the bot's own store, whose `person`, `place`, `memory` and
+`artifact` are different tables with the same names. That refusal is not theoretical: during
+this work a `migrate` with the old default (`kaguya`/`kaguya`, inherited from the pair store)
+applied `0001_base` into the bot's database before the guard existed. It was removed the same
+hour, table and analyzer only, and the store's own rows were untouched — but it is exactly the
+shape of accident this command must not be able to have again. `TSUKUYOMI_MIGRATE_ALLOW_ANY=1`
+exists for a deliberate migration of that data and for nothing else.
 
 The runner (`crates/tsukuyomi/src/migrate.rs`):
 
@@ -38,7 +44,9 @@ The runner (`crates/tsukuyomi/src/migrate.rs`):
   the one it was applied with is refused, not re-applied: forward-only in practice, not just
   in the title;
 * keeps the files in the binary (`include_str!`), so `tsukuyomi migrate` cannot be run
-  against a schema directory that the running code was not built from.
+  against a schema directory that the running code was not built from;
+* talks to the server through the **`surrealdb` 4.x SDK**, the same client the typed store
+  uses (`typed::connect`), so the DDL and the shapes it creates travel one way.
 
 Why a subcommand and not surrealkit: the schema is part of the binary that depends on it,
 and the runner is ~150 lines with no new process to trust. surrealkit is the right answer if
@@ -187,6 +195,134 @@ RETURN {
   transcript: (SELECT seq, role, text FROM entry WHERE conversation = $c ORDER BY seq)
 };
 ```
+
+## The same schema, as Rust types
+
+The DDL is the schema. `crates/tsukuyomi-store/src/model/` is the same schema written in a
+language that can check a call against it: one struct per table, one module per migration file
+(`conversation.rs` ↔ `0002_conversation.surql`, and so on), and one type for each of the
+columns that hold a closed set of values.
+
+```rust
+// crates/tsukuyomi-store/src/model/conversation.rs
+#[derive(SurrealValue, Debug, Clone, PartialEq)]
+pub struct Step {
+    pub id: Option<RecordId>,
+    pub run: RecordId,
+    pub conversation: RecordId,
+    pub turn: i64,
+    pub provider: String,
+    pub model: String,
+    pub input_tokens: i64,
+    // …
+    pub raw_request: Option<Object>,
+    pub at: Datetime,
+}
+```
+
+The conventions, and why each one is that one:
+
+* **A field's name is its column's name.** No `rename` attribute anywhere: a field called
+  `last_entry_at` is the column `last_entry_at`, so a rename is a visible diff in a review
+  instead of an invisible one at runtime.
+* **`id: Option<RecordId>`.** `None` is "the database names this row", which is what a row
+  being created carries; a row read back always has `Some`. Writing `Some(id)` names the row
+  yourself, which is how a natural key (a conversation's `key`, a place's `address`) becomes
+  the record id — the server accepts it in `CONTENT` and keeps it.
+* **A state is an enum, and the enum is the DDL's union**: `#[surreal(untagged,
+  rename_all = "snake_case")]`. This is not decoration — the derive's default form writes a
+  unit variant as `{"mention": {}}`, an object the server refuses for a `TYPE 'mention' | 'dm'
+  | …` column. `untagged` is what makes it a bare string, and an unknown value is a decode
+  error with no `#[surreal(other)]` fallback: a state the schema does not allow is a bug.
+* **An open payload is `Object` / `Option<Object>` / `Vec<Object>`, not a named type with a
+  `Value` inside.** `arguments`, `result`, `raw_request`, `attributes` and the parts of
+  `entry.content` are objects because a provider wrote them; the database does not know their
+  shape either, and a Rust type that claimed to would be lying louder than the DDL does.
+* **A computed column is in the struct and read-only in practice.** `run.open` and
+  `embedding.kind` are `VALUE …` fields the database recomputes on every write; the struct
+  carries them because a reader wants them, and whatever was sent is replaced. The round-trip
+  test asserts both (a run's `open` arrives filled in from `state`; an embedding's `kind`
+  arrives as `memory` from its `source`).
+
+The three calls these are used through are `TypedStore::create`, `select` and `relate`
+(`crates/tsukuyomi-store/src/typed.rs`): create a row and get it back as the database stored
+it, read one by id, write an edge. Everything else is a query, and a query that wants a
+different shape — a projection of four columns, a count, a traversal — declares its own small
+type rather than decoding into a whole-row struct. That is a real constraint of this
+approach and worth saying plainly: **a `SurrealValue` struct is a row, not a view.** Asking
+for `SELECT name, checksum` and decoding it into the table's type fails with `Expected
+datetime, got none` for the column you did not select. The migration runner hit exactly that
+and now reads `SELECT *` from its ledger; a query with its own projection gets its own type.
+
+### The SDK, and the two transports
+
+These types go through the official **`surrealdb` 4.x** client. Not 3.x: `rig-surrealdb`
+pins 3.3.5 and that client refuses this server outright at connect (`server version 4.0.1
+does not match the range supported by the client` — see the recall section below). The
+migration runner now goes through the same client, so the DDL and the shapes it creates are
+made by one transport.
+
+The older `SurrealRunStore` (the loop's pair store: one checkpoint and one message list per
+conversation) still talks to `/sql` over reqwest. That is deliberate and it is not a second
+description of the same tables: it writes `tsukuyomi_run` and `tsukuyomi_conversation`, two
+tables this schema does not define, and it will be replaced by a store over
+`conversation`/`run`/`entry` — with the `SurrealValue` types, when the loop is wired to them.
+Until then the two do not share a table, so they cannot disagree about one.
+
+One consequence of taking the SDK into this crate: the dependency tree compiles **both**
+rustls providers (reqwest's and the SDK's), and rustls panics rather than choose. `typed::connect`
+installs one when none is installed, which is why every caller of it gets a working TLS stack
+without knowing this.
+
+### How a type is kept in step with a migration
+
+1. **They land together.** A migration file and the type that describes it are one change; a
+   column added in a `.surql` without its field is a shape nobody can write.
+2. **The check is the round trip, not the review.** `crates/tsukuyomi/tests/roundtrip.rs`
+   writes one row of every table the migrations create, reads it back by id, and compares
+   what came back with what was written. Renamed column, retyped column, dropped column,
+   coerced value: it fails, and it names the field:
+
+   ```text
+   roundtrip: drift, renamed column: … Failed to deserialize field 'text_that_was_renamed'
+              on type 'EntryWithARenamedColumn': Expected string, got none
+   roundtrip: drift, retyped column: … Failed to deserialize field 'seq' on type
+              'EntryWithARetypedColumn': Expected datetime, got number
+   roundtrip: drift, unknown state:     Failed to decode RunState, no variants matched
+   ```
+
+   It needs a server, so it skips (loudly, with a line) when `SURREALDB_AUTH` is not set —
+   `cargo test --workspace` stays green on a machine with no database:
+
+   ```sh
+   SURREALDB_AUTH=… cargo test -p tsukuyomi --test roundtrip -- --nocapture
+   ```
+
+   and it writes **only** to a scratch namespace: `tsukuyomi_typetest` by default, or a name
+   starting with `typetest` from `TSUKUYOMI_TYPETEST_NS`. It refuses anything else, removes
+   and recreates its database on every run, and therefore proves the migrations apply to an
+   empty database each time.
+3. **A loosening is the one drift the test cannot see on decode alone.** A column that became
+   optional still decodes into `Option<T>`; that is what the comparison half of the round trip
+   is for — it compares what was written with what was read, not just that a decode happened.
+4. **A type is never loosened to make a migration pass.** If a shape cannot be expressed
+   against the DDL, that is a finding to report (see below), not a `Value` field.
+
+### What the types found
+
+Two things the DDL says that the types made visible, reported rather than quietly fixed:
+
+* **`span.links` is `array<record<span>>` while its comment says "such as the tool call a
+  model span waited for".** The server enforces the type: linking a span to a
+  `tool_call` id is refused with `Expected record<span> but found tool_call:…`. So either the
+  comment or the type is wrong, and the type is what runs. A model span that wants to point
+  at the call it waited for needs either `array<record<span | tool_call>>` in a new migration
+  or a different home for that link. The test now links span to span (what the DDL allows) and
+  the question is open.
+* **`run.open` and `embedding.kind` are computed, so a struct cannot set them** — which is
+  right, but it means a "create" type and a "read" type are the same type with two fields
+  nobody may write. Worth knowing before someone tries to write a run with `open: Some(…)` and
+  wonders why it changed.
 
 ## Recall: `rig-surrealdb` 0.47.2
 
@@ -396,9 +532,17 @@ Server `surrealdb-4.0.1` (the fleet's), namespace `tsukuyomi` created for this w
   subject is `embed.qwen3`.
 
 * The migrations were built and tested: `cargo check -p tsukuyomi --all-targets` and
-  `cargo test --workspace` are clean, and the six tests in `migrate.rs` — ordering, skip, drift
-  refusal, `--to`, checksum, identifier — pass. `Cargo.lock` gained the one edge (`sha2`,
-  already resolved at 0.11.3), no new package.
+  `cargo test --workspace` are clean, and the tests in `migrate.rs` — ordering, skip, drift
+  refusal, `--to`, checksum, identifier, the namespace guard — pass. `Cargo.lock` gained the
+  one edge (`sha2`, already resolved at 0.11.3), no new package.
+* **The types were written and read back against the live server**: five migrations applied by
+  the SDK runner to an empty database, then a row of every one of the 22 tables created,
+  read back by id and compared — including the edges, a 1024-dimension embedding (whose
+  `kind` the database computed as `memory`), and the traversals
+  (`conversation -> spawned -> child` returned the child's answer). The second in-flight run
+  for one conversation was refused, as the unique index says. The three drift shapes
+  (renamed column, retyped column, unknown state) all failed, naming the field. Output of the
+  run is in the pull request.
 * `rig-surrealdb` 0.47.2 was built and run twice: refused by the 4.0.1 server at connect, then
   run against its own embedded 3.3.5 engine for the table above. That probe is not in the
   repository; it is a throwaway crate, and what it proved is here.
