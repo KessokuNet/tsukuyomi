@@ -167,8 +167,7 @@ impl Server {
     pub async fn serve_stdio(self) -> std::io::Result<()> {
         let stdin = tokio::io::stdin();
         let stdout = tokio::io::stdout();
-        self.serve_half_close(stdin, stdout, HalfClose::Finish)
-            .await
+        self.serve_half_close(stdin, stdout, HalfClose::Finish).await
     }
 
     /// Serve one client on a pair of streams: what both transports do once they have one.
@@ -177,8 +176,7 @@ impl Server {
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
     {
-        self.serve_half_close(reader, writer, HalfClose::Cancel)
-            .await
+        self.serve_half_close(reader, writer, HalfClose::Cancel).await
     }
 
     /// The one connection loop, told what the end of the client's input means.

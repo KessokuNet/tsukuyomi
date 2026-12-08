@@ -6,7 +6,7 @@
 //! needs no network and no package manager to do it.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -52,12 +52,28 @@ for line in sys.stdin:
         send({"jsonrpc": "2.0", "id": identifier, "error": {"code": -32601, "message": "no such method"}})
 "#;
 
-fn scratch(name: &str) -> PathBuf {
+/// A scratch directory under `/var/tmp` that removes itself when the test ends.
+struct Scratch(PathBuf);
+
+impl std::ops::Deref for Scratch {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn scratch(name: &str) -> Scratch {
     let directory =
         PathBuf::from("/var/tmp").join(format!("tsukuyomi-mcp-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&directory);
     std::fs::create_dir_all(&directory).expect("a scratch directory");
-    directory
+    Scratch(directory)
 }
 
 fn fake() -> McpServerConfig {
@@ -195,7 +211,4 @@ async fn the_greeting_carries_the_mcp_tools_too() {
 
     drop(connection);
     task.abort();
-    let _ = std::fs::remove_file(&socket);
-    let _ = std::fs::remove_file(format!("{}.token", socket.display()));
-    let _ = std::fs::remove_dir_all(&directory);
 }

@@ -8,12 +8,28 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 use tsukuyomi_toolserver::{Registry, Session};
 
-fn scratch(name: &str) -> PathBuf {
+/// A scratch directory under `/var/tmp` that removes itself when the test ends.
+struct Scratch(PathBuf);
+
+impl std::ops::Deref for Scratch {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn scratch(name: &str) -> Scratch {
     let directory =
         PathBuf::from("/var/tmp").join(format!("tsukuyomi-tools-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&directory);
     std::fs::create_dir_all(&directory).expect("a scratch directory");
-    directory
+    Scratch(directory)
 }
 
 async fn call(session: &Session, tool: &str, arguments: Value) -> Result<Value, String> {
@@ -26,7 +42,7 @@ async fn call(session: &Session, tool: &str, arguments: Value) -> Result<Value, 
 #[tokio::test]
 async fn write_then_read_round_trips_through_the_filesystem() {
     let directory = scratch("write");
-    let session = Session::new(&directory);
+    let session = Session::new(&*directory);
 
     let wrote = call(
         &session,
@@ -54,7 +70,7 @@ async fn write_then_read_round_trips_through_the_filesystem() {
 #[tokio::test]
 async fn edit_replaces_once_and_refuses_an_ambiguous_match() {
     let directory = scratch("edit");
-    let session = Session::new(&directory);
+    let session = Session::new(&*directory);
     let file = directory.join("code.rs");
     std::fs::write(&file, "fn main() {\n    let x = 1;\n}\n").expect("a file");
 
@@ -118,7 +134,7 @@ async fn edit_replaces_once_and_refuses_an_ambiguous_match() {
 #[tokio::test]
 async fn grep_prints_paths_and_line_numbers() {
     let directory = scratch("grep");
-    let session = Session::new(&directory);
+    let session = Session::new(&*directory);
     std::fs::write(directory.join("one.txt"), "hello\nworld\nhello again\n").expect("a file");
     std::fs::write(directory.join("two.txt"), "nothing here\n").expect("a file");
 
@@ -139,7 +155,7 @@ async fn grep_prints_paths_and_line_numbers() {
 #[tokio::test]
 async fn find_walks_a_tree_and_respects_the_search_root() {
     let directory = scratch("find");
-    let session = Session::new(&directory);
+    let session = Session::new(&*directory);
     std::fs::create_dir_all(directory.join("src/nested")).expect("a tree");
     std::fs::write(directory.join("src/a.rs"), "").expect("a file");
     std::fs::write(directory.join("src/nested/b.rs"), "").expect("a file");
@@ -161,7 +177,7 @@ async fn find_walks_a_tree_and_respects_the_search_root() {
 #[tokio::test]
 async fn bash_answers_pots_shape_and_notes_a_nonzero_exit() {
     let directory = scratch("bash");
-    let session = Session::new(&directory);
+    let session = Session::new(&*directory);
 
     let ok = call(
         &session,
@@ -198,10 +214,9 @@ async fn bash_answers_pots_shape_and_notes_a_nonzero_exit() {
 #[tokio::test]
 async fn an_unknown_tool_is_a_protocol_failure() {
     let directory = scratch("unknown");
-    let session = Session::new(&directory);
+    let session = Session::new(&*directory);
     let error = call(&session, "nope", json!({}))
         .await
         .expect_err("no such tool");
     assert_eq!(error, "no such tool: nope");
-    let _ = std::fs::remove_dir_all(Path::new(&directory));
 }

@@ -15,15 +15,31 @@ use tsukuyomi_toolserver::Server;
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 
+/// A scratch directory under `/var/tmp` that removes itself when the test ends.
+struct Scratch(PathBuf);
+
+impl std::ops::Deref for Scratch {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// A directory of this test's own, under `/var/tmp`.
-fn scratch(name: &str) -> PathBuf {
+fn scratch(name: &str) -> Scratch {
     let directory = PathBuf::from("/var/tmp").join(format!(
         "tsukuyomi-toolserver-{}-{name}",
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&directory);
     std::fs::create_dir_all(&directory).expect("a scratch directory");
-    directory
+    Scratch(directory)
 }
 
 /// Start a server on `socket` and wait until it is listening.
@@ -40,12 +56,6 @@ async fn serve(socket: &Path, host_name: &str) -> tokio::task::JoinHandle<()> {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     panic!("the server never listened on {}", socket.display());
-}
-
-fn clean(directory: &Path, socket: &Path) {
-    let _ = std::fs::remove_file(socket);
-    let _ = std::fs::remove_file(tsukuyomi_toolserver::server::token_path(socket));
-    let _ = std::fs::remove_dir_all(directory);
 }
 
 #[tokio::test]
@@ -109,7 +119,6 @@ async fn a_socket_greets_names_its_host_and_reads_a_file() {
 
     drop(host);
     server.abort();
-    clean(&directory, &socket);
 }
 
 #[tokio::test]
@@ -144,7 +153,6 @@ async fn a_client_speaking_another_protocol_is_refused_with_both_versions() {
     );
 
     server.abort();
-    clean(&directory, &socket);
 }
 
 #[tokio::test]
@@ -167,7 +175,6 @@ async fn a_client_without_the_token_is_refused() {
     assert_eq!(answer["reason"], "not the owner of this socket");
 
     server.abort();
-    clean(&directory, &socket);
 }
 
 #[tokio::test]
@@ -271,7 +278,7 @@ async fn a_stdio_client_round_trips_without_a_socket() {
 
     drop(stdin);
     let _ = tokio::time::timeout(TIMEOUT, child.wait()).await;
-    clean(&directory, &directory.join("unused.sock"));
+
 }
 
 #[tokio::test]
@@ -339,7 +346,6 @@ async fn a_cancelled_call_answers_aborted_and_stops_its_command() {
     assert_eq!(result["error"]["code"], "aborted");
 
     server.abort();
-    clean(&directory, &socket);
 }
 
 #[tokio::test]
@@ -398,5 +404,5 @@ async fn a_stdio_client_that_closes_its_input_still_gets_its_answers() {
     assert_eq!(result["value"]["output"], "answered\n");
 
     let _ = tokio::time::timeout(TIMEOUT, child.wait()).await;
-    clean(&directory, &directory.join("unused.sock"));
+
 }
