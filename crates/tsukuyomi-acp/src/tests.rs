@@ -560,6 +560,11 @@ async fn a_prompt_for_a_session_nobody_opened_is_an_error_not_a_guess() -> Resul
     let updates = collector();
     let server = server(&fake);
     with_client(server, updates, async move |cx, _| {
+        cx.send_request(acp::InitializeRequest::new(
+            agent_client_protocol::schema::ProtocolVersion::V1,
+        ))
+        .block_task()
+        .await?;
         let answer = cx
             .send_request(acp::PromptRequest::new(
                 acp::SessionId::new("pots:web:#never-opened"),

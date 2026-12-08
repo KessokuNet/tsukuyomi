@@ -80,6 +80,7 @@ impl Session {
             .strip_prefix(ID_PREFIX)
             .or_else(|| id.strip_prefix(PLACE_PREFIX))
             .with_context(|| format!("`{id}` is not a pots session id"))?;
+        let rest = rest.strip_prefix(PLACE_PREFIX).unwrap_or(rest);
         Self::new(rest)
     }
 
@@ -153,7 +154,7 @@ fn room_is_valid(room: &str) -> bool {
     let Some(first) = characters.next() else {
         return false;
     };
-    first.is_ascii_lowercase() || first.is_ascii_digit()
+    (first.is_ascii_lowercase() || first.is_ascii_digit())
         && room.len() <= MAX_ROOM
         && room
             .chars()

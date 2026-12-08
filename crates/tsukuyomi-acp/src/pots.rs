@@ -434,14 +434,13 @@ impl Events {
             return Ok(None);
         };
         let block: Vec<u8> = self.buffer.drain(..end).collect();
-        // The blank line itself: one `\n`, or `\r\n` after a `\r\n`.
-        let skip = if self.buffer.starts_with(b"\r\n") {
-            2
-        } else if self.buffer.starts_with(b"\n") {
-            1
-        } else {
-            0
-        };
+        // The blank line that ended the block, and any other line break before the next
+        // one: a line break is never content, so skipping all of them cannot eat an event.
+        let skip = self
+            .buffer
+            .iter()
+            .position(|byte| *byte != b'\r' && *byte != b'\n')
+            .unwrap_or(self.buffer.len());
         self.buffer.drain(..skip);
         let text = String::from_utf8_lossy(&block);
         let Some(raw) = RawEvent::parse(&text) else {
@@ -606,8 +605,14 @@ mod tests {
         let mut buffer = b"id: 4\nevent: turn\ndata: {\"a\":1}\n\nid: 5".to_vec();
         let end = event_boundary(&buffer).expect("a boundary");
         let block: Vec<u8> = buffer.drain(..end).collect();
-        assert_eq!(String::from_utf8_lossy(&block), "id: 4\nevent: turn\ndata: {\"a\":1}\n");
-        assert_eq!(buffer.first(), Some(&b'\n'));
+        assert_eq!(String::from_utf8_lossy(&block), "id: 4\nevent: turn\ndata: {\"a\":1}");
+        // The blank line is the separator, not the start of the next event.
+        let skip = buffer
+            .iter()
+            .position(|byte| *byte != b'\r' && *byte != b'\n')
+            .unwrap_or(buffer.len());
+        buffer.drain(..skip);
+        assert_eq!(String::from_utf8_lossy(&buffer), "id: 5");
     }
 
     #[test]
