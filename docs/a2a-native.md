@@ -126,29 +126,22 @@ Discord adapter.
 * **gRPC and protobuf.**
 * **`ListTasks` beyond what the store needs**: `get` and `cancel` correct first.
 
-## Three crates, one a dependency
+## Two crates, one a dependency
+
+`a2a-server-lf` is the dependency: the server crate of the official SDK,
+[`a2aproject/a2a-rs`](https://github.com/a2aproject/a2a-rs), which also publishes `a2a-lf`
+(the wire types) and `a2a-client-lf`. It brings the transport, the `AgentExecutor` and
+`TaskStore` traits, and JSON-RPC and REST with SSE streaming; under it tsukuyomi writes one
+`AgentExecutor` over the `Driver`, one `TaskStore` over SurrealDB, one card. It is the pick
+because it is the official SDK, the part we implement and keep is small, and it has no
+opinion about how the loop runs.
 
 [`rig-a2a`](https://crates.io/crates/rig-a2a) serves a Rig *`Agent`* over A2A:
 `A2aExecutor::new(agent)`, one artifact per reply, contexts in memory, "cancelling a task
 drops its run". That is the shortcut tsukuyomi cannot take — its point is the persisted
 checkpoint — but it is the closest implementation of the executor half, and worth reading
-before writing ours.
-
-The third is [`a2a-rust`](https://github.com/tomtom215/a2a-rust) — independent of the A2A
-project, on crates.io as the `a2a-protocol-*` family (types, client, server; umbrella
-`a2a-protocol-sdk` 0.16.0, 21 releases since March), protocol v1.0.1. It has an
-`AgentExecutor` with an `agent_executor!` macro and an `EventEmitter`, SSE streaming, and
-four transports (JSON-RPC, REST, WebSocket, gRPC), `TaskStore` implementations for memory,
-SQLite and Postgres, and features of its own — a tool loop with a step journal, leases,
-audit, tenancy. Both executor traits fit a sans-I/O driver (one returns a stream, the other
-takes an emitter), so the decision is whose `TaskStore` and SSE we would rather maintain:
-`a2a-server-lf`'s five store methods, one version hook and one page size, or a surface that
-also carries a second agent loop and a store stack we would not use. I would still pick
-`a2a-server-lf`: it is the official SDK, the part we implement and keep is smaller, and it is
-the only one of the three that arrives without an opinion about how the loop runs.
-
-`a2a-server-lf` is the dependency: handler, traits, bindings. Under it tsukuyomi writes one
-`AgentExecutor` over the `Driver`, one `TaskStore` over SurrealDB, one card.
+before writing ours. It wraps rig's loop; the official SDK does not, which is the
+difference that decides it.
 
 ## The decisions worth arguing
 
