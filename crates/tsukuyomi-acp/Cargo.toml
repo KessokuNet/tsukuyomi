@@ -1,0 +1,29 @@
+[package]
+name = "tsukuyomi-acp"
+description = "An ACP agent that lends Zed (or any ACP client) a pots session: prompts go to the bot's web channel, and what the turn does streams back."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "tsukuyomi-acp"
+path = "src/main.rs"
+
+[dependencies]
+tsukuyomi-core.workspace = true
+tsukuyomi-toolhost.workspace = true
+agent-client-protocol = { version = "5.7.0", features = ["stdio"] }
+anyhow.workspace = true
+bytes = "1"
+async-trait.workspace = true
+clap = { version = "4.6", features = ["derive", "env"] }
+futures-util = "0.3"
+reqwest = { workspace = true, features = ["stream"] }
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["time"] }
+
+[lints]
+workspace = true
