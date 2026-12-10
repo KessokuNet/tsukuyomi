@@ -1,9 +1,10 @@
 //! Non-secret configuration: `tsukuyomi.toml`, and the order it loses in.
 //!
 //! Three layers, one order: **a real environment variable wins, then the file, then the
-//! built-in default.** The file is committed, so nothing in the file may be a secret — the
-//! credential is read from the environment and from nowhere else. A credential in a file
-//! this repository tracks would be a credential handed to everyone who reads it.
+//! built-in default.** The file is committed, so nothing in the file may be a secret — a
+//! credential in a file this repository tracks would be a credential handed to everyone who
+//! reads it. A secret is *named* here instead: a provider's token says which variable or
+//! which file holds it, and [`Config::provider_token`] is the one place that reads it.
 //!
 //! The defaults are the schema's home (`tsukuyomi`/`kaguya`), not the store crate's own
 //! (`kaguya`/`kaguya`, the pair store pots still runs on): a bot that inherits the wrong
@@ -16,6 +17,7 @@
 //! credential stays in the environment.
 
 use std::collections::BTreeMap;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -54,6 +56,81 @@ pub struct Config {
     /// One entry per way of using them: `[profiles.coder]`.
     #[serde(default)]
     profiles: BTreeMap<String, Profile>,
+    /// The HTTP wire: where other agents reach this one.
+    #[serde(default)]
+    a2a: A2a,
+    /// The Discord platform, on when the section is there.
+    discord: Option<Discord>,
+    /// Where the tools are served.
+    #[serde(default)]
+    tools: Tools,
+}
+
+/// `[tools]`: the socket of the `tsukuyomi-toolserver` that runs the agent's tools.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Tools {
+    /// The socket; `TSUKUYOMI_TOOLS` wins over it.
+    socket: Option<PathBuf>,
+}
+
+/// Where the tool server is, and whether it was asked for.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolSocket {
+    /// The socket.
+    pub path: PathBuf,
+    /// Whether someone named it — `TSUKUYOMI_TOOLS` or `[tools]` — so a socket that cannot be
+    /// reached is an error rather than a run without tools.
+    pub named: bool,
+}
+
+/// `[discord]`: the bot token's place. The section being there is what turns Discord on.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Discord {
+    /// The variable the bot token is read from.
+    env: Option<String>,
+    /// The file the bot token is read from.
+    file: Option<PathBuf>,
+}
+
+/// `[a2a]`: the HTTP wire, off unless `listen` says where.
+///
+/// Its token follows the provider rule — `env` or `file` names where it is, never the value —
+/// and it is optional only on a loopback address: an agent that answers the network answers
+/// callers with a token, or it does not start.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct A2a {
+    /// The address to bind, such as `127.0.0.1:7420`.
+    listen: Option<String>,
+    /// The base URL the card advertises, when callers reach it by another name (a proxy, a
+    /// hostname). Defaults to `http://` and the bound address.
+    url: Option<String>,
+    /// The variable the bearer token is read from.
+    env: Option<String>,
+    /// The file the bearer token is read from.
+    file: Option<PathBuf>,
+}
+
+/// The HTTP wire, resolved: where it binds, what it advertises, and the token it demands.
+pub struct Listener {
+    /// The address to bind.
+    pub address: SocketAddr,
+    /// The base URL the card names.
+    pub url: String,
+    /// The bearer token callers present, or `None` on a loopback address with none named.
+    pub token: Option<String>,
+}
+
+impl std::fmt::Debug for Listener {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Listener")
+            .field("address", &self.address)
+            .field("url", &self.url)
+            .field("token", &self.token.as_ref().map(|_| "[redacted]"))
+            .finish()
+    }
 }
 
 /// `[store]`: where the database is and which of its namespaces is ours.
@@ -74,8 +151,12 @@ struct Agent {
     profile: Option<String>,
 }
 
-/// `[provider.<name>]`: one model endpoint. The token is not here — it is
-/// `PROVIDER_<NAME>_TOKEN` in the environment, named after the table's own key.
+/// `[provider.<name>]`: one model endpoint, and where the token that reaches it lives.
+///
+/// The token is never a value here, and there is no name it is guessed from: `env` and
+/// `file` are the two ways to say where it is, one of them is required of a provider that
+/// reaches an endpoint, and giving both is refused. `env` names a variable; `file` names a
+/// path some other program keeps the secret in.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Provider {
@@ -84,6 +165,35 @@ struct Provider {
     /// What the endpoint speaks. Spelling it out is what lets one client cover an
     /// OpenAI-shaped and an Anthropic-shaped server without guessing from the URL.
     api_type: ApiType,
+    /// The variable the token is read from.
+    env: Option<String>,
+    /// The file the token is read from: the path, never the secret.
+    file: Option<PathBuf>,
+}
+
+impl Provider {
+    /// This endpoint's token, read once from the one place the file named.
+    ///
+    /// The value is a secret. It is returned to the caller that constructs a client, and
+    /// it is deliberately not a field of `Provider`, so nothing that prints this table can
+    /// print it.
+    fn token(&self, name: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<String> {
+        match (&self.env, &self.file) {
+            (Some(variable), Some(path)) => bail!(
+                "provider `{name}` names both the variable {variable} and the file {}; \
+                 a token comes from one place, so give one",
+                path.display()
+            ),
+            (Some(variable), None) => from_env(&format!("provider `{name}`"), variable, env),
+            (None, Some(path)) => from_file(&format!("provider `{name}`"), path),
+            // A provider with no endpoint — `api_type = "dummy"` — is asked for no token,
+            // so the requirement lives here, where one is read, rather than in the parse.
+            (None, None) => bail!(
+                "provider `{name}` names neither `env` nor `file`, so there is nowhere to \
+                 read its token from: write `env = \"VAR\"` or `file = \"/path\"`"
+            ),
+        }
+    }
 }
 
 /// `[profiles.<name>]`: a provider and a model, named once so a run can name the profile.
@@ -227,15 +337,131 @@ impl Config {
         }))
     }
 
-    /// The environment variable a provider's token is read from: `PROVIDER_BIFROST_TOKEN`
-    /// for `[provider.bifrost]`. The rule is the name, so no file has to repeat it.
-    pub fn token_var(provider: &str) -> String {
-        let mut name = String::from("PROVIDER_");
-        for character in provider.chars() {
-            name.push(character.to_ascii_uppercase());
+    /// The token `[provider.<name>]` points at.
+    ///
+    /// The provider says where it is — `env` or `file` — and there is no derived name to
+    /// fall back on. The value never appears in an error message or a log line; only the
+    /// place it was looked for does.
+    pub fn provider_token(&self, provider: &str) -> Result<String> {
+        self.provider_token_with(provider, &|name| std::env::var(name).ok())
+    }
+
+    /// The same, with the environment supplied by the caller, so the source can be tested
+    /// without writing a variable a whole test process shares.
+    pub fn provider_token_with(
+        &self,
+        provider: &str,
+        env: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<String> {
+        let Some(entry) = self.provider.get(provider) else {
+            let configured: Vec<&str> = self.provider.keys().map(String::as_str).collect();
+            bail!(
+                "no `[provider.{provider}]` in the configuration: {}",
+                if configured.is_empty() {
+                    "none is configured at all".to_string()
+                } else {
+                    format!("`{}` is/are", configured.join("`, `"))
+                }
+            );
+        };
+        entry.token(provider, env)
+    }
+
+    /// The HTTP wire, or `None` when nothing says where it listens.
+    ///
+    /// `TSUKUYOMI_A2A_LISTEN` wins over `[a2a].listen`, like every other setting. A
+    /// non-loopback address with no token is refused rather than served open.
+    pub fn a2a(&self) -> Result<Option<Listener>> {
+        self.a2a_with(&|name| std::env::var(name).ok())
+    }
+
+    /// The same, with the environment supplied by the caller.
+    pub fn a2a_with(&self, env: &dyn Fn(&str) -> Option<String>) -> Result<Option<Listener>> {
+        let Some(listen) = env("TSUKUYOMI_A2A_LISTEN")
+            .filter(|value| !value.is_empty())
+            .or_else(|| self.a2a.listen.clone())
+        else {
+            return Ok(None);
+        };
+        let address: SocketAddr = listen
+            .parse()
+            .with_context(|| format!("[a2a] listen = {listen:?} is not an address and port"))?;
+        let token = match (&self.a2a.env, &self.a2a.file) {
+            (Some(variable), Some(path)) => bail!(
+                "[a2a] names both the variable {variable} and the file {}; a token comes from \
+                 one place, so give one",
+                path.display()
+            ),
+            (Some(variable), None) => Some(from_env("[a2a]", variable, env)?),
+            (None, Some(path)) => Some(from_file("[a2a]", path)?),
+            (None, None) => None,
+        };
+        if token.is_none() && !address.ip().is_loopback() {
+            bail!(
+                "[a2a] listens on {address}, which is not loopback, and names no token: write \
+                 `env = \"VAR\"` or `file = \"/path\"` so callers have to present one"
+            );
         }
-        name.push_str("_TOKEN");
-        name
+        let url = self
+            .a2a
+            .url
+            .clone()
+            .unwrap_or_else(|| format!("http://{address}"));
+        Ok(Some(Listener {
+            address,
+            url,
+            token,
+        }))
+    }
+
+    /// The Discord bot token, or `None` when there is no `[discord]` section.
+    pub fn discord(&self) -> Result<Option<String>> {
+        self.discord_with(&|name| std::env::var(name).ok())
+    }
+
+    /// The same, with the environment supplied by the caller.
+    pub fn discord_with(&self, env: &dyn Fn(&str) -> Option<String>) -> Result<Option<String>> {
+        let Some(discord) = &self.discord else {
+            return Ok(None);
+        };
+        let token = match (&discord.env, &discord.file) {
+            (Some(variable), Some(path)) => bail!(
+                "[discord] names both the variable {variable} and the file {}; a token comes \
+                 from one place, so give one",
+                path.display()
+            ),
+            (Some(variable), None) => from_env("[discord]", variable, env)?,
+            (None, Some(path)) => from_file("[discord]", path)?,
+            (None, None) => bail!(
+                "[discord] names neither `env` nor `file`, so there is no bot token to connect \
+                 with: write `env = \"VAR\"` or `file = \"/path\"`, or remove the section"
+            ),
+        };
+        Ok(Some(token))
+    }
+
+    /// Where the tool server is: `TSUKUYOMI_TOOLS`, then `[tools] socket`, then the socket a
+    /// `tsukuyomi-toolserver` serves when told nothing.
+    pub fn tools(&self) -> ToolSocket {
+        self.tools_with(
+            &|name| std::env::var(name).ok(),
+            tsukuyomi_toolhost::default_socket(),
+        )
+    }
+
+    /// The same, with the environment and the default supplied by the caller.
+    pub fn tools_with(&self, env: &dyn Fn(&str) -> Option<String>, default: PathBuf) -> ToolSocket {
+        let named = env("TSUKUYOMI_TOOLS")
+            .filter(|socket| !socket.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| self.tools.socket.clone());
+        match named {
+            Some(path) => ToolSocket { path, named: true },
+            None => ToolSocket {
+                path: default,
+                named: false,
+            },
+        }
     }
 
     /// Where the bus is, resolved the same way.
@@ -254,6 +480,33 @@ fn pick(env: Option<String>, file: Option<&str>, default: &str) -> String {
     env.filter(|value| !value.is_empty())
         .or_else(|| file.map(str::to_string))
         .unwrap_or_else(|| default.to_string())
+}
+
+/// A token read out of a variable, for `owner` (`provider \`bifrost\``, `[a2a]`).
+///
+/// An unset variable and an empty one are the same answer: there is no token there, and
+/// saying which variable was read is the whole point of the message.
+fn from_env(owner: &str, variable: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<String> {
+    let value = env(variable).unwrap_or_default();
+    let value = value.trim();
+    if value.is_empty() {
+        bail!("{owner} reads its token from the variable {variable}, and it is not set");
+    }
+    Ok(value.to_string())
+}
+
+/// A token read out of a file: the path was named, the secret was not.
+fn from_file(owner: &str, path: &Path) -> Result<String> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("{owner} reads its token from {}", path.display()))?;
+    let value = text.trim();
+    if value.is_empty() {
+        bail!(
+            "{owner} reads its token from {}, and that file is empty",
+            path.display()
+        );
+    }
+    Ok(value.to_string())
 }
 
 /// The file `TSUKUYOMI_CONFIG` names, or the nearest [`FILE`] up the directory tree.
@@ -339,9 +592,155 @@ mod tests {
     }
 
     #[test]
-    fn a_token_variable_is_named_after_its_provider() {
-        assert_eq!(Config::token_var("bifrost"), "PROVIDER_BIFROST_TOKEN");
-        assert_eq!(Config::token_var("my-local"), "PROVIDER_MY-LOCAL_TOKEN");
+    fn a_provider_names_the_variable_its_token_lives_in() {
+        let file = config(
+            "[provider.my-local]\nendpoint = \"https://b.example\"\napi_type = \"openai_chat\"\n\
+             env = \"BIFROST_KEY\"\n",
+        );
+        assert_eq!(
+            file.provider_token_with("my-local", &env(&[("BIFROST_KEY", "  from-env \n")]))
+                .expect("a token"),
+            "from-env"
+        );
+        // A variable that is not set is not an empty token: the message names the one it
+        // looked for, and the provider it was looking for it for.
+        let refused = file
+            .provider_token_with("my-local", &env(&[]))
+            .expect_err("no token")
+            .to_string();
+        assert!(refused.contains("BIFROST_KEY"), "{refused}");
+    }
+
+    #[test]
+    fn a_provider_can_name_a_file_its_token_lives_in() {
+        let directory = tempfile::tempdir().expect("a directory");
+        let path = directory.path().join("bifrost.token");
+        std::fs::write(&path, "from-file\n").expect("a token");
+        let file = config(&format!(
+            "[provider.bifrost]\napi_type = \"openai_chat\"\nfile = \"{}\"\n",
+            path.display()
+        ));
+        assert_eq!(
+            file.provider_token_with("bifrost", &env(&[]))
+                .expect("a token"),
+            "from-file"
+        );
+    }
+
+    #[test]
+    fn a_provider_that_names_both_places_is_refused_with_both() {
+        let file = config(
+            "[provider.bifrost]\napi_type = \"openai_chat\"\nenv = \"K\"\nfile = \"/tmp/k\"\n",
+        );
+        let refused = file
+            .provider_token_with("bifrost", &env(&[("K", "x")]))
+            .expect_err("two places")
+            .to_string();
+        assert!(
+            refused.contains("K") && refused.contains("/tmp/k"),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn a_provider_that_names_no_source_is_refused_rather_than_guessed() {
+        let file = config("[provider.bifrost]\napi_type = \"openai_chat\"\n");
+        // A variable that looks derived is not consulted: there is no derivation left.
+        let refused = file
+            .provider_token_with("bifrost", &env(&[("PROVIDER_BIFROST_TOKEN", "unused")]))
+            .expect_err("no source")
+            .to_string();
+        assert!(refused.contains("bifrost"), "{refused}");
+        assert!(
+            refused.contains("env") && refused.contains("file"),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn a_token_asked_of_a_provider_nobody_defined_says_so() {
+        let refused = config("[provider.bifrost]\napi_type = \"openai_chat\"\n")
+            .provider_token_with("nope", &env(&[]))
+            .expect_err("an unknown provider")
+            .to_string();
+        assert!(
+            refused.contains("nope") && refused.contains("bifrost"),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn the_http_wire_is_off_until_something_says_where_it_listens() {
+        assert!(config("").a2a_with(&env(&[])).expect("no wire").is_none());
+        let wire = config("")
+            .a2a_with(&env(&[("TSUKUYOMI_A2A_LISTEN", "127.0.0.1:7420")]))
+            .expect("a loopback wire")
+            .expect("it is on");
+        assert_eq!(wire.url, "http://127.0.0.1:7420");
+        assert!(wire.token.is_none());
+    }
+
+    #[test]
+    fn a_wire_on_the_network_without_a_token_is_refused() {
+        let refused = config("[a2a]\nlisten = \"0.0.0.0:7420\"\n")
+            .a2a_with(&env(&[]))
+            .expect_err("an open wire on the network")
+            .to_string();
+        assert!(refused.contains("0.0.0.0:7420"), "{refused}");
+
+        let wire = config("[a2a]\nlisten = \"0.0.0.0:7420\"\nenv = \"A2A_TOKEN\"\n")
+            .a2a_with(&env(&[("A2A_TOKEN", "t0ken")]))
+            .expect("a wire with a token")
+            .expect("it is on");
+        assert_eq!(wire.token.as_deref(), Some("t0ken"));
+        assert!(
+            !format!("{wire:?}").contains("t0ken"),
+            "Debug never prints it"
+        );
+    }
+
+    #[test]
+    fn the_tool_socket_is_named_by_the_environment_or_the_file_or_is_the_servers_default() {
+        let default = PathBuf::from("/run/user/1/tsukuyomi-tools.sock");
+        let unnamed = config("").tools_with(&env(&[]), default.clone());
+        assert_eq!(
+            unnamed,
+            ToolSocket {
+                path: default.clone(),
+                named: false
+            }
+        );
+        let file = config("[tools]\nsocket = \"/srv/tools.sock\"\n");
+        assert_eq!(
+            file.tools_with(&env(&[]), default.clone()).path,
+            PathBuf::from("/srv/tools.sock")
+        );
+        let exported = file.tools_with(&env(&[("TSUKUYOMI_TOOLS", "/x.sock")]), default);
+        assert_eq!(
+            exported,
+            ToolSocket {
+                path: PathBuf::from("/x.sock"),
+                named: true
+            }
+        );
+    }
+
+    #[test]
+    fn discord_is_on_when_its_section_is_and_needs_its_token() {
+        assert!(config("").discord_with(&env(&[])).expect("off").is_none());
+        let on = config("[discord]\nenv = \"DISCORD_TOKEN\"\n");
+        assert_eq!(
+            on.discord_with(&env(&[("DISCORD_TOKEN", "abc")]))
+                .expect("a token")
+                .as_deref(),
+            Some("abc")
+        );
+        let refused = on
+            .discord_with(&env(&[]))
+            .expect_err("no token")
+            .to_string();
+        assert!(refused.contains("DISCORD_TOKEN"), "{refused}");
+        assert!(config("[discord]\n").discord_with(&env(&[])).is_err());
     }
 
     #[test]

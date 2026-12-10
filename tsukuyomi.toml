@@ -22,13 +22,17 @@ url = "nats://127.0.0.1:4222"
 # --- the model ---------------------------------------------------------------------
 #
 # With none of this configured the bot answers with the offline dummy, which is what a
-# checkout with no endpoint should do. A profile names an endpoint and a model; the token is
-# never in this file — it is `PROVIDER_<NAME>_TOKEN` in the environment, named after the
-# provider's key (`[provider.bifrost]` reads `PROVIDER_BIFROST_TOKEN`).
+# checkout with no endpoint should do. A profile names an endpoint and a model.
+#
+# The token is never in this file, and it is not derived from a name either: a provider
+# says where it is. `env` names a variable, `file` names a path some other program keeps
+# the secret in (a secret mount, say). One of the two, never both, and a provider that
+# reaches an endpoint names one — neither is refused, not guessed at.
 #
 # [provider.bifrost]
 # endpoint = "https://bifrost.example/v1"
 # api_type = "openai_chat"          # openai_chat | openai_completions | anthropic_messages | dummy
+# env = "PROVIDER_BIFROST_TOKEN"    # or: file = "/run/secrets/bifrost.token"
 #
 # [profiles.coder]
 # provider = "bifrost"
@@ -36,3 +40,36 @@ url = "nats://127.0.0.1:4222"
 #
 # [agent]
 # profile = "coder"                 # the default is `main`, or the only profile there is
+
+# --- the A2A wire ------------------------------------------------------------------
+#
+# Every surface is an A2A session; the terminal is always one. This adds the HTTP wire other
+# agents call: JSON-RPC at `/`, REST beside it, the card at /.well-known/agent-card.json. A
+# caller's contextId is a channel of its own, under `a2a:` so it can never name a chat's.
+# `TSUKUYOMI_A2A_LISTEN` wins over `listen`. A non-loopback address needs a token, named the
+# way a provider's is: `env` or `file`, never the value.
+#
+# [a2a]
+# listen = "127.0.0.1:7420"
+# url = "https://tsukuyomi.example"   # what the card advertises; default http://<listen>
+# env = "TSUKUYOMI_A2A_TOKEN"          # or: file = "/run/secrets/a2a.token"
+
+# --- Discord ------------------------------------------------------------------------
+#
+# The section being here plugs Discord in: one gateway shard, every channel (and thread) a
+# context under `discord:`. It answers DMs and mentions; the agent's `send`, `react` and `call`
+# reach the rest of Discord. The bot needs the Message Content intent in the developer portal.
+# The token is named, never written: `env` or `file`.
+#
+# [discord]
+# env = "DISCORD_TOKEN"                # or: file = "/run/secrets/discord.token"
+
+# --- tools --------------------------------------------------------------------------
+#
+# read, write, edit, bash and the rest come from `tsukuyomi-toolserver`, over its socket; every
+# context's calls share the one connection at once. `TSUKUYOMI_TOOLS` wins over `socket`. Named
+# here or there, the socket must answer; named nowhere, the bot tries the server's default
+# ($XDG_RUNTIME_DIR/tsukuyomi-tools.sock) and runs without those tools if nothing is there.
+#
+# [tools]
+# socket = "/run/user/1000/tsukuyomi-tools.sock"

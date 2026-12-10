@@ -1,0 +1,194 @@
+//! The HTTP wire, end to end: a real socket, the SDK's bindings, the hub, a turn, the store.
+//!
+//! Every request is built from the SDK's own types and serialized by them, so what this
+//! proves is the agent's behaviour behind the wire format, not a hand-copied JSON shape:
+//!
+//! * a `SendMessage` is answered with a `Message` — never a task — carrying the turn's
+//!   answer and the caller's own `contextId`;
+//! * the caller's context lives under the wire's namespace in the store (`a2a:room`), so an
+//!   HTTP caller cannot name a chat channel's conversation;
+//! * a resent `messageId` is answered again without a second turn;
+//! * the task methods say there is no such task, because a message is not one;
+//! * with a token, nothing but the card answers a caller that does not present it.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use a2a::{SendMessageResponse, error_code};
+use rig_agent::run::RunSpec;
+use serde_json::{Value, json};
+use tsukuyomi::agent::Agent;
+use tsukuyomi::channels::Hub;
+use tsukuyomi::offline::{ANSWER, NoteToolHost, OfflineModel};
+use tsukuyomi::platforms::a2a::{card, router};
+use tsukuyomi::platforms::request;
+use tsukuyomi::wire::Wire;
+use tsukuyomi_core::{FileRunStore, RunStore};
+
+const TIMEOUT: Duration = Duration::from_secs(10);
+
+/// A running HTTP wire over an offline agent, and what the test inspects afterwards.
+struct Served {
+    base: String,
+    store: Arc<FileRunStore>,
+    log: std::path::PathBuf,
+    _scratch: tempfile::TempDir,
+}
+
+async fn serve(token: Option<&str>) -> Served {
+    let scratch = tempfile::tempdir().expect("a scratch directory");
+    let log = scratch.path().join("tools.log");
+    let store = Arc::new(FileRunStore::new(scratch.path().join("store")));
+    let agent = Agent::new(
+        Arc::new(OfflineModel),
+        Arc::new(NoteToolHost::new(&log)),
+        store.clone(),
+        RunSpec::default(),
+    )
+    .await
+    .expect("the host answers with its catalogue");
+    let hub = Arc::new(Hub::new(agent));
+
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a loopback port");
+    let base = format!("http://{}", socket.local_addr().expect("its address"));
+    let routes = router(
+        Arc::new(Wire::open(hub, "a2a")),
+        card(&base, token.is_some()),
+        token.map(str::to_string),
+    );
+    tokio::spawn(async move { axum::serve(socket, routes).await });
+    Served {
+        base,
+        store,
+        log,
+        _scratch: scratch,
+    }
+}
+
+/// One JSON-RPC call, answered with the whole envelope.
+async fn call(
+    served: &Served,
+    token: Option<&str>,
+    method: &str,
+    params: Value,
+) -> reqwest::Response {
+    let mut post = reqwest::Client::new()
+        .post(&served.base)
+        .header("A2A-Version", "1.0")
+        .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }));
+    if let Some(token) = token {
+        post = post.bearer_auth(token);
+    }
+    tokio::time::timeout(TIMEOUT, post.send())
+        .await
+        .expect("the wire should answer")
+        .expect("the request should reach it")
+}
+
+/// A `SendMessage` from `context`, with a chosen `messageId`, answered.
+async fn send(served: &Served, context: &str, message_id: &str, text: &str) -> a2a::Message {
+    let mut sent = request(context, "ignored on an open wire", text);
+    sent.message.message_id = message_id.to_string();
+    let envelope: Value = call(
+        served,
+        None,
+        "SendMessage",
+        serde_json::to_value(&sent).unwrap(),
+    )
+    .await
+    .json()
+    .await
+    .expect("a JSON-RPC envelope");
+    let result = envelope
+        .get("result")
+        .unwrap_or_else(|| panic!("an answer, not an error: {envelope}"));
+    match serde_json::from_value(result.clone()).expect("a SendMessageResponse") {
+        SendMessageResponse::Message(message) => message,
+        SendMessageResponse::Task(task) => panic!("a message is not a task, got {}", task.id),
+    }
+}
+
+#[tokio::test]
+async fn a_send_is_one_turn_answered_with_a_message_in_the_callers_context() {
+    let served = serve(None).await;
+
+    let answer = send(&served, "room", "m1", "hello").await;
+    assert_eq!(answer.text(), Some(ANSWER));
+    assert_eq!(answer.context_id.as_deref(), Some("room"));
+    assert_eq!(answer.role, a2a::Role::Agent);
+
+    // The caller's `room` is the wire's `a2a:room`: no other wire can name it.
+    let conversation = served.store.load("a2a:room").await.expect("the store");
+    assert!(!conversation.messages.is_empty(), "the turn was kept");
+    assert!(
+        served
+            .store
+            .load("room")
+            .await
+            .expect("the store")
+            .messages
+            .is_empty(),
+        "nothing outside the namespace was written"
+    );
+
+    // The same messageId again is the same answer, and no second turn.
+    let again = send(&served, "room", "m1", "hello").await;
+    assert_eq!(again.message_id, answer.message_id);
+    assert_eq!(NoteToolHost::executions(&served.log).expect("the log"), 1);
+}
+
+#[tokio::test]
+async fn the_task_methods_say_a_message_made_no_task() {
+    let served = serve(None).await;
+    send(&served, "room", "m1", "hello").await;
+
+    let envelope: Value = call(&served, None, "GetTask", json!({ "id": "anything" }))
+        .await
+        .json()
+        .await
+        .expect("a JSON-RPC envelope");
+    assert_eq!(
+        envelope["error"]["code"],
+        json!(error_code::TASK_NOT_FOUND),
+        "{envelope}"
+    );
+}
+
+#[tokio::test]
+async fn the_card_says_where_and_how_to_call() {
+    let served = serve(Some("t0ken")).await;
+    let card: a2a::AgentCard = reqwest::get(format!(
+        "{}{}",
+        served.base,
+        a2a_server::WELL_KNOWN_AGENT_CARD_PATH
+    ))
+    .await
+    .expect("the card is public")
+    .json()
+    .await
+    .expect("an agent card");
+    assert_eq!(card.name, "tsukuyomi");
+    assert_eq!(card.supported_interfaces.len(), 2);
+    assert_eq!(card.capabilities.push_notifications, Some(false));
+    assert!(card.security_schemes.is_some(), "a token is advertised");
+}
+
+#[tokio::test]
+async fn with_a_token_a_caller_without_it_is_refused() {
+    let served = serve(Some("t0ken")).await;
+    let sent = serde_json::to_value(request("room", "x", "hello")).unwrap();
+
+    let refused = call(&served, None, "SendMessage", sent.clone()).await;
+    assert_eq!(refused.status(), reqwest::StatusCode::UNAUTHORIZED);
+    let wrong = call(&served, Some("guess"), "SendMessage", sent.clone()).await;
+    assert_eq!(wrong.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    let answered: Value = call(&served, Some("t0ken"), "SendMessage", sent)
+        .await
+        .json()
+        .await
+        .expect("a JSON-RPC envelope");
+    assert!(answered.get("result").is_some(), "{answered}");
+}

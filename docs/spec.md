@@ -38,11 +38,18 @@ machine, alongside chat and the OpenAI-compatible wire, not the scheduler disgui
 protocol.
 
 The current repository has the checkpointed loop, tool protocol and server, a typed schema
-and migration runner, and an ACP bridge into pots. It does **not** have a running bot:
-`tsukuyomi run` refuses with that explanation. Channels, wakes and children are documentation
-stubs; there is no model provider implementation, native A2A listener, `/v1` listener, KV
-cache implementation, or working JavaScript sandbox. The ACP bridge is a transitional
-window on pots, not evidence that tsukuyomi already runs an editor's turn itself.
+and migration runner, an ACP bridge into pots, and a running A2A harness: `tsukuyomi run`
+plugs every platform (`crates/tsukuyomi/src/platforms/`) into a wire of its own
+(`crates/tsukuyomi/src/wire.rs`), every `contextId` is a channel with its own task in the
+hub, and channels run their turns concurrently. The terminal and Discord (twilight; DMs and
+mentions) are in-process wires; `[a2a]` adds the HTTP wire on the SDK's JSON-RPC and REST
+bindings. The agent has pots' channel actions — `send`, `react` and `call` into a platform's
+own API — and the tool server's tools over one socket connection that every context's calls
+share at once. Still absent: the gate (Discord's DM-or-mention rule stands in), wakes and
+children (so no A2A tasks), the outbox (so a send after a crash can repeat), Slack and the
+web platform (the chat page and the OpenAI `/v1` listener), a model provider implementation,
+KV cache implementation, and a working JavaScript sandbox. The ACP bridge is a
+transitional window on pots, not evidence that tsukuyomi already runs an editor's turn itself.
 
 ## The pieces and their boundaries
 
@@ -349,10 +356,12 @@ the protocol is a projection, not a schema rename. `waiting` must not be adverti
 implemented `input-required` flow while approvals and person-input handling are absent.
 
 The selected transport approach is the official Rust SDK, `a2a-server-lf` from
-`a2aproject/a2a-rs`, with its wire types, request handling, JSON-RPC/REST and SSE. It is a
-design selection, **not a dependency in the current manifests**; no executor or task-store
-implementation exists here yet. Our executor drives the persisted loop and our task-store
-view reads children. `rig-a2a`'s in-memory context/Agent wrapper is not a replacement for
+`a2aproject/a2a-rs`, with its wire types and JSON-RPC/REST bindings; it is a dependency
+(`a2a-lf` imported as `a2a`, `a2a-server-lf` as `a2a_server`). The request handler is ours
+(`Wire`), not the SDK's `DefaultRequestHandler`: that one writes a `submitted` task for every
+send before its executor runs, which would make each chat message a task. A send is one turn
+in its context, answered with a `Message`; the task methods answer `TASK_NOT_FOUND` until
+children exist, and then their view reads children. `rig-a2a`'s in-memory context/Agent wrapper is not a replacement for
 those boundaries. Native A2A must not grow a second authoritative task table beside `child`.
 
 The card is generated from runtime configuration: identity, version, interfaces, modes,
@@ -534,7 +543,8 @@ today are not yet a complete bot-definition format:
 | configuration precedence | environment, then `tsukuyomi.toml` (or `TSUKUYOMI_CONFIG`), then the default — one order for every setting; a key the file does not know is refused rather than ignored |
 | model endpoint | `[provider.<name>]` with `endpoint` and `api_type` (`openai_chat`, `openai_completions`, `anthropic_messages`, `dummy`); nothing configured is the dummy |
 | model profile | `[profiles.<name>]` with `provider` and `model`, chosen by `[agent].profile`; a profile whose provider is missing is refused with both names |
-| provider token | `PROVIDER_<NAME>_TOKEN`, derived from the provider's key; never in the file |
+| A2A wire | `[a2a]` with `listen` (or `TSUKUYOMI_A2A_LISTEN`), optional `url` for the card, and a bearer token named by `env` or `file`; absent `listen`, no HTTP wire; a non-loopback address with no token is refused. A wire's contexts live under its namespace (`a2a:`, `terminal:`) |
+| provider token | where the token is, never the token: `env = "VAR"` for a variable, `file = "/path"` for a file another program keeps it in — one of the two, never both, and a provider that reaches an endpoint and names neither is refused rather than guessed at |
 | database auth | `SURREALDB_AUTH` or `SURREAL_AUTH`, and never the config file: the file is committed; the HTTP path accepts Basic/Bearer forms, the typed root-sign-in path does not yet accept Bearer tokens |
 | toolserver settings | `--config`, or `$XDG_CONFIG_HOME/tsukuyomi/toolserver.toml` (falling back under `~/.config`), with host name, socket and host-local MCP definitions |
 | tool transport | `--socket` or `--stdio`; with `XDG_RUNTIME_DIR`, the server defaults to `tsukuyomi-tools.sock` there |

@@ -1,8 +1,14 @@
-//! The bot, assembled: a model, a store, the tools, and the surfaces it is plugged into.
+//! The bot, assembled: a model, a store, the tools, and the platforms it is plugged into.
 //!
 //! One process, one hub, one task per conversation. The pieces the turn needs are shared and
-//! stateless ([`Agent`]); the pieces that differ per surface are [`Messenger`]s, and today
-//! there is one of them: the terminal.
+//! stateless ([`Agent`]); every platform reaches them through a [`Wire`] of its own — an A2A
+//! session onto the same hub, named after the platform. The terminal is always plugged in;
+//! the HTTP endpoint other agents call is when `[a2a]` says where it listens, and Discord when
+//! `[discord]` names its token.
+//!
+//! The turn's tools are the host's plus pots' channel actions — `send`, `react` and `call`
+//! ([`Actions`]) — so the agent speaks where it judges it should, and uses each platform's own
+//! API for what those do not cover.
 //!
 //! The model comes from the configured `[profiles.<name>]`. With nothing configured — which
 //! is how a checkout starts — that is [`OfflineModel`], the dummy: it answers from the
@@ -12,9 +18,12 @@
 //! [`tsukuyomi_core::Model`] is the provider trait; a client is another implementation of
 //! it, and this file changes only to construct one.
 //!
-//! Tools are absent for the same reason: [`NoTools`] is the honest stand-in until the socket
-//! host is part of the assembly, so a model that calls a tool gets an error it can read
-//! rather than a run that dies.
+//! The other tools — read, write, edit, bash and the rest — are served by
+//! `tsukuyomi-toolserver` over its socket ([`SocketToolHost`]), one connection that every
+//! context's calls share at once. A socket someone named (`TSUKUYOMI_TOOLS`, `[tools]`) must
+//! answer; when none is named and nothing listens at the server's default, the bot runs with
+//! the channel actions alone ([`NoTools`] under them) and says so, which is how a checkout
+//! starts.
 
 use std::sync::Arc;
 
@@ -22,57 +31,138 @@ use async_trait::async_trait;
 use rig_agent::run::RunSpec;
 use serde_json::Value;
 use stable_eyre::eyre::{Context, Result, eyre};
-use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 use tsukuyomi_core::{Error, ToolDef, ToolHost};
 use tsukuyomi_store::SurrealRunStore;
+use tsukuyomi_toolhost::{Hello, SocketToolHost};
 
-use crate::agent::{Agent, Speaker};
-use crate::channels::Hub;
+use crate::agent::Agent;
+use crate::channels::{Hub, Inbox};
 use crate::config::{ApiType, Config};
-use crate::messenger::{Inbox, Messenger, Terminal};
 use crate::offline::OfflineModel;
+use crate::platforms::a2a::A2a;
+use crate::platforms::discord::Discord;
+use crate::platforms::terminal::Terminal;
+use crate::platforms::{Actions, Platform};
+use crate::wire::Wire;
 
-/// How many arrivals may wait at the runtime's door before a surface is made to wait.
-const INBOX: usize = 64;
-
-/// Run the bot until its only surface closes.
+/// Run the bot until it is interrupted, or until every platform has ended.
+///
+/// A platform that ends — the terminal when stdin closes, one that failed — leaves the others
+/// running; Ctrl-C stops them all, and each renders what it was owed before it returns.
 pub async fn run(config: &Config) -> Result<()> {
-    let store = SurrealRunStore::new(config.store().context("the store's address")?);
-    let user = std::env::var("USER").unwrap_or_else(|_| "you".to_string());
-    let terminal = Arc::new(Terminal::new(user));
-    let speaker = Arc::clone(&terminal) as Arc<dyn Speaker>;
+    let platforms = platforms(config).await?;
 
+    let store = SurrealRunStore::new(config.store().context("the store's address")?);
     let spec = RunSpec {
         preamble: Some(config.preamble()),
         ..RunSpec::default()
     };
-    let model = model(config)?;
-    let agent = Agent::new(model, Arc::new(NoTools), Arc::new(store), speaker, spec)
+    let tools = Arc::new(Actions::new(&platforms, tools(config).await?));
+    let agent = Agent::new(model(config)?, tools, Arc::new(store), spec)
         .await
         .map_err(|error| eyre!("the agent cannot start: {error}"))?;
-
     let hub = Arc::new(Hub::new(agent));
-    let (inbox, mut arrivals): (Inbox, _) = mpsc::channel(INBOX);
-    // The router is what makes the door a door: a messenger only knows how to send, and the
-    // hub is the thing that knows which conversation is already running.
-    let router = tokio::spawn({
-        let hub = Arc::clone(&hub);
-        async move {
-            while let Some(delivery) = arrivals.recv().await {
-                if let Err(error) = hub.deliver(delivery.context, delivery.arrival).await {
-                    tracing::warn!(%error, "an arrival was refused; the door is closed");
-                    break;
-                }
-            }
-        }
-    });
 
-    tracing::info!(messenger = terminal.name(), "listening");
-    let read = terminal.listen(inbox).await;
-    // `listen` owned the inbox, so it is closed by now and the router ends on its own.
-    let _ = router.await;
+    let (stop, stopping) = tokio::sync::watch::channel(false);
+    let mut running = JoinSet::new();
+    for platform in platforms {
+        let inbox: Arc<dyn Inbox> = Arc::clone(&hub) as Arc<dyn Inbox>;
+        let wire = if platform.trusted() {
+            Wire::trusted(inbox, platform.name())
+        } else {
+            Wire::open(inbox, platform.name())
+        };
+        let stopping = stopping.clone();
+        tracing::info!(platform = platform.name(), "plugged in");
+        running.spawn(async move {
+            let ended = platform.run(Arc::new(wire), stopping).await;
+            (platform.name().to_string(), ended)
+        });
+    }
+
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                tracing::info!("interrupted: stopping every platform");
+                break;
+            }
+            ended = running.join_next() => match ended {
+                None => break,
+                Some(ended) => report(ended),
+            },
+        }
+    }
+    let _ = stop.send(true);
+    while let Some(ended) = running.join_next().await {
+        report(ended);
+    }
     hub.shutdown().await;
-    read.map_err(|error| eyre!("the terminal stopped reading: {error}"))
+    Ok(())
+}
+
+/// The platforms the configuration plugs in, each ready to run.
+async fn platforms(config: &Config) -> Result<Vec<Arc<dyn Platform>>> {
+    let user = std::env::var("USER").unwrap_or_else(|_| "you".to_string());
+    let mut platforms: Vec<Arc<dyn Platform>> = vec![Arc::new(Terminal::new(user))];
+    if let Some(listener) = config.a2a()? {
+        platforms.push(Arc::new(A2a::bind(listener).await?));
+    }
+    if let Some(token) = config.discord()? {
+        platforms.push(Arc::new(Discord::new(token)));
+    }
+    Ok(platforms)
+}
+
+/// The tool server's tools, or none when no server was asked for and none is listening.
+async fn tools(config: &Config) -> Result<Arc<dyn ToolHost>> {
+    let socket = config.tools();
+    let hello = Hello {
+        bot: Some("tsukuyomi".to_string()),
+        cwd: std::env::current_dir()
+            .ok()
+            .map(|path| path.display().to_string()),
+        ..Hello::default()
+    };
+    match SocketToolHost::connect(&socket.path, hello).await {
+        Ok(host) => {
+            let names: Vec<String> = host
+                .definitions()
+                .await
+                .map_err(|error| eyre!("the tool server's tools: {error}"))?
+                .into_iter()
+                .map(|tool| tool.name)
+                .collect();
+            tracing::info!(socket = %socket.path.display(), tools = ?names, "tools connected");
+            Ok(Arc::new(host))
+        }
+        Err(error) if !socket.named => {
+            tracing::info!(
+                socket = %socket.path.display(),
+                %error,
+                "no tool server: running with the channel actions alone"
+            );
+            Ok(Arc::new(NoTools))
+        }
+        Err(error) => Err(eyre!(error).wrap_err(format!(
+            "the tool server at {} cannot be reached (is `tsukuyomi-toolserver` running?)",
+            socket.path.display()
+        ))),
+    }
+}
+
+/// Say how a platform ended.
+fn report(
+    ended: std::result::Result<
+        (String, std::result::Result<(), crate::platforms::Error>),
+        tokio::task::JoinError,
+    >,
+) {
+    match ended {
+        Ok((name, Ok(()))) => tracing::info!(platform = name, "ended"),
+        Ok((name, Err(error))) => tracing::error!(platform = name, %error, "stopped"),
+        Err(error) => tracing::error!(%error, "a platform's task died"),
+    }
 }
 
 /// The model the configuration names, or the dummy when it names none.
@@ -101,7 +191,7 @@ fn model(config: &Config) -> Result<Arc<dyn tsukuyomi_core::Model>> {
     }
 }
 
-/// No tools: the stand-in until the socket host is assembled into the run.
+/// No tools of a server's: what runs under the channel actions when there is no tool server.
 struct NoTools;
 
 #[async_trait]
@@ -112,7 +202,7 @@ impl ToolHost for NoTools {
 
     async fn execute(&self, name: &str, _arguments: &Value) -> tsukuyomi_core::Result<Value> {
         Err(Error::Tool(format!(
-            "this run serves no tools, and `{name}` was called"
+            "no tool server is connected, so there is no `{name}`"
         )))
     }
 }

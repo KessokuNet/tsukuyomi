@@ -29,6 +29,20 @@
 //! while a turn runs are handed over as one batch — the unread delta a turn carries — rather
 //! than replayed as one turn each.
 //!
+//! # Who is owed the answer
+//!
+//! An arrival handed over with [`Hub::ask`] is owed one: the turn that consumed it says what
+//! the bot answered, and the reply slot resolves with that [`Answer`]. A batch is one turn,
+//! so every waiter in it gets the *same* answer, with the same id — a surface that renders
+//! answers keys them by that id and shows the one turn once, however many messages it
+//! answered. [`Hub::deliver`] is the same arrival with nobody waiting: a timer's note, a
+//! child's result.
+//!
+//! The platform's `messageId` is the dedupe key. An arrival whose id the context already
+//! answered gets that answer again and starts no turn; one whose id is already in the batch
+//! being formed joins it. Only answers are remembered — a turn that failed leaves its ids
+//! free, so a retry is a real retry — and only the last [`REMEMBERED`] of them, in memory.
+//!
 //! The concurrency boundary is the context, and a channel's context is itself: one chat, one
 //! transcript, one task. Another context is reachable by **reading** it — a tool call that
 //! returns what was said there — never by binding two channels to one key.
@@ -43,12 +57,17 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use std::collections::VecDeque;
+
 use async_trait::async_trait;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 /// How many arrivals one context may have waiting before its messenger is made to wait.
 pub const DEFAULT_CAPACITY: usize = 64;
+
+/// How many answered `messageId`s a context remembers, for the dedupe.
+pub const REMEMBERED: usize = 256;
 
 /// The identity of a conversation: the string the loop and the store are keyed by, and the
 /// A2A `contextId` every message in a channel carries — `discord:#1472633405316268043`,
@@ -131,10 +150,26 @@ impl Arrival {
 /// Why a turn failed, as the turn wants it said in the log.
 pub type TurnError = Box<dyn std::error::Error + Send + Sync>;
 
+/// What one turn said: the bot's answer to every arrival in its batch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Answer {
+    /// Minted once per turn, so every waiter in a batch holds the same id.
+    pub message_id: String,
+    /// What the model finally said. Empty when it chose to say nothing.
+    pub text: String,
+}
+
+/// What a waiter is handed: the turn's answer, or why the turn failed.
+///
+/// The failure is a sentence and not the turn's error: it is shared by every waiter, and
+/// what reaches a caller over a wire is the turn's business to word, not its internals.
+pub type Reply = Result<Arc<Answer>, Arc<str>>;
+
 /// What a context's task does with its arrivals: run one turn.
 #[async_trait]
 pub trait Turns: Send + Sync + 'static {
-    /// Run one turn for `context` with the arrivals that were waiting for it.
+    /// Run one turn for `context` with the arrivals that were waiting for it, and say what
+    /// the bot answered.
     ///
     /// The batch is never empty. It is everything that queued while the previous turn ran,
     /// which is the unread delta a turn carries, not one turn per message.
@@ -142,7 +177,32 @@ pub trait Turns: Send + Sync + 'static {
     /// An error ends nothing: it is logged, the context stays open, and the next arrival gets
     /// its own turn. A turn that cannot recover says so in what it returns rather than taking
     /// the channel down with it.
-    async fn turn(&self, context: &ContextId, arrivals: &[Arrival]) -> Result<(), TurnError>;
+    async fn turn(&self, context: &ContextId, arrivals: &[Arrival]) -> Result<String, TurnError>;
+}
+
+/// The door into the contexts, as a wire sees it: hand an arrival over and be owed its answer.
+///
+/// [`Hub`] is the implementation; the trait exists so a wire holds `Arc<dyn Inbox>` and not a
+/// `Hub<T>`, which keeps the turn's type out of every platform that carries a wire.
+#[async_trait]
+pub trait Inbox: Send + Sync + 'static {
+    /// [`Hub::ask`].
+    async fn ask(
+        &self,
+        context: ContextId,
+        arrival: Arrival,
+    ) -> Result<oneshot::Receiver<Reply>, Error>;
+}
+
+#[async_trait]
+impl<T: Turns> Inbox for Hub<T> {
+    async fn ask(
+        &self,
+        context: ContextId,
+        arrival: Arrival,
+    ) -> Result<oneshot::Receiver<Reply>, Error> {
+        Hub::ask(self, context, arrival).await
+    }
 }
 
 /// The hub refusing an arrival.
@@ -167,8 +227,14 @@ pub struct Hub<T: Turns> {
 
 /// One context's task and the queue that feeds it.
 struct Running {
-    arrivals: mpsc::Sender<Arrival>,
+    arrivals: mpsc::Sender<Pending>,
     task: JoinHandle<()>,
+}
+
+/// An arrival in a context's queue, and whoever is waiting for its answer.
+struct Pending {
+    arrival: Arrival,
+    reply: Option<oneshot::Sender<Reply>>,
 }
 
 impl<T: Turns> Hub<T> {
@@ -194,25 +260,59 @@ impl<T: Turns> Hub<T> {
 
     /// Hand one arrival to its context, starting that context's task if this is the first.
     ///
-    /// Awaits room in the context's queue. That backpressure is the messenger's, and it is
-    /// per context: a chat that is behind slows the connection that feeds it and nothing
-    /// else. Answers [`Error::Closed`] once [`Hub::shutdown`] has been called.
+    /// Nobody waits for the answer: what the turn says is the turn's to deliver. Awaits room
+    /// in the context's queue. That backpressure is the messenger's, and it is per context: a
+    /// chat that is behind slows the connection that feeds it and nothing else. Answers
+    /// [`Error::Closed`] once [`Hub::shutdown`] has been called.
     pub async fn deliver(
         &self,
         context: impl Into<ContextId>,
         arrival: Arrival,
     ) -> Result<(), Error> {
-        let context = context.into();
-        let mut arrival = arrival;
+        self.enqueue(
+            context.into(),
+            Pending {
+                arrival,
+                reply: None,
+            },
+        )
+        .await
+    }
+
+    /// Hand one arrival to its context and be owed the answer.
+    ///
+    /// The returned slot resolves when the turn that consumed the arrival ends. A slot whose
+    /// sender is dropped without a reply means the context's task ended under it — a turn
+    /// panicked — and is the caller's to report.
+    pub async fn ask(
+        &self,
+        context: impl Into<ContextId>,
+        arrival: Arrival,
+    ) -> Result<oneshot::Receiver<Reply>, Error> {
+        let (reply, answer) = oneshot::channel();
+        self.enqueue(
+            context.into(),
+            Pending {
+                arrival,
+                reply: Some(reply),
+            },
+        )
+        .await?;
+        Ok(answer)
+    }
+
+    /// Put `pending` in its context's queue.
+    async fn enqueue(&self, context: ContextId, pending: Pending) -> Result<(), Error> {
+        let mut pending = pending;
         for attempt in 0..2 {
             let arrivals = self.sender(&context)?;
-            match arrivals.send(arrival).await {
+            match arrivals.send(pending).await {
                 Ok(()) => return Ok(()),
                 // The task is gone: a turn panicked, or a shutdown raced this call. Forget
                 // the stale entry and try once more, which either starts a fresh task or
                 // finds the hub closed.
                 Err(error) => {
-                    arrival = error.0;
+                    pending = error.0;
                     self.forget(&context, &arrivals);
                     if attempt == 1 {
                         break;
@@ -244,7 +344,7 @@ impl<T: Turns> Hub<T> {
     }
 
     /// The context's queue, starting its task if it has none.
-    fn sender(&self, context: &ContextId) -> Result<mpsc::Sender<Arrival>, Error> {
+    fn sender(&self, context: &ContextId) -> Result<mpsc::Sender<Pending>, Error> {
         let mut contexts = self.contexts();
         if let Some(running) = contexts.get(context) {
             return Ok(running.arrivals.clone());
@@ -267,7 +367,7 @@ impl<T: Turns> Hub<T> {
     }
 
     /// Drop the entry for `context` if it is still the one that fed `stale`.
-    fn forget(&self, context: &ContextId, stale: &mpsc::Sender<Arrival>) {
+    fn forget(&self, context: &ContextId, stale: &mpsc::Sender<Pending>) {
         let mut contexts = self.contexts();
         if contexts
             .get(context)
@@ -285,21 +385,67 @@ impl<T: Turns> Hub<T> {
     }
 }
 
-/// One context's task: take arrivals in order, run one turn at a time.
-async fn serve<T: Turns>(turns: Arc<T>, context: ContextId, mut queue: mpsc::Receiver<Arrival>) {
+/// One context's task: take arrivals in order, run one turn at a time, answer the waiters.
+async fn serve<T: Turns>(turns: Arc<T>, context: ContextId, mut queue: mpsc::Receiver<Pending>) {
+    let mut answered: VecDeque<(String, Arc<Answer>)> = VecDeque::new();
     while let Some(first) = queue.recv().await {
-        let mut arrivals = Vec::with_capacity(1);
-        arrivals.push(first);
+        let mut batch = vec![first];
         while let Ok(next) = queue.try_recv() {
-            arrivals.push(next);
+            batch.push(next);
         }
-        if let Err(error) = turns.turn(&context, &arrivals).await {
-            tracing::error!(
-                context = %context,
-                arrivals = arrivals.len(),
-                error = %error,
-                "a turn failed; the context stays open"
-            );
+
+        let mut arrivals = Vec::with_capacity(batch.len());
+        let mut waiters = Vec::new();
+        let mut ids: Vec<String> = Vec::new();
+        for Pending { arrival, reply } in batch {
+            if let Some(id) = arrival.message_id.as_deref() {
+                // Already answered: the same answer again, and no turn.
+                if let Some((_, answer)) = answered.iter().find(|(seen, _)| seen == id) {
+                    if let Some(reply) = reply {
+                        let _ = reply.send(Ok(Arc::clone(answer)));
+                    }
+                    continue;
+                }
+                // Already in this batch: one more waiter on the same turn.
+                if ids.iter().any(|seen| seen == id) {
+                    waiters.extend(reply);
+                    continue;
+                }
+                ids.push(id.to_string());
+            }
+            waiters.extend(reply);
+            arrivals.push(arrival);
+        }
+        if arrivals.is_empty() {
+            continue;
+        }
+
+        let reply: Reply = match turns.turn(&context, &arrivals).await {
+            Ok(text) => Ok(Arc::new(Answer {
+                message_id: uuid::Uuid::now_v7().to_string(),
+                text,
+            })),
+            Err(error) => {
+                tracing::error!(
+                    context = %context,
+                    arrivals = arrivals.len(),
+                    error = %error,
+                    "a turn failed; the context stays open"
+                );
+                Err(Arc::from("the turn failed; the context is still open"))
+            }
+        };
+        for waiter in waiters {
+            // A waiter that hung up is not a failure: the answer is still the turn's.
+            let _ = waiter.send(reply.clone());
+        }
+        if let Ok(answer) = &reply {
+            for id in ids {
+                answered.push_back((id, Arc::clone(answer)));
+                if answered.len() > REMEMBERED {
+                    answered.pop_front();
+                }
+            }
         }
     }
     tracing::debug!(context = %context, "a context's task ended");
@@ -354,8 +500,13 @@ mod tests {
 
     #[async_trait]
     impl Turns for Scripted {
-        async fn turn(&self, context: &ContextId, arrivals: &[Arrival]) -> Result<(), TurnError> {
-            let texts = arrivals.iter().map(|it| it.text.clone()).collect();
+        async fn turn(
+            &self,
+            context: &ContextId,
+            arrivals: &[Arrival],
+        ) -> Result<String, TurnError> {
+            let texts: Vec<String> = arrivals.iter().map(|it| it.text.clone()).collect();
+            let answer = format!("{context} heard {}", texts.join(" + "));
             let _ = self.saw.send(Saw::Turn {
                 context: context.to_string(),
                 texts,
@@ -379,7 +530,7 @@ mod tests {
                 return Err("a scripted failure".into());
             }
             let _ = self.saw.send(Saw::Done(context.to_string()));
-            Ok(())
+            Ok(answer)
         }
     }
 
@@ -494,6 +645,113 @@ mod tests {
             }
         );
         assert_eq!(next(&mut saw).await, Saw::Done("chat".into()));
+
+        hub.shutdown().await;
+    }
+
+    /// The reply a slot resolved to, or a failure that names the slot that never did.
+    async fn answered(slot: oneshot::Receiver<Reply>) -> Reply {
+        timeout(Duration::from_secs(5), slot)
+            .await
+            .expect("the turn should have answered")
+            .expect("the context's task should still be there")
+    }
+
+    #[tokio::test]
+    async fn an_asked_arrival_is_answered_by_its_turn() {
+        let (notes, _saw) = mpsc::unbounded_channel();
+        let hub = Hub::new(Scripted::new(notes));
+
+        let slot = hub
+            .ask("chat", Arrival::say("hello").identified("m1"))
+            .await
+            .expect("a fresh hub accepts");
+        let answer = answered(slot).await.expect("the turn succeeded");
+        assert_eq!(answer.text, "chat heard hello");
+        assert!(!answer.message_id.is_empty());
+
+        hub.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_batch_answers_every_waiter_with_one_answer() {
+        let (notes, mut saw) = mpsc::unbounded_channel();
+        let gate = Arc::new(Semaphore::new(0));
+        let hub = Hub::new(Scripted::new(notes).gated("chat", gate.clone()));
+
+        let first = hub.ask("chat", Arrival::say("one")).await.unwrap();
+        next(&mut saw).await;
+        // Both wait behind the first turn, so they are one batch and one turn.
+        let second = hub.ask("chat", Arrival::say("two")).await.unwrap();
+        let third = hub.ask("chat", Arrival::say("three")).await.unwrap();
+        gate.add_permits(2);
+
+        let first = answered(first).await.expect("the first turn");
+        let second = answered(second).await.expect("the batch");
+        let third = answered(third).await.expect("the batch");
+        assert_eq!(first.text, "chat heard one");
+        assert_eq!(second.text, "chat heard two + three");
+        assert_eq!(second.message_id, third.message_id, "one turn, one answer");
+        assert_ne!(first.message_id, second.message_id);
+
+        hub.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_message_id_already_answered_starts_no_second_turn() {
+        let (notes, mut saw) = mpsc::unbounded_channel();
+        let hub = Hub::new(Scripted::new(notes));
+
+        let first = hub
+            .ask("chat", Arrival::say("hello").identified("m1"))
+            .await
+            .unwrap();
+        let first = answered(first).await.expect("the turn");
+        assert!(matches!(next(&mut saw).await, Saw::Turn { .. }));
+        assert_eq!(next(&mut saw).await, Saw::Done("chat".into()));
+
+        // The retry, then something new: only the new one is a turn.
+        let retry = hub
+            .ask("chat", Arrival::say("hello").identified("m1"))
+            .await
+            .unwrap();
+        assert_eq!(answered(retry).await.expect("the cached answer"), first);
+        let fresh = hub
+            .ask("chat", Arrival::say("again").identified("m2"))
+            .await
+            .unwrap();
+        answered(fresh).await.expect("a new turn");
+        assert_eq!(
+            next(&mut saw).await,
+            Saw::Turn {
+                context: "chat".into(),
+                texts: vec!["again".into()],
+            },
+            "the retry was not handed to a turn"
+        );
+
+        hub.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_turn_tells_its_waiters_and_forgets_their_ids() {
+        let (notes, _saw) = mpsc::unbounded_channel();
+        let hub = Hub::new(Scripted::new(notes).failing(1));
+
+        let failed = hub
+            .ask("chat", Arrival::say("hello").identified("m1"))
+            .await
+            .unwrap();
+        assert!(answered(failed).await.is_err());
+        // The same id again is a real retry, not a remembered failure.
+        let retried = hub
+            .ask("chat", Arrival::say("hello").identified("m1"))
+            .await
+            .unwrap();
+        assert_eq!(
+            answered(retried).await.expect("the retry ran").text,
+            "chat heard hello"
+        );
 
         hub.shutdown().await;
     }

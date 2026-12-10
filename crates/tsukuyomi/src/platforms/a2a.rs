@@ -1,0 +1,199 @@
+//! The HTTP endpoint other agents call: the SDK's bindings in front of an open wire.
+//!
+//! JSON-RPC at `/`, REST beside it, the card at its well-known path. The bindings are the
+//! SDK's (`a2a_server::jsonrpc`, `a2a_server::rest`), so the wire format, the error taxonomy
+//! and SSE framing are never ours to get wrong; this module only mounts them, generates the
+//! card, and refuses callers without the token.
+//!
+//! The wire is an **open** one: a caller's `contextId` is a context under `a2a:`, and what it
+//! says about who it is is not read. With a token, every route but the card answers 401
+//! unless the request carries `Authorization: Bearer <token>`. A2A has no error code for an
+//! unauthenticated caller, so it is refused before it is a call at all.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use ::a2a::{
+    AgentCapabilities, AgentCard, AgentInterface, AgentSkill, HttpAuthSecurityScheme,
+    SecurityScheme,
+};
+use a2a_server::StaticAgentCard;
+use async_trait::async_trait;
+use axum::extract::{Request, State};
+use axum::http::{StatusCode, header};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use stable_eyre::eyre::{Context, Result};
+use tokio::net::TcpListener;
+
+use super::{Error, Platform, Stop, stopped};
+use crate::config::Listener;
+use crate::wire::Wire;
+
+/// The HTTP endpoint, bound and waiting to serve.
+pub struct A2a {
+    /// Taken by [`Platform::run`]: a socket is served once.
+    socket: Mutex<Option<TcpListener>>,
+    url: String,
+    token: Option<String>,
+}
+
+impl A2a {
+    /// Bind the configured address now, so a port in use fails the start, not a later turn.
+    pub async fn bind(listener: Listener) -> Result<Self> {
+        let socket = TcpListener::bind(listener.address)
+            .await
+            .with_context(|| format!("the A2A endpoint cannot bind {}", listener.address))?;
+        Ok(Self {
+            socket: Mutex::new(Some(socket)),
+            url: listener.url,
+            token: listener.token,
+        })
+    }
+}
+
+#[async_trait]
+impl Platform for A2a {
+    fn name(&self) -> &str {
+        "a2a"
+    }
+
+    fn trusted(&self) -> bool {
+        false
+    }
+
+    async fn run(&self, wire: Arc<Wire>, mut stop: Stop) -> Result<(), Error> {
+        let socket = self
+            .socket
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+            .ok_or("the A2A endpoint was already served")?;
+        let address = socket.local_addr()?;
+        let routes = router(
+            wire,
+            card(&self.url, self.token.is_some()),
+            self.token.clone(),
+        );
+        tracing::info!(%address, url = %self.url, "A2A endpoint listening");
+        axum::serve(socket, routes)
+            .with_graceful_shutdown(async move { stopped(&mut stop).await })
+            .await?;
+        Ok(())
+    }
+}
+
+/// The card a caller reads before it sends: what this agent is and where it answers.
+///
+/// Generated, never hand-written. `url` is the base both bindings are served at; `secured`
+/// adds the bearer scheme, which is what [`router`] enforces when it has a token.
+pub fn card(url: &str, secured: bool) -> AgentCard {
+    let (security_schemes, security_requirements) = if secured {
+        let scheme = SecurityScheme::HttpAuth(HttpAuthSecurityScheme {
+            scheme: "Bearer".to_string(),
+            description: Some("the token tsukuyomi's [a2a] section names".to_string()),
+            bearer_format: None,
+        });
+        (
+            Some(HashMap::from([("bearer".to_string(), scheme)])),
+            Some(vec![HashMap::from([("bearer".to_string(), Vec::new())])]),
+        )
+    } else {
+        (None, None)
+    };
+    AgentCard {
+        name: "tsukuyomi".to_string(),
+        description: "A chat agent. Every contextId is a channel of its own, answered one \
+                      turn at a time, beside every other channel."
+            .to_string(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        supported_interfaces: vec![
+            AgentInterface::new(url, ::a2a::TRANSPORT_PROTOCOL_JSONRPC),
+            AgentInterface::new(url, ::a2a::TRANSPORT_PROTOCOL_HTTP_JSON),
+        ],
+        capabilities: AgentCapabilities {
+            streaming: Some(true),
+            push_notifications: Some(false),
+            extensions: None,
+            extended_agent_card: Some(false),
+        },
+        default_input_modes: vec!["text/plain".to_string(), "application/json".to_string()],
+        default_output_modes: vec!["text/plain".to_string()],
+        skills: vec![AgentSkill {
+            id: "converse".to_string(),
+            name: "Converse".to_string(),
+            description: "Answer what is said in a context, with what that context said \
+                          before."
+                .to_string(),
+            tags: vec!["chat".to_string()],
+            examples: None,
+            input_modes: None,
+            output_modes: None,
+            security_requirements: None,
+        }],
+        provider: None,
+        documentation_url: None,
+        icon_url: None,
+        security_schemes,
+        security_requirements,
+        signatures: None,
+    }
+}
+
+/// The routes: JSON-RPC at `/`, REST beside it, the card at its well-known path, and the
+/// bearer check in front of everything but the card when there is a `token`.
+pub fn router(wire: Arc<Wire>, card: AgentCard, token: Option<String>) -> axum::Router {
+    let api = a2a_server::jsonrpc::jsonrpc_router(Arc::clone(&wire))
+        .merge(a2a_server::rest::rest_router(wire));
+    let api = match token {
+        Some(token) => api.layer(axum::middleware::from_fn_with_state(
+            Arc::<str>::from(token),
+            bearer,
+        )),
+        None => api,
+    };
+    api.merge(a2a_server::agent_card::agent_card_router(Arc::new(
+        StaticAgentCard::new(card),
+    )))
+}
+
+/// Refuse a request that does not carry the token.
+async fn bearer(State(token): State<Arc<str>>, request: Request, next: Next) -> Response {
+    let presented = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "));
+    match presented {
+        Some(presented) if same(presented.as_bytes(), token.as_bytes()) => next.run(request).await,
+        _ => (
+            StatusCode::UNAUTHORIZED,
+            [(header::WWW_AUTHENTICATE, "Bearer")],
+            "this agent answers callers with its bearer token",
+        )
+            .into_response(),
+    }
+}
+
+/// Compare without stopping at the first difference, so the time taken does not say how
+/// much of a guess was right. The length is not hidden; the token's length is not the secret.
+fn same(left: &[u8], right: &[u8]) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right)
+            .fold(0u8, |differs, (a, b)| differs | (a ^ b))
+            == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_comparison_is_equal_only_when_every_byte_is() {
+        assert!(same(b"secret", b"secret"));
+        assert!(!same(b"secret", b"secreT"));
+        assert!(!same(b"secret", b"secrets"));
+    }
+}

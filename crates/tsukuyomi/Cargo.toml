@@ -20,7 +20,16 @@ tsukuyomi-core.workspace = true
 tsukuyomi-store.workspace = true
 tsukuyomi-toolhost.workspace = true
 tsukuyomi-codemode.workspace = true
+a2a.workspace = true
+a2a-server.workspace = true
 async-trait.workspace = true
+axum.workspace = true
+futures.workspace = true
+twilight-gateway.workspace = true
+twilight-http.workspace = true
+twilight-model.workspace = true
+rustls.workspace = true
+form_urlencoded.workspace = true
 stable-eyre.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
@@ -34,9 +43,11 @@ serde_json.workspace = true
 surrealdb.workspace = true
 surrealkit.workspace = true
 toml.workspace = true
-tokio = { workspace = true, features = ["io-std"] }
+tokio = { workspace = true, features = ["io-std", "signal"] }
+uuid.workspace = true
 
 [dev-dependencies]
+reqwest.workspace = true
 tempfile.workspace = true
 # The shard's tests bound every wait, so a broken hub fails instead of hanging.
 tokio = { workspace = true, features = ["time"] }

@@ -1,0 +1,404 @@
+//! The surfaces the bot is plugged into, each one a client of its own A2A wire.
+//!
+//! A **platform** is one connection to the outside — a terminal, a Discord gateway, the HTTP
+//! endpoint other agents call — and every one of them has the same shape: it reads its
+//! connection, names each message's context the way its platform does (a Discord channel, a
+//! terminal user, an API caller's `contextId`), hands it to its [`Wire`] as a
+//! `SendMessageRequest`, and renders the `Message` it is answered with. It never runs a turn,
+//! never touches the store, and never knows another platform exists: the wire is the only
+//! door, and the hub behind it is what keeps one context from waiting on another.
+//!
+//! Each platform gets a wire named after it ([`Platform::name`]), so its contexts live under
+//! that name — `discord:#1472…`, `terminal:kaguya`, `a2a:<caller's id>` — and no platform can
+//! name another's. A platform whose senders this process vouches for (a chat gateway that
+//! authenticated the user) gets a trusted wire that reads who a message is from; one that
+//! cannot vouch (the open HTTP endpoint) gets a wire that ignores it ([`Platform::trusted`]).
+//!
+//! Platforms scale with **connections**, not conversations: one Discord gateway carries every
+//! channel the bot is in, and each channel is a `contextId` on that one wire.
+//!
+//! A chat platform **sends without waiting** for the previous answer. Messages that arrive
+//! while a turn runs are batched by the hub into the next turn, and every one of them is
+//! answered with that turn's one `Message`; the platform renders an answer the first time it
+//! sees its `messageId` and never again ([`Seen`]), so a batch of three is answered once.
+//!
+//! * [`terminal`] — stdin in, stdout out; the context is the user's name.
+//! * [`discord`] — a twilight gateway shard; a channel is a context, and the bot answers what
+//!   is addressed to it: a DM or a mention.
+//! * [`a2a`] — the HTTP endpoint: the SDK's JSON-RPC and REST bindings and the agent card.
+//!
+//! # The platform's own API
+//!
+//! What a platform can do is more than answering: edit a message, open a thread, pin, upload.
+//! None of that is a tool of ours — the agent calls the platform's API as the platform
+//! documents it, through `call`, the way pots does: `channel` names the platform, `method` and
+//! `params` are the API's own, and the token never leaves the platform ([`Platform::call`]).
+//! Beside it are pots' other channel actions, `send` and `react`, which take an address — the
+//! platform's name, a colon, and what only the platform reads ([`Actions`]). A model was trained on Discord's REST API; it was not trained on a
+//! `pin_message` we would have invented.
+//!
+//! Every message a turn reads is headed by its own address, so the agent can reply to it or
+//! react to it without being told how.
+
+pub mod a2a;
+pub mod discord;
+pub mod terminal;
+
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::Arc;
+
+use ::a2a::{Message, Part, Role, SendMessageRequest};
+use async_trait::async_trait;
+use serde_json::{Value, json};
+use tokio::sync::watch;
+use tsukuyomi_core::{ToolDef, ToolHost};
+
+use crate::wire::{FROM, Wire};
+
+/// Why a platform stopped, when it was not asked to.
+pub type Error = Box<dyn std::error::Error + Send + Sync>;
+
+/// The signal to stop: it turns `true` once, when the bot is shutting down.
+pub type Stop = watch::Receiver<bool>;
+
+/// A surface the bot is plugged into.
+#[async_trait]
+pub trait Platform: Send + Sync + 'static {
+    /// What this platform is called: its wire's namespace, and its name in logs. One word,
+    /// with no `:` — the wire adds the separator.
+    fn name(&self) -> &str;
+
+    /// Whether this platform vouches for who its messages are from, so its wire may read
+    /// the sender it names. A chat gateway does; an open endpoint does not.
+    fn trusted(&self) -> bool {
+        true
+    }
+
+    /// Serve the platform until its connection closes or `stop` turns `true`.
+    ///
+    /// Returning means the platform is done and every answer it was owed has been rendered.
+    /// An `Err` is a platform that could not keep going; the others keep running.
+    async fn run(&self, wire: Arc<Wire>, stop: Stop) -> Result<(), Error>;
+
+    /// Say `text` at `to`, an address of this platform without its `<name>:` — a place, a
+    /// message (a reply to it) or a person (a direct message), as the platform spells them.
+    /// Answers with the new message's address, again without the name.
+    async fn send(&self, to: &str, text: &str) -> Result<String, Error> {
+        let _ = (to, text);
+        Err(format!("`{}` cannot send on its own; it only answers", self.name()).into())
+    }
+
+    /// Add `emoji` to the message at `message` (an address without the name), or take it away.
+    async fn react(&self, message: &str, emoji: &str, remove: bool) -> Result<(), Error> {
+        let _ = (message, emoji, remove);
+        Err(format!("`{}` has no reactions", self.name()).into())
+    }
+
+    /// Call the platform's own API: `method` and `params` as the platform documents them,
+    /// answered with what the platform answered. The credential stays inside the platform.
+    ///
+    /// A platform with no API of its own (the terminal, the A2A endpoint) keeps this default.
+    async fn call(&self, method: &str, params: Value) -> Result<Value, Error> {
+        let _ = (method, params);
+        Err(format!("`{}` has no API to call", self.name()).into())
+    }
+}
+
+/// How much of a platform's answer the `call` tool hands back whole, in characters.
+const CALL_OUTPUT_CHARS: usize = 16_000;
+
+/// The tools a turn has: the host's, plus pots' channel actions — `send`, `react` and `call` —
+/// each routed to the platform an address or a name points at.
+pub struct Actions {
+    platforms: BTreeMap<String, Arc<dyn Platform>>,
+    tools: Arc<dyn ToolHost>,
+}
+
+impl Actions {
+    /// The channel actions over `platforms`, beside every tool `tools` serves.
+    pub fn new(platforms: &[Arc<dyn Platform>], tools: Arc<dyn ToolHost>) -> Self {
+        Self {
+            platforms: platforms
+                .iter()
+                .map(|platform| (platform.name().to_string(), Arc::clone(platform)))
+                .collect(),
+            tools,
+        }
+    }
+
+    /// The names of the actions this host answers itself.
+    const NAMES: [&'static str; 3] = ["send", "react", "call"];
+
+    /// The channel actions as the model sees them.
+    fn definitions(&self) -> Vec<ToolDef> {
+        let names: Vec<&str> = self.platforms.keys().map(String::as_str).collect();
+        let channels = names.join(", ");
+        let object = |properties: Value, required: &[&str]| json!({ "type": "object", "properties": properties, "required": required });
+        vec![
+            ToolDef::new(
+                "send",
+                "Say something in a channel. to: a place, message or person address, copied from \
+                 a message or the log. A place gets a new message; a message gets a reply; a \
+                 person gets a DM. text: Markdown; write <person address> to mention someone. \
+                 Returns the new message's address.",
+                object(
+                    json!({ "to": { "type": "string" }, "text": { "type": "string" } }),
+                    &["to", "text"],
+                ),
+            ),
+            ToolDef::new(
+                "react",
+                "Add an emoji reaction to a message (message address), for example 👀 or a \
+                 custom emoji as name:id. remove: true takes it away.",
+                object(
+                    json!({
+                        "message": { "type": "string" },
+                        "emoji": { "type": "string" },
+                        "remove": { "type": "boolean" }
+                    }),
+                    &["message", "emoji"],
+                ),
+            ),
+            ToolDef::new(
+                "call",
+                format!(
+                    "Call a platform API method directly, for what send and react do not cover, \
+                     for example editing your own message or opening a thread. channel: the \
+                     channel account, the part of an address before the first colon (one of: \
+                     {channels}). method and params: as the platform's API documents them; on \
+                     Discord, method is \"<GET|POST|PUT|PATCH|DELETE> /<path>\" and params is \
+                     the JSON body, or the query for GET and DELETE. Returns the platform's \
+                     answer as JSON."
+                ),
+                object(
+                    json!({
+                        "channel": { "type": "string" },
+                        "method": { "type": "string" },
+                        "params": { "type": "object" }
+                    }),
+                    &["channel", "method"],
+                ),
+            ),
+        ]
+    }
+
+    /// The platform called `name`.
+    fn platform(&self, name: &str) -> tsukuyomi_core::Result<&Arc<dyn Platform>> {
+        self.platforms.get(name).ok_or_else(|| {
+            let known: Vec<&str> = self.platforms.keys().map(String::as_str).collect();
+            refused(format!(
+                "no channel `{name}`; the channels are: {}",
+                known.join(", ")
+            ))
+        })
+    }
+
+    /// The platform an address belongs to, and the address as that platform spells it.
+    fn addressed<'a>(
+        &self,
+        address: &'a str,
+    ) -> tsukuyomi_core::Result<(&Arc<dyn Platform>, &'a str)> {
+        let (name, rest) = address.split_once(':').ok_or_else(|| {
+            refused(format!(
+                "`{address}` is not an address: an address starts with its channel and a colon, \
+                 like discord:#123"
+            ))
+        })?;
+        Ok((self.platform(name)?, rest))
+    }
+}
+
+/// A tool's failure, which the model reads as the call's result.
+fn refused(why: impl Into<String>) -> tsukuyomi_core::Error {
+    tsukuyomi_core::Error::Tool(why.into())
+}
+
+/// The argument `key`, which must be a string.
+fn string<'a>(arguments: &'a Value, key: &str) -> tsukuyomi_core::Result<&'a str> {
+    arguments
+        .get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| refused(format!("this tool needs `{key}`, a string")))
+}
+
+#[async_trait]
+impl ToolHost for Actions {
+    async fn definitions(&self) -> tsukuyomi_core::Result<Vec<ToolDef>> {
+        let mut tools = self.tools.definitions().await?;
+        tools.retain(|tool| !Self::NAMES.contains(&tool.name.as_str()));
+        tools.extend(Actions::definitions(self));
+        Ok(tools)
+    }
+
+    async fn execute(&self, name: &str, arguments: &Value) -> tsukuyomi_core::Result<Value> {
+        let failed = |error: Error| refused(error.to_string());
+        match name {
+            "send" => {
+                let (platform, to) = self.addressed(string(arguments, "to")?)?;
+                let text = string(arguments, "text")?;
+                let sent = platform.send(to, text).await.map_err(failed)?;
+                Ok(Value::String(format!("sent: {}:{sent}", platform.name())))
+            }
+            "react" => {
+                let (platform, message) = self.addressed(string(arguments, "message")?)?;
+                let emoji = string(arguments, "emoji")?;
+                let remove = arguments.get("remove").and_then(Value::as_bool) == Some(true);
+                platform
+                    .react(message, emoji, remove)
+                    .await
+                    .map_err(failed)?;
+                Ok(Value::String("ok".into()))
+            }
+            "call" => {
+                let platform = self.platform(string(arguments, "channel")?)?;
+                let method = string(arguments, "method")?;
+                let params = arguments.get("params").cloned().unwrap_or(json!({}));
+                let answer = platform.call(method, params).await.map_err(failed)?;
+                let whole = answer.to_string();
+                let length = whole.chars().count();
+                if length <= CALL_OUTPUT_CHARS {
+                    return Ok(answer);
+                }
+                let first: String = whole.chars().take(CALL_OUTPUT_CHARS).collect();
+                Ok(Value::String(format!(
+                    "The answer is {length} characters; the first {CALL_OUTPUT_CHARS}:\n{first}"
+                )))
+            }
+            _ => self.tools.execute(name, arguments).await,
+        }
+    }
+}
+
+/// Wait until `stop` says to.
+///
+/// A dropped sender counts as stopping: nobody is left to say keep going.
+pub async fn stopped(stop: &mut Stop) {
+    let _ = stop.wait_for(|stopping| *stopping).await;
+}
+
+/// The answers a platform has rendered, by `messageId`, so a batch's answer shows once.
+#[derive(Default)]
+pub struct Seen {
+    ids: HashSet<String>,
+    order: VecDeque<String>,
+}
+
+impl Seen {
+    /// How many answer ids are remembered: far more than can be in flight at once.
+    const REMEMBERED: usize = 1024;
+
+    /// Whether `id` is new — and remember it if it is.
+    pub fn first(&mut self, id: &str) -> bool {
+        if !self.ids.insert(id.to_string()) {
+            return false;
+        }
+        self.order.push_back(id.to_string());
+        if self.order.len() > Self::REMEMBERED
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.ids.remove(&oldest);
+        }
+        true
+    }
+}
+
+/// A person's message as the request a platform sends: text, its context, who said it.
+///
+/// The `messageId` is fresh; a platform with ids of its own sets it to the platform's, which
+/// is what makes a redelivered message the same arrival rather than a second turn.
+pub fn request(context: &str, from: &str, text: &str) -> SendMessageRequest {
+    let mut message = Message::new(Role::User, vec![Part::text(text)]);
+    message.context_id = Some(context.to_string());
+    message.metadata = Some(HashMap::from([(FROM.to_string(), from.into())]));
+    SendMessageRequest {
+        message,
+        configuration: None,
+        metadata: None,
+        tenant: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_answer_is_rendered_the_first_time_only() {
+        let mut seen = Seen::default();
+        assert!(seen.first("a"));
+        assert!(!seen.first("a"));
+        assert!(seen.first("b"));
+    }
+
+    /// A platform that records what it was asked, for the routing tests.
+    struct Echo;
+
+    #[async_trait]
+    impl Platform for Echo {
+        fn name(&self) -> &str {
+            "echo"
+        }
+        async fn run(&self, _wire: Arc<Wire>, _stop: Stop) -> Result<(), Error> {
+            Ok(())
+        }
+        async fn send(&self, to: &str, text: &str) -> Result<String, Error> {
+            Ok(format!("{to}/{}", text.len()))
+        }
+        async fn call(&self, method: &str, params: Value) -> Result<Value, Error> {
+            Ok(json!({ "method": method, "params": params }))
+        }
+    }
+
+    struct Nothing;
+
+    #[async_trait]
+    impl ToolHost for Nothing {
+        async fn definitions(&self) -> tsukuyomi_core::Result<Vec<ToolDef>> {
+            Ok(vec![ToolDef::new("note", "", json!({}))])
+        }
+        async fn execute(&self, name: &str, _: &Value) -> tsukuyomi_core::Result<Value> {
+            Ok(json!(name))
+        }
+    }
+
+    #[tokio::test]
+    async fn an_action_goes_to_the_platform_its_address_or_channel_names() {
+        let platforms: Vec<Arc<dyn Platform>> = vec![Arc::new(Echo)];
+        let actions = Actions::new(&platforms, Arc::new(Nothing));
+        let names: Vec<String> = ToolHost::definitions(&actions)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|tool| tool.name)
+            .collect();
+        assert_eq!(names, ["note", "send", "react", "call"]);
+
+        let sent = actions
+            .execute("send", &json!({ "to": "echo:#1/2", "text": "hey" }))
+            .await
+            .unwrap();
+        assert_eq!(sent, json!("sent: echo:#1/2/3"));
+        let called = actions
+            .execute("call", &json!({ "channel": "echo", "method": "GET /x" }))
+            .await
+            .unwrap();
+        assert_eq!(called, json!({ "method": "GET /x", "params": {} }));
+        assert_eq!(
+            actions.execute("note", &json!({})).await.unwrap(),
+            json!("note")
+        );
+
+        for wrong in [
+            json!({ "to": "nowhere:#1", "text": "x" }),
+            json!({ "to": "no colon", "text": "x" }),
+            json!({ "to": "echo:#1" }),
+        ] {
+            assert!(actions.execute("send", &wrong).await.is_err(), "{wrong}");
+        }
+        let react = json!({ "message": "echo:#1/2", "emoji": "👀" });
+        assert!(
+            actions.execute("react", &react).await.is_err(),
+            "Echo has no reactions"
+        );
+    }
+}

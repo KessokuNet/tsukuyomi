@@ -28,6 +28,22 @@ surrealdb = { version = "4.0.2", features = ["protocol-http"] }
 # has to move the whole `surrealdb-*` family together.
 surrealkit = { version = "=1.0.0-rc.2", default-features = false }
 rig-core = { version = "0.47.2", features = ["reqwest"] }
+# The official A2A SDK (a2aproject/a2a-rs): the wire types, imported as `a2a`, and the server
+# half, imported as `a2a_server` — its JSON-RPC and REST bindings and the agent card route.
+# The server's TLS feature is off: tsukuyomi serves plain HTTP behind whatever terminates TLS,
+# and sends no push notifications for it to secure.
+a2a = { package = "a2a-lf", version = "0.4.3" }
+a2a-server = { package = "a2a-server-lf", version = "0.6.0", default-features = false }
+axum = "0.8"
+futures = "0.3"
+# Discord: the gateway shard and the REST client, rustls with the platform's own roots.
+twilight-gateway = "0.18"
+twilight-http = "0.18"
+twilight-model = "0.18"
+# Two TLS providers end up linked, so the Discord platform installs aws-lc as the default.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
+# The query of a Discord GET or DELETE the agent `call`s.
+form_urlencoded = "1"
 
 async-trait = "0.1.83"
 clap = { version = "4.6", features = ["derive", "env"] }
@@ -49,6 +65,8 @@ thiserror = "2.0.17"
 tokio = { version = "1.48", features = ["macros", "rt-multi-thread", "io-util", "net", "fs", "sync"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# An answer's `messageId`: time-ordered, so a log of answers sorts the way they were made.
+uuid = { version = "1", features = ["v7"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

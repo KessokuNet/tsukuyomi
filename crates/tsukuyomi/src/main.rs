@@ -37,9 +37,10 @@ variable. It creates the namespace and database if they are not there, and logs 
 stderr. A `.env` beside the checkout is read first — copy `.env.example` — and a variable
 already in the environment wins over it, so the file only saves the developer an export.
 
-Nothing is wired to a chat surface yet: `crates/tsukuyomi` has the channels, wakes and children
-modules as stubs, and the loop (`tsukuyomi-core`) is complete and tested. See README.md for what
-runs today."
+run speaks A2A: every surface is a session on its own wire, every contextId is a channel with
+a task of its own, and channels run their turns beside each other. The terminal is one wire;
+`[a2a] listen` (or TSUKUYOMI_A2A_LISTEN) adds the HTTP wire other agents call, with the card at
+/.well-known/agent-card.json. See README.md for what runs today."
 )]
 struct Arguments {
     #[command(subcommand)]
@@ -60,9 +61,10 @@ enum Command {
 
     /// Run the bot: listen on its surface, take arrivals, answer.
     ///
-    /// Today the surface is the terminal (stdin in, stdout out) and the model is the offline
-    /// stub, because no provider client and no platform adapter exist yet. The loop, the
-    /// scheduling and the store are the real ones.
+    /// The terminal is a wire (stdin in, stdout out, the context is your user name), and the
+    /// HTTP wire joins it when `[a2a]` says where to listen. The model is the offline stub
+    /// until a provider client exists; the loop, the scheduling and the store are the real
+    /// ones.
     Run,
 
     /// Hidden, for `cargo test`: drive a turn to its first tool checkpoint, then exit.
