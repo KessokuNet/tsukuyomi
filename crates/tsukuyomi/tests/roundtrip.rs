@@ -23,12 +23,12 @@
 //! proves the migrations apply to an empty database.
 
 use surrealdb::types::{Datetime, Object, RecordId, RecordIdKey, SurrealValue, ToSql, Value};
-use tsukuyomi::migrate;
+use tsukuyomi::schema;
 use tsukuyomi_store::SurrealConfig;
 use tsukuyomi_store::model::{
     About, Artifact, Carried, Child, ChildOutcome, ChildState, Cited, Conversation,
     ConversationKind, Embedding, Entry, EntryRole, Memory, MemoryKind, Person, Place, PlaceKind,
-    Routine, RoutineRun, RoutineRunResult, Run, RunState, SchemaMigration, Span, SpanStatus,
+    Routine, RoutineRun, RoutineRunResult, Run, RunState, Span, SpanStatus,
     Spawned, Step, Timer, TimerSetBy, TimerState, ToolCall, Trace, Wake, WakeReason, WakeState,
 };
 use tsukuyomi_store::typed::{self, TypedStore};
@@ -83,27 +83,17 @@ async fn every_table_round_trips_through_its_type() {
     );
 
     let db = typed::connect(&config).await.expect("a connection");
-    // Start from nothing: the migrations then have to prove themselves on an empty database.
+    // Start from nothing: the schema then has to prove itself on an empty database.
     db.query("REMOVE DATABASE IF EXISTS kaguya;")
         .await
         .expect("removing the scratch database")
         .check()
         .expect("removing the scratch database");
-    migrate::bootstrap(&db, "kaguya").await.expect("a database");
-    let applied = migrate::apply(&db, None, false)
-        .await
-        .expect("applying the migrations");
-    println!("roundtrip: migrations applied: {applied:?}");
+    schema::bootstrap(&db, "kaguya").await.expect("a database");
+    schema::sync(&db).await.expect("applying the schema");
+    println!("roundtrip: schema applied: {} files", schema::SCHEMA.len());
 
     let store = TypedStore::new(db.clone());
-
-    let ledger: Vec<SchemaMigration> = store.all(SchemaMigration::TABLE).await.unwrap();
-    assert_eq!(ledger.len(), applied.len(), "one ledger row per file");
-    println!(
-        "roundtrip: ledger has {} rows: {:?}",
-        ledger.len(),
-        ledger.iter().map(|row| row.name.as_str()).collect::<Vec<_>>()
-    );
 
     // ---------------------------------------------------------------- surfaces and the loop
     let place = store

@@ -28,8 +28,8 @@ clap.workspace = true
 rig-agent.workspace = true
 rig-core.workspace = true
 serde_json.workspace = true
-sha2 = "0.11"
 surrealdb.workspace = true
+surrealkit.workspace = true
 tokio.workspace = true
 
 [lints]

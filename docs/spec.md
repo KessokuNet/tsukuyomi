@@ -243,10 +243,11 @@ be pruned by an explicit retention job; a schema comment is not such a job.
 
 ### The migration and store transition
 
-`tsukuyomi migrate` embeds the migration files in the binary, checks the ledger and
-checksums, and applies each missing file and its ledger row in one explicit transaction.
-A repeated run skips applied files; altered bytes of an applied file are refused. Changes
-are new forward migrations. Type tightening does not convert stored values: backfill is
+`tsukuyomi migrate` embeds the schema files in the binary (SurrealKit's `embed_schema!`) and
+applies whatever changed: a file whose content differs from what was applied is re-applied,
+an unchanged one is skipped, and `--dry-run` writes nothing. A change that is not a new or
+edited definition — a drop, a reshape with data — is a SurrealKit **rollout** with an explicit
+rollback phase, not a sync. Type tightening does not convert stored values: backfill is
 work that must be written explicitly. Renames are add, backfill, remove, not a cosmetic Rust
 rename. Schema and row types land together; projections need their own decode types.
 
@@ -256,8 +257,8 @@ overridden with `TSUKUYOMI_MIGRATE_ALLOW_ANY=1`. Do not infer that every store h
 `kaguya`/`kaguya`. The migration guard is specific to the migration path.
 
 There are currently two distinct storage implementations. The typed 4.x SDK path knows the
-migration tables. The driver-facing `SurrealRunStore` uses HTTP `/sql` and the older
-`tsukuyomi_run`/`tsukuyomi_conversation` pair, which those migrations do not define. It has
+schema's tables. The driver-facing `SurrealRunStore` uses HTTP `/sql` and the older
+`tsukuyomi_run`/`tsukuyomi_conversation` pair, which the schema does not define. It has
 not been replaced by a `RunStore` over `conversation`/`run`/`entry`. Its `load` also makes two
 reads, and its `save` has a transaction TODO: two statements in one HTTP body are **not** an
 atomic pair. The trait requires atomicity; that implementation does not yet meet it. The

@@ -17,7 +17,16 @@ tsukuyomi-codemode = { path = "crates/tsukuyomi-codemode", version = "0.1.0" }
 
 rig-agent = "0.47.2"
 # The official SurrealDB client: 4.x, because the server is 4.0.1.
-surrealdb = "4.0.2"
+surrealdb = { version = "4.0.2", features = ["protocol-http"] }
+# The schema as files, and the tool that owns the format: a declarative sync today, and a
+# rollout with a rollback path when a change needs one. Pinned exactly because it is a
+# release candidate — a bump is its own change, never a side effect of `cargo update`.
+#
+# One resolution trap: SurrealKit pulls in the SDK's own crates, and Cargo will happily take
+# `surrealdb-parser-next` 4.1.0 beside `surrealdb-parse-common` 4.0.2, which does not compile
+# (`Cl::ApiSecurity` missing). `Cargo.lock` pins parser-next to 4.0.2; an update that moves it
+# has to move the whole `surrealdb-*` family together.
+surrealkit = { version = "=1.0.0-rc.2", default-features = false }
 rig-core = { version = "0.47.2", features = ["reqwest"] }
 
 async-trait = "0.1.83"

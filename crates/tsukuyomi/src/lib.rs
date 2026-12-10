@@ -33,7 +33,7 @@
 
 pub mod channels;
 pub mod children;
-pub mod migrate;
+pub mod schema;
 pub mod offline;
 pub mod wakes;
 pub mod wiring;

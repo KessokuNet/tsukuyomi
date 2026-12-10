@@ -7,7 +7,7 @@
 //!
 //! ```text
 //! tsukuyomi --help
-//! tsukuyomi migrate [--dry-run] [--to NAME]
+//! tsukuyomi migrate [--dry-run]
 //! tsukuyomi __offline-half --dir DIR    (hidden: run a turn to its first checkpoint, print, exit)
 //! tsukuyomi __offline-finish --dir DIR  (hidden: resume that turn, finish it, print)
 //! ```
@@ -29,8 +29,10 @@ use clap::{Parser, Subcommand};
     version,
     about = "An agent, in Rust",
     after_help = "\
-migrate reads SURREAL_URL, SURREAL_NS, SURREAL_DB and SURREALDB_AUTH (see tsukuyomi-store), and
-creates the namespace and database if they are not there.
+migrate applies `database/schema/*.surql` (baked into this binary) with SurrealKit: every
+file whose content changed since it was applied is re-applied, and an unchanged one is skipped.
+It reads SURREAL_URL, SURREAL_NS, SURREAL_DB and SURREALDB_AUTH (see tsukuyomi-store), and
+creates the namespace and database if they are not there. What changed is logged on stderr.
 
 Nothing is wired to a chat surface yet: `crates/tsukuyomi` has the channels, wakes and children
 modules as stubs, and the loop (`tsukuyomi-core`) is complete and tested. See README.md for what
@@ -43,15 +45,14 @@ struct Arguments {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Apply schema/migrations to the configured database, in order, once each.
+    /// Apply the schema in `database/schema` to the configured database.
+    ///
+    /// A file whose content changed since it was applied is re-applied; one that did not is
+    /// skipped. SurrealKit logs what it does, one line per file, on stderr.
     Migrate {
         /// Say what would be applied, and write nothing.
         #[arg(long)]
         dry_run: bool,
-
-        /// Stop after the named migration, such as `0003_orchestration`.
-        #[arg(long, value_name = "NAME")]
-        to: Option<String>,
     },
 
     /// Run as a bot: open the configured channels, take wakes, answer. (not yet)
@@ -85,7 +86,7 @@ async fn main() -> stable_eyre::Result<()> {
     stable_eyre::install()?;
     log();
     match Arguments::parse().command {
-        Command::Migrate { dry_run, to } => apply_migrations(dry_run, to.as_deref()).await,
+        Command::Migrate { dry_run } => tsukuyomi::schema::run(dry_run).await,
         Command::Run => bail!(
             "no channel is wired yet: `crates/tsukuyomi` has channels, wakes and children as stubs, \
              and the loop is driven from a test until they exist"
@@ -110,16 +111,4 @@ fn log() {
         )
         .with_writer(std::io::stderr)
         .init();
-}
-
-/// Apply the migrations that are not applied yet, and say which those were.
-async fn apply_migrations(dry_run: bool, up_to: Option<&str>) -> stable_eyre::Result<()> {
-    let names = tsukuyomi::migrate::run(up_to, dry_run).await?;
-    if names.is_empty() {
-        println!("nothing to apply: the schema is up to date");
-    }
-    for name in names {
-        println!("{} {name}", if dry_run { "would apply" } else { "applied" });
-    }
-    Ok(())
 }

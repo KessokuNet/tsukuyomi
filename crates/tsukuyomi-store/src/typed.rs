@@ -95,7 +95,7 @@ impl<C: Connection> TypedStore<C> {
 
 // ---------------------------------------------------------------- connecting
 
-use surrealdb::engine::remote::ws::{Client, Wss};
+use surrealdb::engine::any::Any;
 use surrealdb::opt::auth::Root;
 
 use crate::Auth;
@@ -147,11 +147,13 @@ impl Credentials {
     }
 }
 
-/// Open a WebSocket client to the server `config` names and sign in as root.
+/// Open a client to the server `config` names and sign in as root.
 ///
-/// The one place the crate knows how a connection is made, so the migration runner and the
-/// typed store cannot disagree about the namespace, the database or the credential.
-pub async fn connect(config: &crate::SurrealConfig) -> Result<Surreal<Client>> {
+/// The one place the crate knows how a connection is made, so the schema and the typed store
+/// cannot disagree about the namespace, the database or the credential. It is the SDK's
+/// `any` engine, which picks the protocol from the URL's scheme: the same client type the
+/// schema tools take, so a caller holds one connection rather than two.
+pub async fn connect(config: &crate::SurrealConfig) -> Result<Surreal<Any>> {
     // This crate's tree compiles both rustls providers — reqwest's, for the `/sql` path, and
     // the SDK's, for this one — and rustls refuses to pick between them, panicking on the
     // first TLS handshake. Choosing one here (unless the binary already chose) is what keeps
@@ -160,10 +162,9 @@ pub async fn connect(config: &crate::SurrealConfig) -> Result<Surreal<Client>> {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     }
     let credentials = Credentials::from_auth(&config.auth)?;
-    let endpoint = endpoint_of(&config.url);
-    let db = Surreal::new::<Wss>(endpoint.as_str())
+    let db = surrealdb::engine::any::connect(config.url.as_str())
         .await
-        .map_err(|error| Error::Store(format!("connecting to {endpoint}: {error}")))?;
+        .map_err(|error| Error::Store(format!("connecting to {}: {error}", config.url)))?;
     db.signin(Root {
         username: credentials.user,
         password: credentials.password,
@@ -180,18 +181,6 @@ pub async fn connect(config: &crate::SurrealConfig) -> Result<Surreal<Client>> {
             ))
         })?;
     Ok(db)
-}
-
-/// The host and port a URL names, which is what the WebSocket engine takes: `wss://host`
-/// becomes `host`, and a plain `http://host:8000` becomes `host:8000`.
-fn endpoint_of(url: &str) -> String {
-    let without_scheme = url
-        .strip_prefix("wss://")
-        .or_else(|| url.strip_prefix("ws://"))
-        .or_else(|| url.strip_prefix("https://"))
-        .or_else(|| url.strip_prefix("http://"))
-        .unwrap_or(url);
-    without_scheme.trim_end_matches('/').to_string()
 }
 
 /// Base64, decoding this time: the fleet's credential is a `Basic` value, and the crate
@@ -254,13 +243,6 @@ mod tests {
     fn a_secret_with_no_pair_is_refused_rather_than_guessed() {
         assert!(Credentials::from_auth(&Auth::BasicBase64("cm9vdA==".to_string())).is_err());
         assert!(Credentials::from_auth(&Auth::Bearer("t".to_string())).is_err());
-    }
-
-    #[test]
-    fn a_url_becomes_the_endpoint_the_ws_engine_takes() {
-        assert_eq!(endpoint_of("https://surreal.example"), "surreal.example");
-        assert_eq!(endpoint_of("https://surreal.example/"), "surreal.example");
-        assert_eq!(endpoint_of("http://127.0.0.1:8000"), "127.0.0.1:8000");
     }
 
     #[test]

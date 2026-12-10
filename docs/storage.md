@@ -17,9 +17,8 @@ means "run against that server", with the command or the plan quoted.
 ## Applying it
 
 ```sh
-SURREALDB_AUTH=… tsukuyomi migrate            # apply what is not applied yet
-SURREALDB_AUTH=… tsukuyomi migrate --dry-run  # say what would be applied
-SURREALDB_AUTH=… tsukuyomi migrate --to 0003_orchestration
+SURREALDB_AUTH=… tsukuyomi migrate            # apply what changed
+SURREALDB_AUTH=… tsukuyomi migrate --dry-run  # say what would change, write nothing
 ```
 
 `SURREAL_URL`, `SURREALDB_AUTH` (or `SURREAL_AUTH`) and the namespace and database come from
@@ -32,31 +31,39 @@ hour, table and analyzer only, and the store's own rows were untouched — but i
 shape of accident this command must not be able to have again. `TSUKUYOMI_MIGRATE_ALLOW_ANY=1`
 exists for a deliberate migration of that data and for nothing else.
 
-The runner (`crates/tsukuyomi/src/migrate.rs`):
+### SurrealKit applies them
 
-* **creates the namespace and database** with one `DEFINE DATABASE IF NOT EXISTS … COMPATIBILITY 4`
-  — a fresh server needs nothing before it, and one that already has the schema is unaffected;
-* applies **each file and its ledger row in one request and one explicit transaction**
-  (`BEGIN … COMMIT`), so "the DDL ran" and "it is recorded" are one fact. A multi-statement
-  body alone is *not* atomic — the server keeps the statements that succeeded — which is why
-  the transaction is explicit;
-* **reads the ledger first** and skips what is applied. A file whose checksum differs from
-  the one it was applied with is refused, not re-applied: forward-only in practice, not just
-  in the title;
-* keeps the files in the binary (`include_str!`), so `tsukuyomi migrate` cannot be run
-  against a schema directory that the running code was not built from;
-* talks to the server through the **`surrealdb` 4.x SDK**, the same client the typed store
-  uses (`typed::connect`), so the DDL and the shapes it creates travel one way.
+The schema is `database/schema/*.surql` — the files are the desired state — and
+[SurrealKit](https://github.com/surrealdb/surrealkit) is what applies them
+(`surrealkit = "=1.0.0-rc.2"`, pinned exactly because it is a release candidate):
 
-Why a subcommand and not surrealkit: the schema is part of the binary that depends on it,
-and the runner is ~150 lines with no new process to trust. surrealkit is the right answer if
-we later want static schema checks or a declarative diff — not a second source of truth
-today.
+* **Embedded at build time.** `surrealkit::embed_schema!("../../database/schema")` puts every
+  file's bytes into the binary, and `crates/tsukuyomi/build.rs` watches the directory — a
+  *new* file is a directory change that `include_str!` alone would not rebuild for. So
+  `tsukuyomi migrate` cannot be pointed at a schema the running code was not built from.
+* **Changed bytes, not order.** SurrealKit keeps its own metadata of what it applied and what
+  each file said; a file whose content changed is re-applied, an unchanged one is skipped, and
+  a second run logs `schema already in sync`. There is no ledger of ours and no `--to`.
+* **The file's path is its key.** It is the tracking key in SurrealKit's metadata, not a name
+  it re-derives: renaming a file reads as the old one deleted and a new one added.
+* **`IF NOT EXISTS` becomes `OVERWRITE`.** SurrealKit rewrites the modifier as it applies a
+  file (every kind except `DEFINE SEQUENCE`, whose counter `OVERWRITE` would reset), so a
+  changed definition actually lands — the files stay idempotent when sent by hand *and*
+  effective when a definition changes.
+* **Its metadata, not ours.** `__entity`, `__rollout` and `__seed` are SurrealKit's tables.
+  They exist in the database even after `--dry-run`, which writes none of *our* tables.
+* **A change that is not a definition is a rollout.** Dropping a table, reshaping a field and
+  its data, moving values: `surrealkit rollout plan` freezes SQL beside a manifest and
+  `Rollout`/`Rollouts` runs it in `start` → `complete` with an explicit `rollback`. That is
+  where a destructive change goes; sync is for definition-shaped ones. The command still runs
+  sync only, and the rollout path lands with the first change that needs it.
 
-**Idempotent, twice.** Every statement in every file is `IF NOT EXISTS`, so a file re-sent
-by hand converges (verified: all five files re-sent verbatim, every statement `OK`); and the
-ledger means the runner does not send it at all (verified: second run printed `skip` for all
-five).
+The runner this replaced (`crates/tsukuyomi/src/migrate.rs`) kept a `schema_migration` ledger,
+applied files in order once each, and refused altered bytes. The table is still defined by
+`0001_base` and nothing writes it any more; a rollout will drop it.
+
+**Idempotent, twice.** Every statement in every file is `IF NOT EXISTS`, so a file re-sent by
+hand converges; and SurrealKit's metadata means an unchanged file is not sent at all.
 
 ## The rules that decide the shape
 
@@ -166,8 +173,9 @@ traversal nothing does.
 ### Edges and the ledger
 
 `spawned` (conversation → child), `about` (memory → person/place/conversation), `cited`
-(memory → entry), `carried` (entry → artifact), `schema_migration` (name, checksum,
-applied_at).
+(memory → entry), `carried` (entry → artifact). `schema_migration` (name, checksum,
+applied_at) is the ledger the replaced runner wrote: still defined, nothing writes it any more,
+and a rollout drops it.
 
 ## The queries this exists for
 
@@ -538,9 +546,12 @@ Server `surrealdb-4.0.1` (the fleet's), namespace `tsukuyomi` created for this w
 * The 1024 dimensions are `embed.qwen3`'s and the fleet's own: the pots store's `embedding`
   table has 89,979 rows under a `DISKANN DIMENSION 1024` index, written by the worker whose
   subject is `embed.qwen3`.
-* `0006_entry_extra` came after that run (an entry's `extra`, see rule 5) and has **not** been
-  applied to a live server yet: the database-backed resumption proof is what will do it, since
-  it needs the migrations and a running store anyway.
+* `0006_entry_extra`, and SurrealKit as the tool that applies the files: `tsukuyomi migrate`
+  created a fresh `tsukuyomi`/`kaguya` on a 4.0.1 server and applied all six files; a second
+  run logged `schema already in sync`; `--dry-run` logged `DRY RUN: would apply` for each and
+  created none of the schema's tables; and `tests/roundtrip.rs` now bootstraps and syncs
+  through `tsukuyomi::schema` before writing a row of every table, which passed (edges,
+  computed `embedding.kind`, the refused second in-flight run and all three drift shapes).
 
 * The migrations were built and tested: `cargo check -p tsukuyomi --all-targets` and
   `cargo test --workspace` are clean, and the tests in `migrate.rs` — ordering, skip, drift
