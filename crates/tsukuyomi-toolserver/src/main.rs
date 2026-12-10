@@ -45,7 +45,9 @@ struct Arguments {
 }
 
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn main() -> stable_eyre::Result<()> {
+    stable_eyre::install()?;
+    log();
     let arguments = Arguments::parse();
 
     let config = match &arguments.config {
@@ -69,7 +71,7 @@ async fn main() -> anyhow::Result<()> {
     let server = Server::new(host_name.clone()).with_registry(registry);
 
     if arguments.stdio {
-        eprintln!("tsukuyomi tool server {host_name}: serving one client on stdin and stdout");
+        tracing::info!("tsukuyomi tool server {host_name}: serving one client on stdin and stdout");
         return server.serve_stdio().await.map_err(Into::into);
     }
 
@@ -77,11 +79,25 @@ async fn main() -> anyhow::Result<()> {
         .socket
         .or_else(|| config.socket.clone())
         .unwrap_or_else(default_socket);
-    eprintln!(
+    tracing::info!(
         "tsukuyomi tool server {host_name}: listening on {}",
         socket.display()
     );
     server.serve_unix(&socket).await
+}
+
+/// Log to stderr, at `RUST_LOG`, or `info` when it says nothing.
+///
+/// `--stdio` puts the wire on stdout, so nothing else may go there: this is where a line a
+/// person might read lands.
+fn log() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .with_writer(std::io::stderr)
+        .init();
 }
 
 /// The socket a run serves without being told: the user's own runtime directory, as pots

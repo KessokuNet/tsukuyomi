@@ -46,7 +46,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use stable_eyre::eyre::{Context, Result, eyre};
 use clap::{Parser, Subcommand};
 use tsukuyomi_acp::pots::{DEFAULT_BASE, Frame, Pots};
 use tsukuyomi_acp::sessions::{DEFAULT_PREFIX, Session, WebSessions, session_for};
@@ -98,12 +98,28 @@ enum Command {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    stable_eyre::install()?;
+    log();
     let arguments = Arguments::parse();
     let pots = Pots::new(arguments.pots.clone(), arguments.token.clone())?;
     match arguments.command {
         Some(Command::Check) => check(&arguments, &pots).await,
         None => serve(arguments, pots).await,
     }
+}
+
+/// Log to stderr, at `RUST_LOG`, or `info` when it says nothing.
+///
+/// The client and the protocol own stdout: anything a person might read goes here, so a
+/// journal or a terminal can show it without the wire noticing.
+fn log() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .with_writer(std::io::stderr)
+        .init();
 }
 
 /// The ACP agent, on stdin and stdout, until the client closes them.
@@ -116,7 +132,7 @@ async fn serve(arguments: Arguments, pots: Pots) -> Result<()> {
             turn_timeout: Duration::from_secs(arguments.turn_timeout),
         },
     );
-    eprintln!(
+    tracing::info!(
         "tsukuyomi-acp {}: ACP on stdin/stdout, sessions at {} (room prefix `{}`)",
         env!("CARGO_PKG_VERSION"),
         pots.base(),
@@ -125,7 +141,7 @@ async fn serve(arguments: Arguments, pots: Pots) -> Result<()> {
     server
         .serve(agent_client_protocol::Stdio::new())
         .await
-        .map_err(|error| anyhow::anyhow!("the ACP connection ended: {error}"))
+        .map_err(|error| eyre!("the ACP connection ended: {error}"))
 }
 
 /// Say what is reachable, and fail when the one thing that must be reached is not.
@@ -243,7 +259,7 @@ async fn check(arguments: &Arguments, pots: &Pots) -> Result<()> {
     }
 
     if failures > 0 {
-        anyhow::bail!("{failures} check(s) failed");
+        stable_eyre::eyre::bail!("{failures} check(s) failed");
     }
     Ok(())
 }

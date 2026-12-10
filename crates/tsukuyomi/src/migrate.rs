@@ -32,7 +32,7 @@
 
 use std::collections::BTreeMap;
 
-use anyhow::{Context, Result, bail};
+use stable_eyre::eyre::{Context, Result, bail, eyre};
 use sha2::{Digest, Sha256};
 use surrealdb::Connection;
 use surrealdb::Surreal;
@@ -155,11 +155,11 @@ pub async fn apply<C: Connection>(
         );
         db.query(body)
             .await
-            .map_err(|error| anyhow::anyhow!("{error}"))
+            .map_err(|error| eyre!("{error}"))
             .and_then(|response| {
                 response
                     .check()
-                    .map_err(|error| anyhow::anyhow!("{error}"))
+                    .map_err(|error| eyre!("{error}"))
             })
             .with_context(|| format!("applying {name}"))?;
     }
@@ -168,7 +168,7 @@ pub async fn apply<C: Connection>(
 
 /// Create the namespace and database if they are not there, then apply everything pending.
 pub async fn run(up_to: Option<&str>, dry_run: bool) -> Result<Vec<String>> {
-    let mut config = SurrealConfig::from_env().map_err(|error| anyhow::anyhow!("{error}"))?;
+    let mut config = SurrealConfig::from_env().map_err(|error| eyre!("{error}"))?;
     // `SurrealConfig`'s defaults are the older pair store's (`kaguya`/`kaguya`), and a
     // migration command that inherits them is one typo away from applying this schema into
     // pots' database. The schema's home is `tsukuyomi`/`kaguya`, so that is the default here
@@ -181,11 +181,11 @@ pub async fn run(up_to: Option<&str>, dry_run: bool) -> Result<Vec<String>> {
     )?;
     // The database and namespace names come from configuration, not from a message, but a
     // bare identifier is what the statement takes and a name with a dash is not one.
-    identifier(&config.database).map_err(|error| anyhow::anyhow!("{error}"))?;
-    identifier(&config.namespace).map_err(|error| anyhow::anyhow!("{error}"))?;
+    identifier(&config.database).map_err(|error| eyre!("{error}"))?;
+    identifier(&config.namespace).map_err(|error| eyre!("{error}"))?;
     let db = typed::connect(&config)
         .await
-        .map_err(|error| anyhow::anyhow!("{error}"))?;
+        .map_err(|error| eyre!("{error}"))?;
     bootstrap(&db, &config.database).await?;
     apply(&db, up_to, dry_run).await
 }
@@ -200,11 +200,11 @@ pub async fn bootstrap<C: Connection>(db: &Surreal<C>, database: &str) -> Result
     );
     db.query(bootstrap)
         .await
-        .map_err(|error| anyhow::anyhow!("{error}"))
+        .map_err(|error| eyre!("{error}"))
         .and_then(|response| {
             response
                 .check()
-                .map_err(|error| anyhow::anyhow!("{error}"))
+                .map_err(|error| eyre!("{error}"))
         })
         .context("creating the database")?;
     Ok(())
@@ -223,12 +223,12 @@ async fn read_ledger<C: Connection>(db: &Surreal<C>) -> Result<BTreeMap<String, 
         // a table that is not there is an error in 4.x rather than an empty answer. That is
         // the first run, not a failure.
         Err(error) if no_such_table(&error) => return Ok(BTreeMap::new()),
-        Err(error) => return Err(anyhow::anyhow!("{error}")).context("reading the migration ledger"),
+        Err(error) => return Err(eyre!("{error}")).context("reading the migration ledger"),
     };
     let rows: Vec<SchemaMigration> = match response.take(0) {
         Ok(rows) => rows,
         Err(error) if no_such_table(&error) => return Ok(BTreeMap::new()),
-        Err(error) => return Err(anyhow::anyhow!("{error}")).context("reading the migration ledger"),
+        Err(error) => return Err(eyre!("{error}")).context("reading the migration ledger"),
     };
     Ok(rows.into_iter().map(|row| (row.name, row.checksum)).collect())
 }

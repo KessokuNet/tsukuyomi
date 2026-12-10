@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use agent_client_protocol::v1::schema as acp;
 use agent_client_protocol::{Channel, Client};
-use anyhow::Result;
+use stable_eyre::Result;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -360,8 +360,8 @@ where
     running.abort();
     match result {
         Ok(Ok(())) => Ok(()),
-        Ok(Err(error)) => anyhow::bail!("the client ended with {error}"),
-        Err(_) => anyhow::bail!("the connection did not finish in 20 seconds (a hang)"),
+        Ok(Err(error)) => stable_eyre::eyre::bail!("the client ended with {error}"),
+        Err(_) => stable_eyre::eyre::bail!("the connection did not finish in 20 seconds (a hang)"),
     }
 }
 

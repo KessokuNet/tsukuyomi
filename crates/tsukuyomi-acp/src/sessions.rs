@@ -35,7 +35,7 @@
 
 use std::path::Path;
 
-use anyhow::{Context, Result, bail};
+use stable_eyre::eyre::{Context, Result, bail, eyre};
 use async_trait::async_trait;
 use serde_json::Value;
 
@@ -79,7 +79,7 @@ impl Session {
         let rest = id
             .strip_prefix(ID_PREFIX)
             .or_else(|| id.strip_prefix(PLACE_PREFIX))
-            .with_context(|| format!("`{id}` is not a pots session id"))?;
+            .ok_or_else(|| eyre!("`{id}` is not a pots session id"))?;
         let rest = rest.strip_prefix(PLACE_PREFIX).unwrap_or(rest);
         Self::new(rest)
     }

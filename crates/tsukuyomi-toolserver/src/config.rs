@@ -61,7 +61,7 @@ pub struct McpServerConfig {
 
 impl Config {
     /// Read a settings file.
-    pub fn load(path: impl AsRef<Path>) -> anyhow::Result<Self> {
+    pub fn load(path: impl AsRef<Path>) -> stable_eyre::Result<Self> {
         let path = path.as_ref();
         let text = std::fs::read_to_string(path)?;
         Ok(toml::from_str(&text)?)
@@ -79,17 +79,17 @@ impl Config {
 
 impl McpServerConfig {
     /// Whether this server is a child process (`command`) or an endpoint (`url`).
-    pub fn transport(&self) -> anyhow::Result<Transport> {
+    pub fn transport(&self) -> stable_eyre::Result<Transport> {
         match (&self.command, &self.url) {
             (Some(command), None) => Ok(Transport::ChildProcess {
                 command: command.clone(),
             }),
             (None, Some(url)) => Ok(Transport::Http { url: url.clone() }),
-            (Some(_), Some(_)) => anyhow::bail!(
+            (Some(_), Some(_)) => stable_eyre::eyre::bail!(
                 "mcp server {} names both command and url; give one",
                 self.name
             ),
-            (None, None) => anyhow::bail!("mcp server {} names neither command nor url", self.name),
+            (None, None) => stable_eyre::eyre::bail!("mcp server {} names neither command nor url", self.name),
         }
     }
 }
