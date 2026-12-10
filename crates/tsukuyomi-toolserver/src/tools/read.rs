@@ -10,12 +10,13 @@ use std::path::Path;
 
 use base64::Engine;
 use serde_json::{Value, json};
+use tsukuyomi_core::ToolDef;
 
 use super::truncate::{DEFAULT_MAX_BYTES, format_size, truncate_head};
-use super::{Args, EventSender, Session, ToolError, schema};
+use super::{Args, EventSender, RunFuture, Session, Tool, ToolError, schema};
 
 /// What the model is told about `read`.
-pub fn definition() -> tsukuyomi_core::ToolDef {
+fn definition() -> ToolDef {
     tsukuyomi_core::ToolDef::new(
         "read",
         format!(
@@ -51,7 +52,7 @@ fn image_mime(path: &Path) -> Option<&'static str> {
 }
 
 /// Read a file.
-pub async fn call(
+async fn run(
     session: &Session,
     arguments: &Value,
     _events: Option<&EventSender>,
@@ -161,6 +162,24 @@ fn text_of(
         ));
     }
     Ok(output)
+}
+
+/// `read`, as [`Registry`](super::Registry) serves it.
+pub(crate) struct Read;
+
+impl Tool for Read {
+    fn definition(&self) -> ToolDef {
+        definition()
+    }
+
+    fn call<'a>(
+        &'a self,
+        session: &'a Session,
+        arguments: &'a Value,
+        events: Option<&'a EventSender>,
+    ) -> RunFuture<'a> {
+        Box::pin(run(session, arguments, events))
+    }
 }
 
 #[cfg(test)]

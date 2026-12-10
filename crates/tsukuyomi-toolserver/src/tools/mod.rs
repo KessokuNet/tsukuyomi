@@ -274,27 +274,41 @@ impl<'a> Args<'a> {
     }
 }
 
-/// The future a built-in answers with, borrowing the session and the arguments it was
-/// called with.
+/// The future a tool answers with, borrowing the session and the arguments it was called
+/// with.
 pub(crate) type RunFuture<'a> =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, ToolError>> + Send + 'a>>;
 
-/// One built-in: session, arguments and the place output goes in, out comes the answer.
-pub(crate) type RunFn =
-    for<'a> fn(&'a Session, &'a Value, Option<&'a EventSender>) -> RunFuture<'a>;
+/// One tool: what the model is told about it, and what a call runs.
+///
+/// This is a trait rather than a pair of functions per module because the pairing *is* the
+/// rule: a definition and the code that answers it belong to one object, so a name cannot
+/// be advertised with another tool's implementation behind it. It also makes an MCP tool
+/// the same kind of thing as a built-in — [`Registry`] holds `dyn Tool` and no longer
+/// distinguishes them.
+///
+/// The definition is static in substance (a built-in's never changes, and an MCP server's
+/// was fixed when it described itself), but it is a method, not an associated function,
+/// for two reasons: a `dyn Tool` cannot call one, and an MCP tool's name is data rather
+/// than a constant. Every built-in is a unit struct, so the receiver costs nothing.
+pub(crate) trait Tool: Send + Sync {
+    /// The name, description and schema the model is given.
+    fn definition(&self) -> ToolDef;
 
-/// One tool: what the model is told, and what runs.
-struct Entry {
-    definition: ToolDef,
-    run: Run,
+    /// Run one call.
+    fn call<'a>(
+        &'a self,
+        session: &'a Session,
+        arguments: &'a Value,
+        events: Option<&'a EventSender>,
+    ) -> RunFuture<'a>;
 }
 
-/// How a call reaches its tool.
-enum Run {
-    /// A built-in in this crate.
-    Builtin(RunFn),
-    /// An MCP tool of one of this host's own servers.
-    Mcp { server: String, tool: String },
+/// One tool, with its definition resolved once: the catalog is read on every greeting and
+/// every `tool.list`, and a call looks its tool up by name.
+struct Entry {
+    definition: ToolDef,
+    tool: Box<dyn Tool>,
 }
 
 /// The tools a host serves.
@@ -304,9 +318,6 @@ enum Run {
 /// complete and the agent side only has to prefix the host.
 pub struct Registry {
     entries: Vec<Entry>,
-    /// The MCP servers this host runs, when it has any: their tools are entries too, and
-    /// the calls go through here.
-    mcp: Option<std::sync::Arc<crate::mcp::McpHost>>,
 }
 
 impl std::fmt::Debug for Registry {
@@ -327,27 +338,27 @@ impl Default for Registry {
 impl Registry {
     /// The six built-ins of pots.
     pub fn builtin() -> Self {
-        let entries = vec![
-            entry(read::definition(), |session, args, events| {
-                Box::pin(read::call(session, args, events))
-            }),
-            entry(write::definition(), |session, args, events| {
-                Box::pin(write::call(session, args, events))
-            }),
-            entry(edit::definition(), |session, args, events| {
-                Box::pin(edit::call(session, args, events))
-            }),
-            entry(grep::definition(), |session, args, events| {
-                Box::pin(grep::call(session, args, events))
-            }),
-            entry(find::definition(), |session, args, events| {
-                Box::pin(find::call(session, args, events))
-            }),
-            entry(bash::definition(), |session, args, events| {
-                Box::pin(bash::call(session, args, events))
-            }),
-        ];
-        Self { entries, mcp: None }
+        Self::of(vec![
+            Box::new(read::Read),
+            Box::new(write::Write),
+            Box::new(edit::Edit),
+            Box::new(grep::Grep),
+            Box::new(find::Find),
+            Box::new(bash::Bash),
+        ])
+    }
+
+    /// A registry of `tools`, each with its definition resolved once.
+    fn of(tools: Vec<Box<dyn Tool>>) -> Self {
+        Self {
+            entries: tools
+                .into_iter()
+                .map(|tool| Entry {
+                    definition: tool.definition(),
+                    tool,
+                })
+                .collect(),
+        }
     }
 
     /// Add the tools of this host's own MCP servers, as `<server>.<tool>`.
@@ -359,12 +370,17 @@ impl Registry {
             if self.contains(&definition.name) {
                 continue;
             }
+            let served = crate::mcp::McpTool::new(
+                std::sync::Arc::clone(&mcp),
+                definition.clone(),
+                server,
+                tool,
+            );
             self.entries.push(Entry {
                 definition,
-                run: Run::Mcp { server, tool },
+                tool: Box::new(served),
             });
         }
-        self.mcp = Some(mcp);
         self
     }
 
@@ -396,22 +412,7 @@ impl Registry {
             .iter()
             .find(|entry| entry.definition.name == name)
             .ok_or_else(|| ToolError::protocol(format!("no such tool: {name}")))?;
-        match &entry.run {
-            Run::Builtin(run) => run(session, arguments, events).await,
-            Run::Mcp { server, tool } => match &self.mcp {
-                Some(mcp) => mcp.call(server, tool, arguments).await,
-                None => Err(ToolError::protocol(format!(
-                    "the MCP tool {server}.{tool} is advertised but no server serves it"
-                ))),
-            },
-        }
-    }
-}
-
-fn entry(definition: ToolDef, run: RunFn) -> Entry {
-    Entry {
-        definition,
-        run: Run::Builtin(run),
+        entry.tool.call(session, arguments, events).await
     }
 }
 

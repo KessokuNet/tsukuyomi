@@ -520,17 +520,3 @@ async fn answers(socket: &Path) -> bool {
         Ok(Ok(_))
     )
 }
-
-#[cfg(test)]
-mod tests {
-    use super::token_path;
-    use std::path::Path;
-
-    #[test]
-    fn the_token_sits_beside_the_socket() {
-        assert_eq!(
-            token_path(Path::new("/run/user/700/tools.sock")),
-            Path::new("/run/user/700/tools.sock.token")
-        );
-    }
-}

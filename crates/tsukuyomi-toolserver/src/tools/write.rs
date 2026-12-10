@@ -6,11 +6,12 @@
 use std::path::Path;
 
 use serde_json::{Value, json};
+use tsukuyomi_core::ToolDef;
 
-use super::{Args, EventSender, Session, ToolError, schema};
+use super::{Args, EventSender, RunFuture, Session, Tool, ToolError, schema};
 
 /// What the model is told about `write`.
-pub fn definition() -> tsukuyomi_core::ToolDef {
+fn definition() -> ToolDef {
     tsukuyomi_core::ToolDef::new(
         "write",
         "Write content to a file. Creates the file if it doesn't exist, overwrites if it does. \
@@ -26,7 +27,7 @@ pub fn definition() -> tsukuyomi_core::ToolDef {
 }
 
 /// Write a file.
-pub async fn call(
+async fn run(
     session: &Session,
     arguments: &Value,
     _events: Option<&EventSender>,
@@ -58,4 +59,22 @@ fn unwritable(path: &Path, error: std::io::Error) -> ToolError {
         _ => "io",
     };
     ToolError::file_at(code, path, format!("{}: {error}", path.display()))
+}
+
+/// `write`, as [`Registry`](super::Registry) serves it.
+pub(crate) struct Write;
+
+impl Tool for Write {
+    fn definition(&self) -> ToolDef {
+        definition()
+    }
+
+    fn call<'a>(
+        &'a self,
+        session: &'a Session,
+        arguments: &'a Value,
+        events: Option<&'a EventSender>,
+    ) -> RunFuture<'a> {
+        Box::pin(run(session, arguments, events))
+    }
 }

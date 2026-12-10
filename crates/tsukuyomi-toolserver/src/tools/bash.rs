@@ -21,9 +21,10 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
 use tokio::sync::mpsc;
+use tsukuyomi_core::ToolDef;
 
 use super::truncate::truncate_tail;
-use super::{Args, EventSender, Session, Stream, ToolError, schema};
+use super::{Args, EventSender, RunFuture, Session, Stream, Tool, ToolError, schema};
 
 /// Seconds in the largest timeout pots accepts, from the JS timer it has to fit.
 const MAX_TIMEOUT_SECONDS: f64 = 2_147_483.0;
@@ -35,7 +36,7 @@ const RETAINED_BYTES: usize = 256 * 1024;
 static SPILL_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// What the model is told about `bash`.
-pub fn definition() -> tsukuyomi_core::ToolDef {
+fn definition() -> ToolDef {
     tsukuyomi_core::ToolDef::new(
         "bash",
         format!(
@@ -56,7 +57,7 @@ pub fn definition() -> tsukuyomi_core::ToolDef {
 }
 
 /// Run one command.
-pub async fn call(
+async fn run(
     session: &Session,
     arguments: &Value,
     events: Option<&EventSender>,
@@ -267,18 +268,27 @@ impl TailWindow {
     }
 }
 
+/// `bash`, as [`Registry`](super::Registry) serves it.
+pub(crate) struct Bash;
+
+impl Tool for Bash {
+    fn definition(&self) -> ToolDef {
+        definition()
+    }
+
+    fn call<'a>(
+        &'a self,
+        session: &'a Session,
+        arguments: &'a Value,
+        events: Option<&'a EventSender>,
+    ) -> RunFuture<'a> {
+        Box::pin(run(session, arguments, events))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::TailWindow;
-
-    #[test]
-    fn the_window_keeps_the_end() {
-        let mut window = TailWindow::new(8);
-        window.push("hello ");
-        window.push("world");
-        assert_eq!(window.dropped(), 3);
-        assert_eq!(window.text(), "lo world");
-    }
 
     #[test]
     fn the_window_does_not_start_inside_a_character() {

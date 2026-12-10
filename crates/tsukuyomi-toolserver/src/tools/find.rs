@@ -12,16 +12,17 @@ use std::path::Path;
 use globset::{GlobBuilder, GlobMatcher};
 use ignore::WalkBuilder;
 use serde_json::{Value, json};
+use tsukuyomi_core::ToolDef;
 
 use super::truncate::{DEFAULT_MAX_BYTES, format_size, truncate_head_with};
-use super::{Args, EventSender, Session, ToolError, schema};
+use super::{Args, EventSender, RunFuture, Session, Tool, ToolError, schema};
 
 /// Results a search returns unless the call says otherwise.
 const DEFAULT_LIMIT: usize = 1000;
 
 /// What the model is told about `find`.
-pub fn definition() -> tsukuyomi_core::ToolDef {
-    tsukuyomi_core::ToolDef::new(
+fn definition() -> ToolDef {
+    ToolDef::new(
         "find",
         format!(
             "Search for files by glob pattern. Returns matching file paths relative to the search \
@@ -41,19 +42,13 @@ pub fn definition() -> tsukuyomi_core::ToolDef {
 }
 
 /// Find files.
-pub async fn call(
+async fn run(
     session: &Session,
     arguments: &Value,
     _events: Option<&EventSender>,
 ) -> Result<Value, ToolError> {
-    let args = Args::new(arguments);
-    let pattern = args.text("pattern")?;
-    let named = args.optional_text("path")?.unwrap_or(".");
-    let limit = args
-        .optional_number("limit")?
-        .map(|limit| (limit as i64).max(1) as usize)
-        .unwrap_or(DEFAULT_LIMIT);
-    let search_path = session.resolve(named);
+    let request = Request::parse(arguments)?;
+    let search_path = session.resolve(request.named);
     if !search_path.is_dir() {
         return Err(ToolError::file_at(
             "not_found",
@@ -61,12 +56,50 @@ pub async fn call(
             format!("Path not found: {}", search_path.display()),
         ));
     }
-    let matcher = matcher(pattern)?;
+    let found = collect(&search_path, &matcher(request.pattern)?, request.limit);
+    if found.paths.is_empty() {
+        return Ok(Value::String("No files found matching pattern".to_string()));
+    }
+    Ok(Value::String(render(&found, request.limit)))
+}
 
-    let mut results: Vec<String> = Vec::new();
-    let mut result_limit_reached = false;
-    let mut output_bytes = 0usize;
-    let walker = WalkBuilder::new(&search_path)
+/// A `find` call, as its arguments spell it.
+struct Request<'a> {
+    pattern: &'a str,
+    named: &'a str,
+    limit: usize,
+}
+
+impl<'a> Request<'a> {
+    fn parse(arguments: &'a Value) -> Result<Self, ToolError> {
+        let args = Args::new(arguments);
+        Ok(Self {
+            pattern: args.text("pattern")?,
+            named: args.optional_text("path")?.unwrap_or("."),
+            limit: args
+                .optional_number("limit")?
+                .map(|limit| (limit as i64).max(1) as usize)
+                .unwrap_or(DEFAULT_LIMIT),
+        })
+    }
+}
+
+/// What a walk found: the matching paths, the bytes they come to, and whether the limit cut
+/// the walk short.
+struct Found {
+    paths: Vec<String>,
+    bytes: usize,
+    limit_reached: bool,
+}
+
+/// Walk `search_path`, keeping what `matcher` matches, and stop at `limit` results.
+fn collect(search_path: &Path, matcher: &GlobMatcher, limit: usize) -> Found {
+    let mut found = Found {
+        paths: Vec::new(),
+        bytes: 0,
+        limit_reached: false,
+    };
+    let walker = WalkBuilder::new(search_path)
         // pots passes --hidden: a dotfile is a file like any other.
         .hidden(false)
         // pots passes --no-require-git outside a repository: .gitignore counts either way.
@@ -77,9 +110,8 @@ pub async fn call(
         if entry.path() == search_path {
             continue;
         }
-        let relative = match entry.path().strip_prefix(&search_path) {
-            Ok(relative) => relative,
-            Err(_) => continue,
+        let Ok(relative) = entry.path().strip_prefix(search_path) else {
+            continue;
         };
         if is_git_internals(relative) {
             continue;
@@ -88,23 +120,27 @@ pub async fn call(
         if !matcher.is_match(&posix) {
             continue;
         }
-        if results.len() == limit {
-            result_limit_reached = true;
+        // Checked after a match, so `limit_reached` means one file more than was shown:
+        // the difference between "that is all" and "there is more".
+        if found.paths.len() == limit {
+            found.limit_reached = true;
             break;
         }
-        output_bytes += posix.len() + 1;
-        results.push(posix);
+        found.bytes += posix.len() + 1;
+        found.paths.push(posix);
     }
+    found
+}
 
-    if results.is_empty() {
-        return Ok(Value::String("No files found matching pattern".to_string()));
-    }
-    let mut truncation = truncate_head_with(&results.join("\n"), usize::MAX, DEFAULT_MAX_BYTES);
-    truncation.total_lines = results.len();
-    truncation.total_bytes = output_bytes.saturating_sub(1);
+/// The answer: the paths, cut at the byte cap, with the notices pots gives.
+fn render(found: &Found, limit: usize) -> String {
+    let joined = found.paths.join("\n");
+    let mut truncation = truncate_head_with(&joined, usize::MAX, DEFAULT_MAX_BYTES);
+    truncation.total_lines = found.paths.len();
+    truncation.total_bytes = found.bytes.saturating_sub(1);
     let mut output = truncation.content.clone();
     let mut notices = Vec::new();
-    if result_limit_reached {
+    if found.limit_reached {
         notices.push(format!(
             "{limit} results limit reached. Use limit={} for more, or refine pattern",
             limit * 2
@@ -116,7 +152,7 @@ pub async fn call(
     if !notices.is_empty() {
         output.push_str(&format!("\n\n[{}]", notices.join(". ")));
     }
-    Ok(Value::String(output))
+    output
 }
 
 /// `.git` is a database, not the user's files.
@@ -139,4 +175,22 @@ fn matcher(pattern: &str) -> Result<GlobMatcher, ToolError> {
         .build()
         .map(|glob| glob.compile_matcher())
         .map_err(|error| ToolError::protocol(format!("{pattern} is not a glob pattern: {error}")))
+}
+
+/// `find`, as [`Registry`](super::Registry) serves it.
+pub(crate) struct Find;
+
+impl Tool for Find {
+    fn definition(&self) -> ToolDef {
+        definition()
+    }
+
+    fn call<'a>(
+        &'a self,
+        session: &'a Session,
+        arguments: &'a Value,
+        events: Option<&'a EventSender>,
+    ) -> RunFuture<'a> {
+        Box::pin(run(session, arguments, events))
+    }
 }

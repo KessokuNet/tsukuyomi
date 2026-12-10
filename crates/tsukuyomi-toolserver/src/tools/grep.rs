@@ -1,6 +1,6 @@
 //! `grep`: ripgrep's JSON, read the way pots reads it.
 //!
-//! pots shells out to `rg` (`pi-coding-agent/dist/core/tools/grep.js`) and this is that
+//! shells out to `rg` (`pi-coding-agent/dist/core/tools/grep.js`) and this is that
 //! loop: the same flags, the same `path:line: text` lines, the same match limit, context
 //! window, byte cap and notices. Reimplementing the search in Rust would have been a
 //! different tool with a different idea of what a match is; using the same program keeps
@@ -12,18 +12,19 @@ use base64::Engine;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
+use tsukuyomi_core::ToolDef;
 
 use super::truncate::{
     DEFAULT_MAX_BYTES, GREP_MAX_LINE_LENGTH, format_size, truncate_head_with, truncate_line,
 };
-use super::{Args, EventSender, Session, ToolError, schema};
+use super::{Args, EventSender, RunFuture, Session, Tool, ToolError, schema};
 
 /// Matches a search returns unless the call says otherwise.
 const DEFAULT_LIMIT: usize = 100;
 
 /// What the model is told about `grep`.
-pub fn definition() -> tsukuyomi_core::ToolDef {
-    tsukuyomi_core::ToolDef::new(
+fn definition() -> ToolDef {
+    ToolDef::new(
         "grep",
         format!(
             "Search file contents for a pattern. Returns matching lines with file paths and line \
@@ -47,50 +48,79 @@ pub fn definition() -> tsukuyomi_core::ToolDef {
 }
 
 /// Search a directory or a file.
-pub async fn call(
+async fn run(
     session: &Session,
     arguments: &Value,
     _events: Option<&EventSender>,
 ) -> Result<Value, ToolError> {
-    let args = Args::new(arguments);
-    let pattern = args.text("pattern")?;
-    let named = args.optional_text("path")?.unwrap_or(".");
-    let glob = args.optional_text("glob")?;
-    let ignore_case = args.optional_bool("ignoreCase")?;
-    let literal = args.optional_bool("literal")?;
-    let context = args
-        .optional_number("context")?
-        .map(|context| if context > 0.0 { context as usize } else { 0 })
-        .unwrap_or(0);
-    let limit = args
-        .optional_number("limit")?
-        .map(|limit| (limit as i64).max(1) as usize)
-        .unwrap_or(DEFAULT_LIMIT);
+    let request = Request::parse(arguments)?;
+    let search_path = session.resolve(request.named);
+    let is_directory = is_directory(&search_path).await?;
 
-    let search_path = session.resolve(named);
-    let is_directory = tokio::fs::metadata(&search_path)
+    let mut child = spawn_rg(&search_path, is_directory, &request)?;
+    let stderr = drain(child.stderr.take().expect("rg is spawned with a stderr"));
+    let mut search = Search::new(request.limit, request.context, is_directory, &search_path);
+    let stopped_at_limit = scan(&mut child, &mut search).await?;
+    let status = child
+        .wait()
+        .await
+        .map_err(|error| ToolError::execution("io", format!("waiting for ripgrep: {error}")))?;
+    // Never dropped: a full pipe buffer would block rg, and then `wait` would never return.
+    let stderr = stderr.await.unwrap_or_default();
+    check_status(stopped_at_limit, status, &stderr)?;
+    Ok(Value::String(search.finish()))
+}
+
+/// A `grep` call, as its arguments spell it.
+struct Request<'a> {
+    pattern: &'a str,
+    named: &'a str,
+    glob: Option<&'a str>,
+    ignore_case: bool,
+    literal: bool,
+    context: usize,
+    limit: usize,
+}
+
+impl<'a> Request<'a> {
+    fn parse(arguments: &'a Value) -> Result<Self, ToolError> {
+        let args = Args::new(arguments);
+        Ok(Self {
+            pattern: args.text("pattern")?,
+            named: args.optional_text("path")?.unwrap_or("."),
+            glob: args.optional_text("glob")?,
+            ignore_case: args.optional_bool("ignoreCase")?,
+            literal: args.optional_bool("literal")?,
+            context: args
+                .optional_number("context")?
+                .map(|context| if context > 0.0 { context as usize } else { 0 })
+                .unwrap_or(0),
+            limit: args
+                .optional_number("limit")?
+                .map(|limit| (limit as i64).max(1) as usize)
+                .unwrap_or(DEFAULT_LIMIT),
+        })
+    }
+}
+
+/// Whether the path is a directory, as a search needs to know: a file is passed to rg as
+/// the file, a directory as rg's working directory.
+async fn is_directory(search_path: &Path) -> Result<bool, ToolError> {
+    tokio::fs::metadata(search_path)
         .await
         .map(|metadata| metadata.is_dir())
         .map_err(|_| {
             ToolError::file_at(
                 "not_found",
-                &search_path,
+                search_path,
                 format!("Path not found: {}", search_path.display()),
             )
-        })?;
+        })
+}
 
-    let mut child = spawn_rg(
-        &search_path,
-        is_directory,
-        pattern,
-        glob,
-        ignore_case,
-        literal,
-        context,
-    )?;
-    let stdout = child.stdout.take().expect("rg is spawned with a stdout");
-    let stderr = child.stderr.take().expect("rg is spawned with a stderr");
-    let stderr_task = tokio::spawn(async move {
+/// Keep reading rg's stderr so it never fills, and answer with what it said.
+fn drain(stderr: tokio::process::ChildStderr) -> tokio::task::JoinHandle<String> {
+    tokio::spawn(async move {
         let mut text = String::new();
         let mut lines = BufReader::new(stderr).lines();
         while let Ok(Some(line)) = lines.next_line().await {
@@ -98,69 +128,76 @@ pub async fn call(
             text.push('\n');
         }
         text
-    });
+    })
+}
 
-    let mut search = Search {
-        limit,
-        context,
-        is_directory,
-        search_path: search_path.clone(),
-        lines: Vec::new(),
-        lines_truncated: false,
-        matches: 0,
-        output_bytes: 0,
-        output_lines: 0,
-        limit_hit: false,
-        trailing_context_end: 0,
-        match_limit_reached: false,
-        last_file: None,
-        finished: false,
-    };
+/// What one line of `rg --json` says, when it says anything this tool wants.
+struct Hit {
+    file: String,
+    line: usize,
+    text: String,
+    is_match: bool,
+}
+
+impl Hit {
+    /// The hit a line carries, or `None` for every other event rg emits (`begin`, `end`,
+    /// `summary`) and for a line that is not JSON at all.
+    fn parse(line: &str) -> Option<Self> {
+        if line.trim().is_empty() {
+            return None;
+        }
+        let event: Value = serde_json::from_str(line).ok()?;
+        let is_match = event["type"] == "match";
+        if !is_match && event["type"] != "context" {
+            return None;
+        }
+        Some(Self {
+            file: decode_text(&event["data"]["path"])?,
+            line: event["data"]["line_number"].as_u64()? as usize,
+            text: decode_text(&event["data"]["lines"]).unwrap_or_default(),
+            is_match,
+        })
+    }
+}
+
+/// Read rg's output into `search` until it has what it needs, and say whether the limit is
+/// what stopped it.
+async fn scan(child: &mut Child, search: &mut Search) -> Result<bool, ToolError> {
+    let stdout = child.stdout.take().expect("rg is spawned with a stdout");
     let mut reader = BufReader::new(stdout).lines();
-    let mut stopped_at_limit = false;
     while let Some(line) = reader
         .next_line()
         .await
         .map_err(|error| ToolError::execution("io", format!("reading ripgrep's output: {error}")))?
     {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let Ok(event) = serde_json::from_str::<Value>(&line) else {
+        let Some(hit) = Hit::parse(&line) else {
             continue;
         };
-        let is_match = event["type"] == "match";
-        if !is_match && event["type"] != "context" {
-            continue;
-        }
-        let file_path = decode_text(&event["data"]["path"]);
-        let line_number = event["data"]["line_number"].as_u64();
-        let line_text = decode_text(&event["data"]["lines"]).unwrap_or_default();
-        let (Some(file_path), Some(line_number)) = (file_path, line_number) else {
-            continue;
-        };
-        search.push(file_path, line_number as usize, &line_text, is_match);
+        search.push(hit);
         if search.should_finish() {
-            stopped_at_limit = true;
             let _ = child.kill().await;
-            break;
+            return Ok(true);
         }
     }
-    let status = child
-        .wait()
-        .await
-        .map_err(|error| ToolError::execution("io", format!("waiting for ripgrep: {error}")))?;
-    let stderr = stderr_task.await.unwrap_or_default();
+    Ok(false)
+}
 
-    if !stopped_at_limit && !status.success() && status.code() != Some(1) {
-        let message = if stderr.trim().is_empty() {
-            format!("ripgrep exited with {}", describe(status.code()))
-        } else {
-            stderr.trim().to_string()
-        };
-        return Err(ToolError::execution("exit_code", message));
+/// rg's own failure, unless the search stopped it on purpose or it simply found nothing
+/// (exit code 1, which is how rg says "no matches").
+fn check_status(
+    stopped_at_limit: bool,
+    status: std::process::ExitStatus,
+    stderr: &str,
+) -> Result<(), ToolError> {
+    if stopped_at_limit || status.success() || status.code() == Some(1) {
+        return Ok(());
     }
-    Ok(Value::String(search.finish()))
+    let message = if stderr.trim().is_empty() {
+        format!("ripgrep exited with {}", describe(status.code()))
+    } else {
+        stderr.trim().to_string()
+    };
+    Err(ToolError::execution("exit_code", message))
 }
 
 fn describe(code: Option<i32>) -> String {
@@ -185,11 +222,7 @@ fn decode_text(field: &Value) -> Option<String> {
 fn spawn_rg(
     search_path: &Path,
     is_directory: bool,
-    pattern: &str,
-    glob: Option<&str>,
-    ignore_case: bool,
-    literal: bool,
-    context: usize,
+    request: &Request<'_>,
 ) -> Result<Child, ToolError> {
     // --no-config: the tool's contract must not depend on the user's RIPGREP_CONFIG_PATH.
     let mut command = Command::new("rg");
@@ -203,20 +236,20 @@ fn spawn_rg(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    if ignore_case {
+    if request.ignore_case {
         command.arg("--ignore-case");
     }
-    if literal {
+    if request.literal {
         command.arg("--fixed-strings");
     }
-    if let Some(glob) = glob {
+    if let Some(glob) = request.glob {
         // rg never matches a leading "./" ("./src/*.ts" finds nothing), so it is dropped;
         // a leading "!" still negates.
         let glob = strip_leading_dot_slash(glob);
         command.arg("--glob").arg(glob);
     }
-    if context > 0 {
-        command.arg("--context").arg(context.to_string());
+    if request.context > 0 {
+        command.arg("--context").arg(request.context.to_string());
     }
     // rg roots --glob at its own working directory, so a directory search runs inside it,
     // and searches "." because rg canonicalizes its cwd.
@@ -225,7 +258,7 @@ fn spawn_rg(
     } else {
         None
     };
-    command.arg("--").arg(pattern).arg(if is_directory {
+    command.arg("--").arg(request.pattern).arg(if is_directory {
         ".".to_string()
     } else {
         search_path.display().to_string()
@@ -272,12 +305,37 @@ struct Search {
 }
 
 impl Search {
-    fn push(&mut self, file_path: String, line_number: usize, line_text: &str, is_match: bool) {
+    fn new(limit: usize, context: usize, is_directory: bool, search_path: &Path) -> Self {
+        Self {
+            limit,
+            context,
+            is_directory,
+            search_path: search_path.to_path_buf(),
+            lines: Vec::new(),
+            lines_truncated: false,
+            matches: 0,
+            output_bytes: 0,
+            output_lines: 0,
+            limit_hit: false,
+            trailing_context_end: 0,
+            match_limit_reached: false,
+            last_file: None,
+            finished: false,
+        }
+    }
+
+    fn push(&mut self, hit: Hit) {
+        let Hit {
+            file: file_path,
+            line: line_number,
+            text: line_text,
+            is_match,
+        } = hit;
         if self.finished {
             return;
         }
         if !self.limit_hit {
-            self.record(&file_path, line_number, line_text, is_match);
+            self.record(&file_path, line_number, &line_text, is_match);
             if !is_match {
                 return;
             }
@@ -293,7 +351,7 @@ impl Search {
         let same_file = self.last_file.as_deref() == Some(file_path.as_str());
         let in_window = same_file && line_number <= self.trailing_context_end;
         if in_window {
-            self.record(&file_path, line_number, line_text, false);
+            self.record(&file_path, line_number, &line_text, false);
         }
         if is_match {
             self.match_limit_reached = true;
@@ -372,6 +430,24 @@ impl Search {
             output.push_str(&format!("\n\n[{}]", notices.join(". ")));
         }
         output
+    }
+}
+
+/// `grep`, as [`Registry`](super::Registry) serves it.
+pub(crate) struct Grep;
+
+impl Tool for Grep {
+    fn definition(&self) -> ToolDef {
+        definition()
+    }
+
+    fn call<'a>(
+        &'a self,
+        session: &'a Session,
+        arguments: &'a Value,
+        events: Option<&'a EventSender>,
+    ) -> RunFuture<'a> {
+        Box::pin(run(session, arguments, events))
     }
 }
 

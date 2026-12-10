@@ -9,12 +9,13 @@
 use std::path::Path;
 
 use serde_json::{Value, json};
+use tsukuyomi_core::ToolDef;
 
-use super::{Args, EventSender, Session, ToolError, schema};
+use super::{Args, EventSender, RunFuture, Session, Tool, ToolError, schema};
 
 /// What the model is told about `edit`.
-pub fn definition() -> tsukuyomi_core::ToolDef {
-    tsukuyomi_core::ToolDef::new(
+fn definition() -> ToolDef {
+    ToolDef::new(
         "edit",
         "Edit a single file using exact text replacement. Every edits[].oldText must match a unique, \
          non-overlapping region of the original file. If two changes affect the same block or nearby \
@@ -51,40 +52,90 @@ struct Replacement {
 }
 
 /// Edit a file.
-pub async fn call(
+async fn run(
     session: &Session,
     arguments: &Value,
     _events: Option<&EventSender>,
 ) -> Result<Value, ToolError> {
     let args = Args::new(arguments);
     let named = args.text("path")?;
-    let path = session.resolve(named);
     let edits = args.array("edits")?;
-    if edits.is_empty() {
+    let total = edits.len();
+    if total == 0 {
         return Err(ToolError::protocol(
             "Edit tool input is invalid. edits must contain at least one replacement.",
         ));
     }
 
-    let bytes = tokio::fs::read(&path).await.map_err(|error| {
-        let code = match error.kind() {
-            std::io::ErrorKind::NotFound => "not_found",
-            std::io::ErrorKind::PermissionDenied => "permission",
-            _ => "io",
-        };
-        ToolError::file_at(
-            code,
-            &path,
-            format!("Could not edit file: {named}. Error code: {code}."),
-        )
-    })?;
-    let raw = String::from_utf8_lossy(&bytes).to_string();
-    let (bom, content) = strip_bom(&raw);
-    let ending = detect_line_ending(content);
-    let base = normalize_to_lf(content);
+    let document = Document::read(session, named).await?;
+    let replacements = plan(&document.base, edits, named)?;
+    check_overlaps(&replacements, named)?;
+    let edited = splice(&document.base, &replacements);
+    if edited == document.base {
+        return Err(unchanged(named, total));
+    }
 
+    let first_changed_line = first_changed_line(&document.base, &edited);
+    document.write(&edited).await?;
+    Ok(report(named, total, first_changed_line))
+}
+
+/// The file an edit works on: how it was named, what it holds, and the two things that must
+/// survive a round trip without the model ever seeing them — its byte order mark and its
+/// line ending.
+struct Document {
+    path: std::path::PathBuf,
+    bom: &'static str,
+    ending: &'static str,
+    base: String,
+}
+
+impl Document {
+    /// Read the file `named`, as the session resolves it.
+    async fn read(session: &Session, named: &str) -> Result<Self, ToolError> {
+        let path = session.resolve(named);
+        let bytes = tokio::fs::read(&path).await.map_err(|error| {
+            let code = match error.kind() {
+                std::io::ErrorKind::NotFound => "not_found",
+                std::io::ErrorKind::PermissionDenied => "permission",
+                _ => "io",
+            };
+            ToolError::file_at(
+                code,
+                &path,
+                format!("Could not edit file: {named}. Error code: {code}."),
+            )
+        })?;
+        let raw = String::from_utf8_lossy(&bytes).to_string();
+        let (bom, content) = strip_bom(&raw);
+        // `strip_bom` only ever answers "" or the mark itself, so this is the same value
+        // without borrowing the file's text.
+        let bom = if bom.is_empty() { "" } else { "\u{feff}" };
+        let ending = detect_line_ending(content);
+        Ok(Self {
+            path,
+            bom,
+            ending,
+            base: normalize_to_lf(content),
+        })
+    }
+
+    /// Write `edited` back, with the file's own line ending and byte order mark restored.
+    async fn write(&self, edited: &str) -> Result<(), ToolError> {
+        let content = format!("{}{}", self.bom, restore_line_endings(edited, self.ending));
+        tokio::fs::write(&self.path, content)
+            .await
+            .map_err(|error| unwritable(&self.path, error))
+    }
+}
+
+/// Every edit placed in the original, sorted by where it starts.
+///
+/// Each `oldText` is matched against the original file, never incrementally, so two edits
+/// that touch the same region are detectable rather than silently applied in turn.
+fn plan(base: &str, edits: &[Value], named: &str) -> Result<Vec<Replacement>, ToolError> {
     let total = edits.len();
-    let mut matched: Vec<Replacement> = Vec::with_capacity(total);
+    let mut planned: Vec<Replacement> = Vec::with_capacity(total);
     for (index, edit) in edits.iter().enumerate() {
         let edit = Args::new(edit);
         let old_text = normalize_to_lf(edit.text("oldText")?);
@@ -96,40 +147,53 @@ pub async fn call(
                 format!("edits[{index}].oldText must not be empty in {named}.")
             }));
         }
-        let occurrences = base.matches(old_text.as_str()).count();
-        if occurrences == 0 {
-            return Err(ToolError::protocol(if total == 1 {
-                format!(
-                    "Could not find the exact text in {named}. The old text must match exactly including all whitespace and newlines."
-                )
-            } else {
-                format!(
-                    "Could not find edits[{index}] in {named}. The oldText must match exactly including all whitespace and newlines."
-                )
-            }));
-        }
-        if occurrences > 1 {
-            return Err(ToolError::protocol(if total == 1 {
-                format!(
-                    "Found {occurrences} occurrences of the text in {named}. The text must be unique. Please provide more context to make it unique."
-                )
-            } else {
-                format!(
-                    "Found {occurrences} occurrences of edits[{index}] in {named}. Each oldText must be unique. Please provide more context to make it unique."
-                )
-            }));
-        }
-        let at = base.find(old_text.as_str()).expect("just counted");
-        matched.push(Replacement {
+        let at = locate(base, &old_text, index, total, named)?;
+        planned.push(Replacement {
             index,
             old_text,
             new_text,
             at,
         });
     }
+    planned.sort_by_key(|edit| edit.at);
+    Ok(planned)
+}
 
-    matched.sort_by_key(|edit| edit.at);
-    for pair in matched.windows(2) {
+/// Where `old_text` sits in `base`, when it sits in exactly one place.
+fn locate(
+    base: &str,
+    old_text: &str,
+    index: usize,
+    total: usize,
+    named: &str,
+) -> Result<usize, ToolError> {
+    let occurrences = base.matches(old_text).count();
+    match occurrences {
+        0 => Err(ToolError::protocol(if total == 1 {
+            format!(
+                "Could not find the exact text in {named}. The old text must match exactly including all whitespace and newlines."
+            )
+        } else {
+            format!(
+                "Could not find edits[{index}] in {named}. The oldText must match exactly including all whitespace and newlines."
+            )
+        })),
+        1 => Ok(base.find(old_text).expect("just counted one")),
+        _ => Err(ToolError::protocol(if total == 1 {
+            format!(
+                "Found {occurrences} occurrences of the text in {named}. The text must be unique. Please provide more context to make it unique."
+            )
+        } else {
+            format!(
+                "Found {occurrences} occurrences of edits[{index}] in {named}. Each oldText must be unique. Please provide more context to make it unique."
+            )
+        })),
+    }
+}
+
+/// Refuse edits whose regions intersect.
+fn check_overlaps(replacements: &[Replacement], named: &str) -> Result<(), ToolError> {
+    for pair in replacements.windows(2) {
         let (previous, current) = (&pair[0], &pair[1]);
         if previous.at + previous.old_text.len() > current.at {
             return Err(ToolError::protocol(format!(
@@ -138,36 +202,41 @@ pub async fn call(
             )));
         }
     }
+    Ok(())
+}
 
-    let mut edited = base.clone();
-    for replacement in matched.iter().rev() {
+/// The file with every replacement made, from the end backwards so earlier offsets stay
+/// valid.
+fn splice(base: &str, replacements: &[Replacement]) -> String {
+    let mut edited = base.to_string();
+    for replacement in replacements.iter().rev() {
         edited.replace_range(
             replacement.at..replacement.at + replacement.old_text.len(),
             &replacement.new_text,
         );
     }
-    if edited == base {
-        return Err(ToolError::protocol(if total == 1 {
-            format!(
-                "No changes made to {named}. The replacement produced identical content. This might indicate an issue with special characters or the text not existing as expected."
-            )
-        } else {
-            format!("No changes made to {named}. The replacements produced identical content.")
-        }));
-    }
+    edited
+}
 
-    let first_changed_line = first_changed_line(&base, &edited);
-    let final_content = format!("{bom}{}", restore_line_endings(&edited, ending));
-    tokio::fs::write(&path, final_content)
-        .await
-        .map_err(|error| unwritable(&path, error))?;
+/// A call that would change nothing is a mistake, not a success.
+fn unchanged(named: &str, total: usize) -> ToolError {
+    ToolError::protocol(if total == 1 {
+        format!(
+            "No changes made to {named}. The replacement produced identical content. This might indicate an issue with special characters or the text not existing as expected."
+        )
+    } else {
+        format!("No changes made to {named}. The replacements produced identical content.")
+    })
+}
 
-    Ok(json!({
+/// What a successful edit answers.
+fn report(named: &str, total: usize, first_changed_line: usize) -> Value {
+    json!({
         "output": format!("Successfully replaced {total} block(s) in {named}."),
         "path": named,
         "replacements": total,
         "firstChangedLine": first_changed_line,
-    }))
+    })
 }
 
 fn unwritable(path: &Path, error: std::io::Error) -> ToolError {
@@ -216,6 +285,24 @@ fn first_changed_line(before: &str, after: &str) -> usize {
         .position(|(old, new)| old != new)
         .unwrap_or(before.len().min(after.len()));
     index + 1
+}
+
+/// `edit`, as [`Registry`](super::Registry) serves it.
+pub(crate) struct Edit;
+
+impl Tool for Edit {
+    fn definition(&self) -> ToolDef {
+        definition()
+    }
+
+    fn call<'a>(
+        &'a self,
+        session: &'a Session,
+        arguments: &'a Value,
+        events: Option<&'a EventSender>,
+    ) -> RunFuture<'a> {
+        Box::pin(run(session, arguments, events))
+    }
 }
 
 #[cfg(test)]

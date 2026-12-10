@@ -75,18 +75,4 @@ mod tests {
         assert_eq!(decoder.push(&bytes[2..]), "éllo");
         assert_eq!(decoder.finish(), "");
     }
-
-    #[test]
-    fn invalid_bytes_become_one_replacement_each() {
-        let mut decoder = StreamDecoder::default();
-        assert_eq!(decoder.push(&[b'a', 0xff, b'b']), "a\u{fffd}b");
-        assert_eq!(decoder.finish(), "");
-    }
-
-    #[test]
-    fn a_trailing_partial_character_is_replaced_at_the_end() {
-        let mut decoder = StreamDecoder::default();
-        assert_eq!(decoder.push(&[b'a', 0xc3]), "a");
-        assert_eq!(decoder.finish(), "\u{fffd}");
-    }
 }

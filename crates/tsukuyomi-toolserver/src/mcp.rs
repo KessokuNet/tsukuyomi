@@ -23,13 +23,13 @@ use std::sync::Arc;
 use rmcp::ServiceExt;
 use rmcp::model::CallToolRequestParams;
 use rmcp::service::{Peer, RoleClient, RunningService};
-use stable_eyre::eyre::eyre;
 use rmcp::transport::TokioChildProcess;
 use serde_json::{Map, Value};
+use stable_eyre::eyre::eyre;
 use tsukuyomi_core::ToolDef;
 
 use crate::config::{McpServerConfig, Transport};
-use crate::tools::ToolError;
+use crate::tools::{RunFuture, Session, Tool, ToolError};
 
 /// The MCP servers one host runs, and their tools.
 pub struct McpHost {
@@ -146,6 +146,49 @@ impl McpHost {
         }
         serde_json::to_value(&result)
             .map_err(|error| ToolError::execution("mcp", format!("{server}.{tool}: {error}")))
+    }
+}
+
+/// One MCP tool, as [`crate::tools::Registry`] serves it.
+///
+/// The definition is kept rather than rebuilt: the server described the tool once, at
+/// startup, and that description is what the registry advertises.
+pub(crate) struct McpTool {
+    host: Arc<McpHost>,
+    definition: ToolDef,
+    server: String,
+    tool: String,
+}
+
+impl McpTool {
+    /// The tool `server`/`tool` on `host`, with the definition it was listed under.
+    pub(crate) fn new(
+        host: Arc<McpHost>,
+        definition: ToolDef,
+        server: String,
+        tool: String,
+    ) -> Self {
+        Self {
+            host,
+            definition,
+            server,
+            tool,
+        }
+    }
+}
+
+impl Tool for McpTool {
+    fn definition(&self) -> ToolDef {
+        self.definition.clone()
+    }
+
+    fn call<'a>(
+        &'a self,
+        _session: &'a Session,
+        arguments: &'a Value,
+        _events: Option<&'a crate::tools::EventSender>,
+    ) -> RunFuture<'a> {
+        Box::pin(async move { self.host.call(&self.server, &self.tool, arguments).await })
     }
 }
 
