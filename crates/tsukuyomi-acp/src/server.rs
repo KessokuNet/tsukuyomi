@@ -459,7 +459,7 @@ impl Watcher {
     }
 
     /// The next event, reopening the stream from the last frame number when it broke.
-    async fn next(&mut self) -> anyhow::Result<Option<SessionEvent>> {
+    async fn next(&mut self) -> stable_eyre::Result<Option<SessionEvent>> {
         loop {
             match self.events.next().await {
                 Ok(Some(event)) => {
@@ -482,7 +482,7 @@ impl Watcher {
         }
     }
 
-    async fn reconnect(&mut self) -> anyhow::Result<()> {
+    async fn reconnect(&mut self) -> stable_eyre::Result<()> {
         self.reconnects += 1;
         tokio::time::sleep(Duration::from_millis(200 * self.reconnects as u64)).await;
         let after = self.events.last_id();

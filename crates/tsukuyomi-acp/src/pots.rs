@@ -33,7 +33,7 @@
 
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use stable_eyre::eyre::{Context, Result, bail};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

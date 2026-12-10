@@ -22,7 +22,7 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use stable_eyre::eyre::{Context, Result};
 use tsukuyomi_core::{ToolDef, ToolHost};
 use tsukuyomi_toolhost::{Connection, Hello, SocketToolHost};
 

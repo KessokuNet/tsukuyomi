@@ -23,6 +23,7 @@ use std::sync::Arc;
 use rmcp::ServiceExt;
 use rmcp::model::CallToolRequestParams;
 use rmcp::service::{Peer, RoleClient, RunningService};
+use stable_eyre::eyre::eyre;
 use rmcp::transport::TokioChildProcess;
 use serde_json::{Map, Value};
 use tsukuyomi_core::ToolDef;
@@ -157,7 +158,7 @@ fn single_text(content: &[rmcp::model::ContentBlock]) -> Option<String> {
 }
 
 /// Start one server and list its tools.
-async fn connect_one(config: &McpServerConfig) -> anyhow::Result<Server> {
+async fn connect_one(config: &McpServerConfig) -> stable_eyre::Result<Server> {
     let transport = config.transport()?;
     let running = match transport {
         Transport::ChildProcess { command } => {
@@ -166,13 +167,13 @@ async fn connect_one(config: &McpServerConfig) -> anyhow::Result<Server> {
             // The child speaks MCP on its own stdin and stdout; its stderr is its own
             // business and is inherited, so a server that fails says why.
             let transport = TokioChildProcess::new(child)
-                .map_err(|error| anyhow::anyhow!("starting {command}: {error}"))?;
+                .map_err(|error| eyre!("starting {command}: {error}"))?;
             ().serve(transport)
                 .await
-                .map_err(|error| anyhow::anyhow!("{command} did not speak MCP: {error}"))?
+                .map_err(|error| eyre!("{command} did not speak MCP: {error}"))?
         }
         Transport::Http { url } => {
-            anyhow::bail!(
+            stable_eyre::eyre::bail!(
                 "{url} is an HTTP endpoint, and the streamable-HTTP transport is not wired yet"
             )
         }
@@ -180,7 +181,7 @@ async fn connect_one(config: &McpServerConfig) -> anyhow::Result<Server> {
     let tools = running
         .list_all_tools()
         .await
-        .map_err(|error| anyhow::anyhow!("listing tools: {error}"))?;
+        .map_err(|error| eyre!("listing tools: {error}"))?;
     let peer = running.peer().clone();
     Ok(Server {
         name: config.name.clone(),

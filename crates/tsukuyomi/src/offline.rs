@@ -147,16 +147,16 @@ impl Directory {
 }
 
 /// Run the offline turn to just after its first tool batch is checkpointed, then stop.
-pub async fn half(root: impl AsRef<Path>) -> anyhow::Result<Outcome> {
+pub async fn half(root: impl AsRef<Path>) -> stable_eyre::Result<Outcome> {
     drive(root.as_ref(), Stop::AfterFirstToolBatch).await
 }
 
 /// Run the offline turn to `Done`, resuming whatever the store holds.
-pub async fn finish(root: impl AsRef<Path>) -> anyhow::Result<Outcome> {
+pub async fn finish(root: impl AsRef<Path>) -> stable_eyre::Result<Outcome> {
     drive(root.as_ref(), Stop::AtDone).await
 }
 
-async fn drive(root: &Path, stop: Stop) -> anyhow::Result<Outcome> {
+async fn drive(root: &Path, stop: Stop) -> stable_eyre::Result<Outcome> {
     let directory = Directory::new(root)?;
     let store = directory.store();
     let host = NoteToolHost::new(directory.log());

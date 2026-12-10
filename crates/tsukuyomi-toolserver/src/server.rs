@@ -130,17 +130,17 @@ impl Server {
     }
 
     /// Serve on a unix socket until the process ends, one task per connection.
-    pub async fn serve_unix(self, socket: impl AsRef<Path>) -> anyhow::Result<()> {
+    pub async fn serve_unix(self, socket: impl AsRef<Path>) -> stable_eyre::Result<()> {
         let socket = socket.as_ref();
         if let Ok(metadata) = std::fs::symlink_metadata(socket) {
             if !metadata.file_type().is_socket() {
-                anyhow::bail!("{} exists and is not a socket", socket.display());
+                stable_eyre::eyre::bail!("{} exists and is not a socket", socket.display());
             }
             if metadata.uid() as i64 != current_uid() {
-                anyhow::bail!("{} belongs to another user", socket.display());
+                stable_eyre::eyre::bail!("{} belongs to another user", socket.display());
             }
             if answers(socket).await {
-                anyhow::bail!(
+                stable_eyre::eyre::bail!(
                     "another tsukuyomi tool server already serves {}",
                     socket.display()
                 );

@@ -12,7 +12,7 @@
 
 use std::path::Path;
 
-use anyhow::Context;
+use stable_eyre::eyre::Context;
 use tsukuyomi_codemode::CodeModeHost;
 use tsukuyomi_core::{RunStore, ToolHost};
 use tsukuyomi_store::SurrealRunStore;
@@ -32,7 +32,7 @@ impl Parts {
     /// The store needs `SURREALDB_AUTH` (see
     /// [`SurrealConfig::from_env`](tsukuyomi_store::SurrealConfig::from_env)); the tool host
     /// needs the socket pots serves and the token beside it.
-    pub async fn open(socket: impl AsRef<Path>, bot: &str) -> anyhow::Result<Self> {
+    pub async fn open(socket: impl AsRef<Path>, bot: &str) -> stable_eyre::Result<Self> {
         let store = SurrealRunStore::from_env()
             .context("the run store cannot be opened from the environment")?;
         let socket = socket.as_ref();
@@ -48,6 +48,7 @@ impl Parts {
         )
         .await
         .with_context(|| format!("the tool host at {} cannot be reached", socket.display()))?;
+        tracing::debug!(socket = %socket.display(), bot, "tool host connected");
         Ok(Self {
             store,
             host: CodeModeHost {
