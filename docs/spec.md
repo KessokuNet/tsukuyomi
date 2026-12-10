@@ -4,7 +4,8 @@ Specification, 2026-12-10, reconciled with the earlier Draft 1 on `docs/spec` (`
 This is the shape of the rewrite, not a claim that the rewrite is finished. It brings the loop, the storage design and the A2A decisions into one account,
 including the parts that do not exist yet. The implementation baseline read for this document
 is `577cf1a` on `main`; later changes should update the status here rather than silently turn a
-requirement into an assertion about running code.
+requirement into an assertion about running code. What runs now, as a ledger of pots' features
+against this design: [parity.md](parity.md).
 
 ## What is being rewritten
 
@@ -172,9 +173,16 @@ wake id, never the message. A lost publish loses nothing: the wake row is still 
 recovery is a scan for `state = 'pending'`, not a redelivery. A duplicated publish starts no
 second turn, because claiming a wake is a conditional update.
 
+Superseded on 2026-12-11 for what travels: the queue carries the arrival itself and the row is
+written from it ([parity.md](parity.md), decisions 3 and 4; pots already sends the raw event on
+the bus, `src/gateway/inbox.ts`). The reasoning above still holds for what a queue may not own —
+the permanent dedupe index and the record — not for the payload.
+
 The pots gateway already runs this shape on this host: one durable pull consumer per bot on
-the `WAKE` stream, acked only once the row is written. Keep that property — the ack means "the
-row is written", never "the turn ran" — and keep JetStream's id dedupe (`Nats-Msg-Id`, a
+the `WAKE` stream. Its ack is later than the row: it waits until the turn the event was folded
+into has settled, or until the judge declined it (`src/gateway/settle.ts`). The ordered question
+this repository still owes an answer to — ack on receipt, after the row, or after the turn —
+is in [parity.md](parity.md), "Open decisions". Keep JetStream's id dedupe (`Nats-Msg-Id`, a
 120-second window on this stream) out of the place where permanent message dedupe belongs:
 the database.
 
