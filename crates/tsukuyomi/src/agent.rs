@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use rig_agent::run::RunSpec;
-use tsukuyomi_core::{Driver, Model, RunConfig, RunStore, Stop, ToolDef, ToolHost};
+use tsukuyomi_core::{ContextBudget, Driver, Model, RunConfig, RunStore, Stop, ToolDef, ToolHost};
 
 use crate::channels::{Arrival, ContextId, TurnError, Turns};
 
@@ -28,8 +28,11 @@ pub struct Agent {
     model: Arc<dyn Model>,
     host: Arc<dyn ToolHost>,
     store: Arc<dyn RunStore>,
-    /// The run's shape — preamble, budget — the same for every conversation.
+    /// The run's shape — preamble, turn cap — the same for every conversation.
     spec: RunSpec,
+    /// How much room the model has, when the profile says. `None` sends the conversation as
+    /// it stands.
+    budget: Option<ContextBudget>,
     /// What the host serves, asked once: a run advertises the catalogue it started with.
     tools: Vec<ToolDef>,
 }
@@ -48,8 +51,16 @@ impl Agent {
             host,
             store,
             spec,
+            budget: None,
             tools,
         })
+    }
+
+    /// The same bot on a model with `budget` of room, so its conversations are compacted to
+    /// fit rather than sent whole.
+    pub fn with_budget(mut self, budget: ContextBudget) -> Self {
+        self.budget = Some(budget);
+        self
     }
 
     /// What the batch says, as one message: a line per arrival, headed by its address and
@@ -81,6 +92,10 @@ impl Agent {
 impl Turns for Agent {
     async fn turn(&self, context: &ContextId, arrivals: &[Arrival]) -> Result<String, TurnError> {
         let config = RunConfig::new(self.spec.clone()).with_tools(&self.tools)?;
+        let config = match self.budget {
+            Some(budget) => config.with_budget(budget),
+            None => config,
+        };
         let outcome = Driver::new(&*self.model, &*self.host, &*self.store)
             .drive(
                 context.as_str(),

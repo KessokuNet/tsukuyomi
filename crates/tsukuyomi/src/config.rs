@@ -204,6 +204,13 @@ struct Profile {
     provider: String,
     /// The model id as that endpoint spells it.
     model: String,
+    /// What that model can hold, in tokens.
+    ///
+    /// A profile that names it gets its conversation compacted to fit; one that does not is
+    /// sent the whole conversation however long it gets, which is what a checkout starts as.
+    /// Nothing can be derived from a model's name — a window is a number the endpoint's
+    /// owner states, like the endpoint itself.
+    context_window: Option<u64>,
 }
 
 /// The profile a bot runs on, with the endpoint it names resolved: what `run` needs to
@@ -220,6 +227,8 @@ pub struct Resolved<'a> {
     pub endpoint: Option<&'a str>,
     /// The model id as that endpoint spells it.
     pub model: &'a str,
+    /// What that model can hold, in tokens, when the profile says.
+    pub context_window: Option<u64>,
 }
 
 /// What a provider's wire is.
@@ -324,6 +333,12 @@ impl Config {
                 self.profiles.keys().cloned().collect::<Vec<_>>().join(", ")
             );
         };
+        if profile.context_window == Some(0) {
+            bail!(
+                "profile `{name}` names a `context_window` of 0 tokens, which leaves no room \
+                 for a conversation: name what the model holds, or leave it out"
+            );
+        }
         let Some(provider) = self.provider.get(&profile.provider) else {
             bail!(
                 "profile `{name}` names provider `{}`, which has no `[provider.{}]`",
@@ -337,6 +352,7 @@ impl Config {
             api_type: provider.api_type,
             endpoint: provider.endpoint.as_deref(),
             model: profile.model.as_str(),
+            context_window: profile.context_window,
         }))
     }
 
@@ -579,6 +595,46 @@ mod tests {
         assert_eq!(resolved.profile, "coder");
         assert_eq!(resolved.endpoint, Some("https://b.example"));
         assert_eq!(resolved.model, "c/d");
+    }
+
+    #[test]
+    fn a_profile_may_say_how_much_the_model_holds() {
+        let plain = config(
+            "[provider.local]\napi_type = \"dummy\"\n\n[profiles.solo]\nprovider = \"local\"\nmodel = \"m\"\n",
+        );
+        assert_eq!(
+            plain
+                .profile()
+                .expect("a profile")
+                .expect("one")
+                .context_window,
+            None,
+            "a profile without a window is not compacted"
+        );
+
+        let sized = config(
+            "[provider.local]\napi_type = \"dummy\"\n\n[profiles.solo]\nprovider = \"local\"\n\
+             model = \"m\"\ncontext_window = 200000\n",
+        );
+        assert_eq!(
+            sized
+                .profile()
+                .expect("a profile")
+                .expect("one")
+                .context_window,
+            Some(200_000)
+        );
+    }
+
+    #[test]
+    fn a_window_of_no_tokens_is_refused_rather_than_believed() {
+        let broken = config(
+            "[provider.local]\napi_type = \"dummy\"\n\n[profiles.solo]\nprovider = \"local\"\n\
+             model = \"m\"\ncontext_window = 0\n",
+        );
+        let error = broken.profile().expect_err("a window of nothing");
+        let said = error.to_string();
+        assert!(said.contains("context_window"), "{said}");
     }
 
     #[test]

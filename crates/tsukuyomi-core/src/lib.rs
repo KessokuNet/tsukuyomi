@@ -35,9 +35,12 @@
 //!   id, plus [`store::FileRunStore`] for tests and single-host use.
 //! * [`driver`] — [`driver::Driver`], the loop itself: step, call, answer, checkpoint,
 //!   resume.
+//! * [`compact`] — [`compact::ContextBudget`] and [`compact::soft`], which shape the history a
+//!   run is seeded with to fit the model's window without touching the transcript.
 
 #![forbid(unsafe_code)]
 
+pub mod compact;
 pub mod driver;
 pub mod error;
 pub mod host;
@@ -46,6 +49,7 @@ pub mod run;
 pub mod store;
 pub mod tool;
 
+pub use compact::{ContextBudget, Trimmed, soft};
 pub use driver::{Driver, Outcome, Status, Stop};
 pub use error::{Error, Result};
 pub use host::ToolHost;

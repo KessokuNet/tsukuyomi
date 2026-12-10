@@ -61,9 +61,12 @@ pub async fn run(config: &Config) -> Result<()> {
         ..RunSpec::default()
     };
     let tools = Arc::new(Actions::new(&platforms, tools(config).await?));
-    let agent = Agent::new(model(config)?, tools, store, spec)
+    let mut agent = Agent::new(model(config)?, tools, store, spec)
         .await
         .map_err(|error| eyre!("the agent cannot start: {error}"))?;
+    if let Some(budget) = budget(config)? {
+        agent = agent.with_budget(budget);
+    }
     let hub = Arc::new(Hub::new(agent));
 
     let (stop, stopping) = tokio::sync::watch::channel(false);
@@ -202,6 +205,24 @@ fn model(config: &Config) -> Result<Arc<dyn tsukuyomi_core::Model>> {
             Ok(Arc::new(provider))
         }
     }
+}
+
+/// How much room the configured model has, when its profile says.
+///
+/// The window is the one number compaction cannot work out for itself: how many tokens a model
+/// holds is a fact about the endpoint, not about the name it answers to.
+fn budget(config: &Config) -> Result<Option<tsukuyomi_core::ContextBudget>> {
+    let Some(resolved) = config.profile()? else {
+        return Ok(None);
+    };
+    Ok(resolved.context_window.map(|window| {
+        tracing::info!(
+            profile = resolved.profile,
+            window,
+            "context window known: the conversation is compacted to fit"
+        );
+        tsukuyomi_core::ContextBudget::new(window)
+    }))
 }
 
 /// No tools of a server's: what runs under the channel actions when there is no tool server.

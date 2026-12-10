@@ -113,6 +113,7 @@ mod tests {
             api_type,
             endpoint,
             model: "some-model",
+            context_window: None,
         }
     }
 

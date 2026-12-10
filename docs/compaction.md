@@ -1,10 +1,12 @@
 # Compaction
 
 How a conversation that outgrows its context window keeps going, what the three available
-mechanisms each cost, and how this repository should get one. Status: **exploration**. Nothing
-here is implemented, and `docs/spec.md` ("Append-only is a policy") and `docs/storage.md`
-("Not modelled yet") both name this as the gap that has to close before the transcript can be
-called append-only without qualification.
+mechanisms each cost, and how this repository gets one. Status: **soft compaction is built**
+(`crates/tsukuyomi-core/src/compact.rs`, with `context_window` on a profile); summary and
+provider compaction are not, and the section on what is missing says in what order they come.
+`docs/spec.md` ("Append-only is a policy") and `docs/storage.md` ("Not modelled yet") both name
+this as the gap that has to close before the transcript can be called append-only without
+qualification.
 
 ## The three mechanisms
 
@@ -137,48 +139,71 @@ did in `applied_edits` (cleared tool uses, cleared input tokens), and clearing *
 affected prompt-cache prefix** — which is the real cost of delegating this to the provider, and
 the reason not to do it on every turn.
 
-## Where this repository stands
+## Where this repository stood
 
-Nothing is implemented. The relevant facts, all of them checked in the tree:
+The facts the design was decided on, all of them checked in the tree:
 
 * **One seam.** `Driver::drive` loads `stored.messages` and hands them to
 `Run::start(prompt).with_history(history)` (`crates/tsukuyomi-core/src/driver.rs`). That is the
-only place context is assembled; everything after it is rig's. A compaction that is a pure
-`Vec<Message> -> Vec<Message>` applied there needs no new plumbing, no database, and no model to
-test.
-* **No token count and no window.** `.toml` `[profiles.*]` names a provider and a model and
-nothing else (`crates/tsukuyomi/src/config.rs`). A threshold needs both numbers.
+only place context is assembled; everything after it is rig's. Compaction is therefore a pure
+`&mut [Message]` applied there: no new plumbing, no database, and no model to test.
+* **No window.** `.toml` `[profiles.*]` named a provider and a model and nothing else
+(`crates/tsukuyomi/src/config.rs`), and nothing can be derived from a model's name. This is now
+`context_window`.
 * **The transcript is not yet the `entry` table.** The database store keeps finished turns as a
 `messages` array in `tsukuyomi_conversation`, rewritten whole on every save
 (`crates/tsukuyomi-store/src/lib.rs`). `entry`, `step` and `tool_call` rows are modelled but not
-written by this path. So today, "compaction" can only mean editing that array — which is
-exactly the behaviour `docs/storage.md` objects to.
+written by this path. So today, "compaction" can only mean shaping that array — which is
+exactly the behaviour `docs/storage.md` objects to, and why the shaping is a projection the
+store never sees.
 * **Usage is recorded.** `run` and `step` carry input/output/total tokens; rig's `Usage` is
-available from a finished run. The exact number a threshold wants is already being collected.
+available from a finished run, but `RunStore::load` returns neither. See the estimate below.
 
-## A proposal
+## The shape it took
 
 **Compaction is a projection, not a rewrite.** The transcript keeps every entry, in order, with
 its `seq`. What gets compacted is the *context built from it* — which entries are sent. That
 answers the open question in `docs/spec.md` directly: nothing is renumbered, and a summarised
-context is explained by a row that says which entries were replaced by which summary, rather
+context will be explained by a row that says which entries were replaced by which summary, rather
 than by entries quietly disappearing. The append-only promise survives because nothing is
 deleted; only a projection changes.
 
-That also settles where the code goes:
-
 | stage | runs | needs | record when `entry` lands |
 | --- | --- | --- | --- |
-| soft | every request, no threshold of its own | the current token estimate | nothing — the projection is derived, not stored |
+| soft | every turn it has a window for | an estimate of the tokens | nothing — the projection is derived, not stored |
 | summary | when the soft pass is not enough | one model call | a `compaction` row: the summary, the entry range it replaced, tokens before and after |
 | provider | when the profile's model supports it | provider capability | whatever the provider reports in `applied_edits` |
 
-**Order:** soft first. It is free, it needs no model, no provider feature and no schema change,
-and it will remove most of the pressure on its own. Summary second, because it costs a call and
-cannot be undone. Provider last, behind a capability check, because it is one vendor's API and
-it invalidates the cache prefix.
+**Order:** soft first, and it is now built. Summary second, because it costs a call and cannot be
+undone. Provider last, behind a capability check, because it is one vendor's API and it
+invalidates the cache prefix.
 
-**What it needs from config**, which is the first actual work item:
+## What is built
+
+`crates/tsukuyomi-core/src/compact.rs`. The pieces a reader will want to know about:
+
+* **`ContextBudget`**: a window, a reserve, and how many recent results stay. The reserve is
+`DEFAULT_RESERVE` (16384, Pi's number) and the kept results are `DEFAULT_KEEP_RECENT` (3,
+Anthropic's). A reserve larger than half the window is capped there, so a window too small for
+the default keeps half of itself rather than none.
+* **`soft`**: walks tool results oldest first, replaces a payload with a marker, and **stops as
+soon as the conversation fits** — a conversation over the line by a little loses a little. It
+never touches the newest three results, because those are what the turn in flight is working
+from.
+* **The marker** says the tool, the byte count, and that the content is gone. It deliberately
+**does not suggest calling the tool again**: some tools can be re-run and some cannot — a `send`
+would send twice — and this module has no business knowing which is which. The agent has the
+tools and can judge.
+* **A failed result is never trimmed.** It is short, and it is usually the reason the model
+changed course.
+* **A result shorter than its own marker is left alone**, because replacing it would cost bytes
+rather than save them.
+* **The pairing survives.** A trimmed result keeps its `call` id and its `name` and loses only
+its payload, because a provider rejects a tool call with no answer.
+* **Where it runs:** `Driver::drive`, and only for a run it starts. A run already in flight
+carries the history it began with, so a resumed run is not compacted; the next turn picks it up.
+`Outcome::compaction` reports what the pass did, for a caller that wants to log it.
+* **Config:** `context_window` on a profile. Zero is refused rather than accepted as "no room".
 
 ```toml
 [profiles.coder]
@@ -191,9 +216,20 @@ Explicit, in the file, per profile. Not a table of known models in Rust: the spe
 this about prices ("tokens are recorded; prices move, so a price belongs in a lookup joined at
 query time"), and a context window moves for the same reason.
 
-**For the count**, prefer the usage the provider last reported — free, exact, and already in
-`run`. Fall back to the 4-bytes-per-token heuristic only when there is no reported usage yet,
-which is the same compromise Zed makes in a comment.
+**For the count**, the estimate today is the bytes a provider is sent, ÷ 4. The better number —
+what the provider last reported — is already recorded in `run` and `step`, but `RunStore::load`
+does not return it, so using it means widening the store. That is the next thing this wants, not
+a detail of the first pass: the estimate is what decides, and it can be wrong in both directions.
+
+## What is not built, and why
+
+* **Summary compaction.** The next stage. It needs the threshold above, not another one.
+* **Overflow recovery.** Pi retries once after a provider says "prompt too long". Worth having
+even with a good estimate, because the estimate and the provider's count disagree at the edges.
+* **Provider-native compaction.** Anthropic's `compact_20260112` and `clear_tool_uses` would do
+some of this server-side, for the cost of a cache-prefix miss and a dependency on one vendor.
+* **A manual trigger.** Delta ships automatic *and* a "Compact Now" next to a `592.4k / 900k`
+readout. The override is worth having; the automatic rule is what ships first.
 
 **What is out of reach for now:** rig's run owns its own transcript while it is in flight, so a
 summary can only be applied *between* turns here. Pi can compact mid-run because it owns the
@@ -228,6 +264,11 @@ threshold, because the estimate and the provider's count disagree at the edges.
 beside a `592.4k / 900k` readout. A manual path is the override for the day the automatic rule
 guesses wrong; it is not the primary way in.
 
+What this pass implements is the first two: the check is the seed of a turn, so it runs once per
+turn and never during one, and a window too small for the reserve is capped rather than
+trusted. The window floor and the overflow retry are in the list above because they belong to
+the rule, not because they are built.
+
 ## The decisions this still needs
 
 1. **Where the summary is recorded** before the `entry` table is written: nowhere (projection
@@ -238,9 +279,19 @@ Anthropic-only and costs a cache-prefix miss.
 
 ## What was checked
 
-Read in this session: Pi's `docs/compaction.md` and the compaction entry shape; Zed's
-`agent/src/thread.rs` at the compaction commit (threshold, insertion point, request building,
-`compaction_prompt.txt`), `language_model`'s `PromptCompactionStrategy`, and
+Read, for the three mechanisms above: Pi's `docs/compaction.md` and the compaction entry shape;
+Zed's `agent/src/thread.rs` at the compaction commit (threshold, insertion point, request
+building, `compaction_prompt.txt`), `language_model`'s `PromptCompactionStrategy`, and
 `anthropic/src/anthropic.rs` (`into_compact_request`, the capability gate, the beta header);
 Anthropic's context-editing documentation and SDK types; rig 0.47.2's `Message`, `UserContent`,
-`AssistantContent` and `ToolResult`. Nothing was run, because nothing was built.
+`AssistantContent` and `ToolResult`.
+
+Run, on this tree: `cargo test --workspace` — every suite green, including
+`crates/tsukuyomi-core/tests/compaction.rs`, which drives a real turn through a store holding a
+long conversation and asserts that the model was sent markers while the store still holds every
+result whole. Also `cargo fmt -p tsukuyomi-core -p tsukuyomi --check` and
+`cargo clippy --workspace --all-targets`, both silent.
+
+Not run: `cargo fmt --all --check` fails on this repository for files this change does not
+touch (`tsukuyomi-acp`, `tsukuyomi-store`, the tool server's config). That is older than this
+document and belongs in a commit of its own.

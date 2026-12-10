@@ -46,6 +46,7 @@ use rig_core::completion::{
 };
 use rig_core::tool::{ToolExecutionError, ToolOutput, ToolResult};
 
+use crate::compact::ContextBudget;
 use crate::error::{Error, Result};
 use crate::model::ModelReply;
 use crate::tool::{OpenCall, ToolDef};
@@ -80,6 +81,11 @@ pub struct RunConfig {
     pub capabilities: ProviderCapabilities,
     /// The tools to advertise, in the order the model sees them.
     pub tools: Vec<Arc<ToolDefinition>>,
+    /// How much room the model has, when the caller knows.
+    ///
+    /// `None` sends the conversation as it stands, which is what a test wants and what a
+    /// profile that names no window gets.
+    pub budget: Option<ContextBudget>,
 }
 
 impl RunConfig {
@@ -95,6 +101,12 @@ impl RunConfig {
     pub fn with_tools(mut self, tools: &[ToolDef]) -> Result<Self> {
         self.tools = tools.iter().map(ToolDef::to_rig).collect::<Result<_>>()?;
         Ok(self)
+    }
+
+    /// The same configuration, on a model with `budget` of room.
+    pub fn with_budget(mut self, budget: ContextBudget) -> Self {
+        self.budget = Some(budget);
+        self
     }
 }
 

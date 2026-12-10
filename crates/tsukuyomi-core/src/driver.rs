@@ -12,10 +12,19 @@
 //!
 //! A run that stops anywhere else resumes from the last saved boundary. rig re-issues the
 //! model call (safe: it costs tokens), never the tool (not safe: it is a side effect).
+//!
+//! # What the model reads, and what is kept
+//!
+//! The conversation in the store is the transcript, whole. What a new run is seeded with is a
+//! projection of it ([`crate::compact::soft`]), because a conversation outgrows a context
+//! window while a transcript does not. Only the seed is projected: a run already in flight
+//! carries the history it started with, so a resumed run is not compacted, and the next turn
+//! picks it up instead.
 
 use rig_agent::run::{ModelTurnOutcome, response::PromptResponse};
 use rig_core::completion::Message;
 
+use crate::compact::{self, Trimmed};
 use crate::error::{Error, Result};
 use crate::host::ToolHost;
 use crate::model::Model;
@@ -56,6 +65,11 @@ pub struct Outcome {
     pub tool_batches: usize,
     /// rig's final response, when the run finished.
     pub response: Option<PromptResponse>,
+    /// What this drive's projection cost the conversation, when it trimmed anything.
+    ///
+    /// `None` when nothing was trimmed — including a resumed run, which keeps the history it
+    /// started with and so cannot be compacted here.
+    pub compaction: Option<Trimmed>,
 }
 
 /// The loop, with the three things it reaches out to.
@@ -86,18 +100,29 @@ impl<'a> Driver<'a> {
         stop: Stop,
     ) -> Result<Outcome> {
         let stored = self.store.load(conversation).await?;
+        // The transcript, whole: what the store keeps and what this turn is appended to.
         let history = stored.messages;
-        let (resumed, mut run) = match stored.run {
-            Some(checkpoint) => (true, checkpoint.into_unsettled()),
+        let (resumed, mut run, compaction) = match stored.run {
+            Some(checkpoint) => (true, checkpoint.into_unsettled(), None),
             None => {
-                let settled = Run::start(prompt).with_history(history.clone());
+                // What the model reads: the same conversation, shaped to fit the window. The
+                // history kept beside it is the transcript, untrimmed.
+                let mut projected = history.clone();
+                let compaction = config
+                    .budget
+                    .map(|budget| compact::soft(&mut projected, &budget));
+                let settled = Run::start(prompt).with_history(projected);
                 let checkpoint = settled.checkpoint();
                 // The boundary before the first model call: a run exists, nothing has been
                 // asked, and nothing has been done.
                 self.store
                     .save(conversation, TurnState::in_flight(&checkpoint, &history))
                     .await?;
-                (false, checkpoint.into_unsettled())
+                (
+                    false,
+                    checkpoint.into_unsettled(),
+                    compaction.filter(Trimmed::any),
+                )
             }
         };
 
@@ -150,6 +175,7 @@ impl<'a> Driver<'a> {
                             model_calls,
                             tool_batches,
                             response: None,
+                            compaction,
                         });
                     }
                     run = checkpoint.into_unsettled();
@@ -170,6 +196,7 @@ impl<'a> Driver<'a> {
                         model_calls,
                         tool_batches,
                         response: Some(*response),
+                        compaction,
                     });
                 }
             }
