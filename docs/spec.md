@@ -47,8 +47,10 @@ bindings. The agent has pots' channel actions — `send`, `react` and `call` int
 own API — and the tool server's tools over one socket connection that every context's calls
 share at once. Still absent: the gate (Discord's DM-or-mention rule stands in), wakes and
 children (so no A2A tasks), the outbox (so a send after a crash can repeat), Slack and the
-web platform (the chat page and the OpenAI `/v1` listener), a model provider implementation,
-KV cache implementation, and a working JavaScript sandbox. The ACP bridge is a
+web platform (the chat page and the OpenAI `/v1` listener), streaming from the model (the
+provider answers complete replies), KV cache implementation, and a working JavaScript sandbox.
+A profile's model is reached through rig's own client for its `api_type`
+(`crates/tsukuyomi/src/provider.rs`). The ACP bridge is a
 transitional window on pots, not evidence that tsukuyomi already runs an editor's turn itself.
 
 ## The pieces and their boundaries
@@ -644,8 +646,10 @@ answer one with its reasoning and date, and update the corresponding requirement
 * **How is djs embedded and versioned?** Is the Rust integration a pinned git dependency,
   vendored crate or another boundary, and what snapshot/pending-call format survives an
   engine upgrade? The design direction is chosen; those integration facts are not verified.
-* **Which model provider lands first?** Does it use an OpenAI-compatible upstream or
-  provider-specific Rig clients, and which implementation can preserve the required deltas?
+* **Which model provider lands first?** Answered: rig's provider-specific clients, one per
+  `api_type` (`openai_chat`, `anthropic_messages`), erased to one `DynModel<Completion>`. rig
+  has no client for OpenAI's legacy `/completions`, so `openai_completions` is refused. The
+  deltas come from the same model's `stream`, which the `/v1` listener has yet to use.
 * **What are codemode's resource and recovery limits, and how are host catalogues merged?**
   Which tool authority reaches a script, how are name collisions handled, and what survives
   a sandbox or host disconnect?

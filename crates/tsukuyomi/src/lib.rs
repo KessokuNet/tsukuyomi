@@ -58,6 +58,7 @@ pub mod config;
 pub mod env;
 pub mod offline;
 pub mod platforms;
+pub mod provider;
 pub mod schema;
 pub mod wakes;
 pub mod wire;

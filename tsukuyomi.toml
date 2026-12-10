@@ -31,7 +31,7 @@ url = "nats://127.0.0.1:4222"
 #
 # [provider.bifrost]
 # endpoint = "https://bifrost.example/v1"
-# api_type = "openai_chat"          # openai_chat | openai_completions | anthropic_messages | dummy
+# api_type = "openai_chat"          # openai_chat | anthropic_messages | dummy (openai_completions: no client yet)
 # env = "PROVIDER_BIFROST_TOKEN"    # or: file = "/run/secrets/bifrost.token"
 #
 # [profiles.coder]

@@ -212,6 +212,8 @@ struct Profile {
 pub struct Resolved<'a> {
     /// The `[profiles.<name>]` key, so a log line can say which one was chosen.
     pub profile: &'a str,
+    /// The `[provider.<name>]` key it names: where its token is found.
+    pub provider: &'a str,
     /// What the endpoint speaks.
     pub api_type: ApiType,
     /// Where it is, when the provider named one.
@@ -331,6 +333,7 @@ impl Config {
         };
         Ok(Some(Resolved {
             profile: name,
+            provider: profile.provider.as_str(),
             api_type: provider.api_type,
             endpoint: provider.endpoint.as_deref(),
             model: profile.model.as_str(),

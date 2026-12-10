@@ -12,11 +12,10 @@
 //!
 //! The model comes from the configured `[profiles.<name>]`. With nothing configured — which
 //! is how a checkout starts — that is [`OfflineModel`], the dummy: it answers from the
-//! request alone and reads like a model without being one. A profile that names a real
-//! `api_type` is refused here rather than served by the stub, because an answer from the
-//! dummy that looked like an answer from `bifrost` would be a lie in the transcript.
-//! [`tsukuyomi_core::Model`] is the provider trait; a client is another implementation of
-//! it, and this file changes only to construct one.
+//! request alone and reads like a model without being one. A profile that names a network
+//! `api_type` gets rig's client for it ([`Provider`]); one rig has no client for is refused
+//! rather than served by the stub, because an answer from the dummy that looked like an
+//! answer from `bifrost` would be a lie in the transcript.
 //!
 //! The other tools — read, write, edit, bash and the rest — are served by
 //! `tsukuyomi-toolserver` over its socket ([`SocketToolHost`]), one connection that every
@@ -44,6 +43,7 @@ use crate::platforms::a2a::A2a;
 use crate::platforms::discord::Discord;
 use crate::platforms::terminal::Terminal;
 use crate::platforms::{Actions, Platform};
+use crate::provider::Provider;
 use crate::wire::Wire;
 
 /// Run the bot until it is interrupted, or until every platform has ended.
@@ -179,15 +179,15 @@ fn model(config: &Config) -> Result<Arc<dyn tsukuyomi_core::Model>> {
             );
             Ok(Arc::new(OfflineModel))
         }
-        // A client per api_type is the next piece; until one exists, saying so is better
-        // than answering from the stub under a real profile's name.
-        other => Err(eyre!(
-            "profile `{}` asks for `{other:?}` model `{}` at {}, and no client for that wire \
-             exists yet; set api_type = \"dummy\" to run offline",
-            resolved.profile,
-            resolved.model,
-            resolved.endpoint.unwrap_or("an endpoint it did not name"),
-        )),
+        _ => {
+            let token = config.provider_token(resolved.provider)?;
+            let provider = Provider::new(&resolved, token)?;
+            tracing::info!(
+                model = provider.name(),
+                "answering with the configured model"
+            );
+            Ok(Arc::new(provider))
+        }
     }
 }
 
