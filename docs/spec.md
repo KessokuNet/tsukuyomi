@@ -82,16 +82,30 @@ tool batches, checkpoint and outcome. A **step** in the dataset is one model cal
 **child** is a background worker with its own conversation and run, a brief and a final
 answer. A run is neither a new conversation nor an A2A task.
 
+**A place is a shard.** A *place* is one addressable spot — one Discord channel or thread,
+one Slack channel, one web channel, one dm, the terminal — not a whole platform. Each place
+is driven by its own loop: it takes the arrivals for that place, queues their wakes, and
+drives them, so a slow turn in one place never holds up another. The conversation key *is*
+the place (`discord:#147…`), so "which conversations are mine" is the key itself, and a
+shard never drives another place's conversation. Inside a shard, conversations are
+independent — several may be mid-turn at once; what is excluded is two runs for one
+conversation, which `run.open`'s unique index enforces.
+
+Places do not share a conversation, and agents do not share one either. Context crosses them
+by **reading**, not by merging: an agent can read a transcript another place or another agent
+owns, and every agent reads the same memory store in SurrealDB. Two conversations stay two
+conversations; what is common is what is read, not what is written into one thread.
+
 These distinctions decide the order of the intended bot loop. An adapter produces a
 candidate event with its identity, place, text, files and message id. The inbox records the
 message on arrival, whether or not the agent will speak. Cheap adapter rules and then a
 judge decide whether the event makes a wake. A wake is queued persistently; it is not merely
-a callback waiting in a process. The consumer admits one turn per conversation. Recovery
-resumes an existing run with its original wake and input; later wakes remain pending and are
-not acknowledged merely because that run resumed. With no run to recover, the consumer can
-start a run for the next wake. The answer, if any,
-is rendered by the appropriate surface. Recording a message, admitting a turn and delivering
-an answer are different acts and must not be represented as one successful HTTP call.
+a callback waiting in a process. The shard admits one turn per conversation. Recovery — by
+the shard that owns its place — resumes an existing run with its original wake and input;
+later wakes remain pending, and are not acknowledged merely because that run resumed. With no
+run to recover, the shard starts one for the next wake. The answer, if any, is rendered by
+the appropriate surface. Recording a message, admitting a turn and delivering an answer are
+different acts and must not be represented as one successful HTTP call.
 
 A chat message arriving during a turn is logged immediately. If the gate decides it deserves
 another turn, its wake waits. This is not permission to queue a second synchronous `/v1`
@@ -544,8 +558,11 @@ answer one with its reasoning and date, and update the corresponding requirement
   input? What scopes message-id dedupe across platforms and principals?
 * **How long may an agent request stay open before becoming a child-backed task?** Is the
   task created immediately or after a bounded inline wait, and what justifies that bound?
-* **Is the outbound `Conv` a place or a session key?** If several places share a context,
-  which receives an unsolicited answer, and who may make that association?
+* **Who may read across places?** Places and agents do not share a conversation — each place
+  is its own, and context crosses by reading the shared memory store or another agent's
+  transcript — so what is left is visibility (which conversations an agent or a person may
+  read) and what an outbound `Conv` names when a turn came from a timer, a child or `/v1`
+  rather than from a place.
 * **Does a mention bypass the gate or merely strengthen its evidence?** What happens in a
   place the bot was not invited to or cannot write to?
 * **How is run ownership claimed and recovered?** How do queued wakes, `suspended` runs,
