@@ -18,3 +18,21 @@ database = "kaguya"
 # JetStream's client port. Nothing reads this yet: the runtime delivers in-process
 # (docs/spec.md, "The store is the truth, the bus is the doorbell").
 url = "nats://127.0.0.1:4222"
+
+# --- the model ---------------------------------------------------------------------
+#
+# With none of this configured the bot answers with the offline dummy, which is what a
+# checkout with no endpoint should do. A profile names an endpoint and a model; the token is
+# never in this file — it is `PROVIDER_<NAME>_TOKEN` in the environment, named after the
+# provider's key (`[provider.bifrost]` reads `PROVIDER_BIFROST_TOKEN`).
+#
+# [provider.bifrost]
+# endpoint = "https://bifrost.example/v1"
+# api_type = "openai_chat"          # openai_chat | openai_completions | anthropic_messages | dummy
+#
+# [profiles.coder]
+# provider = "bifrost"
+# model = "foo/bar"
+#
+# [agent]
+# profile = "coder"                 # the default is `main`, or the only profile there is

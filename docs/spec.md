@@ -532,6 +532,9 @@ today are not yet a complete bot-definition format:
 | SurrealDB server | `tsukuyomi.toml` `[store].url` (the checkout names the local stack), then `SURREAL_URL` over it; default `https://surreal.chi1.cappuchino.xyz` |
 | namespace/database | `[store].namespace` / `[store].database`, default `tsukuyomi`/`kaguya`, with `SURREAL_NS` / `SURREAL_DB` winning; the old pair store still defaults to `kaguya`/`kaguya` |
 | configuration precedence | environment, then `tsukuyomi.toml` (or `TSUKUYOMI_CONFIG`), then the default — one order for every setting; a key the file does not know is refused rather than ignored |
+| model endpoint | `[provider.<name>]` with `endpoint` and `api_type` (`openai_chat`, `openai_completions`, `anthropic_messages`, `dummy`); nothing configured is the dummy |
+| model profile | `[profiles.<name>]` with `provider` and `model`, chosen by `[agent].profile`; a profile whose provider is missing is refused with both names |
+| provider token | `PROVIDER_<NAME>_TOKEN`, derived from the provider's key; never in the file |
 | database auth | `SURREALDB_AUTH` or `SURREAL_AUTH`, and never the config file: the file is committed; the HTTP path accepts Basic/Bearer forms, the typed root-sign-in path does not yet accept Bearer tokens |
 | toolserver settings | `--config`, or `$XDG_CONFIG_HOME/tsukuyomi/toolserver.toml` (falling back under `~/.config`), with host name, socket and host-local MCP definitions |
 | tool transport | `--socket` or `--stdio`; with `XDG_RUNTIME_DIR`, the server defaults to `tsukuyomi-tools.sock` there |

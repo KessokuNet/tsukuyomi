@@ -41,6 +41,9 @@ serde_json = "1.0.157"
 # Configuration that is not a secret lives in TOML (`tsukuyomi.toml` for the runtime, the
 # tool server's own file for its MCP servers), so both sides read the same format.
 toml = "1.2"
+# Test scratch directories, removed on drop even when a test panics: a hand-rolled `Drop`
+# guard in each test was the same twenty lines four times over.
+tempfile = "3"
 stable-eyre = "0.2"
 thiserror = "2.0.17"
 tokio = { version = "1.48", features = ["macros", "rt-multi-thread", "io-util", "net", "fs", "sync"] }

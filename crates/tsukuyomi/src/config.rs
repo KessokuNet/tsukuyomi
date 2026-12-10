@@ -15,6 +15,7 @@
 //! from every log line and path that contains it. Configuration lives here; only the
 //! credential stays in the environment.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -30,6 +31,12 @@ pub const DEFAULT_NAMESPACE: &str = "tsukuyomi";
 pub const DEFAULT_DATABASE: &str = "kaguya";
 /// The bus, when nothing says otherwise.
 pub const DEFAULT_BUS: &str = "nats://127.0.0.1:4222";
+/// The profile used when `[agent].profile` does not name one.
+pub const DEFAULT_PROFILE: &str = "main";
+
+/// What the bot is told before a conversation starts, when the file does not say.
+pub const DEFAULT_PREAMBLE: &str = "You are a bot that lives in chat channels. Answer what is asked, say what you did, and \
+     stay brief.";
 
 /// Everything that is not a secret.
 #[derive(Debug, Default, Deserialize)]
@@ -39,6 +46,14 @@ pub struct Config {
     store: Store,
     #[serde(default)]
     bus: Bus,
+    #[serde(default)]
+    agent: Agent,
+    /// One entry per model endpoint, by name: `[provider.bifrost]`.
+    #[serde(default)]
+    provider: BTreeMap<String, Provider>,
+    /// One entry per way of using them: `[profiles.coder]`.
+    #[serde(default)]
+    profiles: BTreeMap<String, Profile>,
 }
 
 /// `[store]`: where the database is and which of its namespaces is ours.
@@ -48,6 +63,65 @@ struct Store {
     url: Option<String>,
     namespace: Option<String>,
     database: Option<String>,
+}
+
+/// `[agent]`: how the bot presents itself, before any conversation has said anything.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Agent {
+    preamble: Option<String>,
+    /// Which entry of `[profiles]` this bot runs on.
+    profile: Option<String>,
+}
+
+/// `[provider.<name>]`: one model endpoint. The token is not here — it is
+/// `PROVIDER_<NAME>_TOKEN` in the environment, named after the table's own key.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Provider {
+    /// Where the endpoint is, such as `https://bifrost.example/v1`.
+    endpoint: Option<String>,
+    /// What the endpoint speaks. Spelling it out is what lets one client cover an
+    /// OpenAI-shaped and an Anthropic-shaped server without guessing from the URL.
+    api_type: ApiType,
+}
+
+/// `[profiles.<name>]`: a provider and a model, named once so a run can name the profile.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Profile {
+    /// The `[provider.<name>]` it uses.
+    provider: String,
+    /// The model id as that endpoint spells it.
+    model: String,
+}
+
+/// The profile a bot runs on, with the endpoint it names resolved: what `run` needs to
+/// either construct a client or say precisely why it cannot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Resolved<'a> {
+    /// The `[profiles.<name>]` key, so a log line can say which one was chosen.
+    pub profile: &'a str,
+    /// What the endpoint speaks.
+    pub api_type: ApiType,
+    /// Where it is, when the provider named one.
+    pub endpoint: Option<&'a str>,
+    /// The model id as that endpoint spells it.
+    pub model: &'a str,
+}
+
+/// What a provider's wire is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApiType {
+    /// OpenAI's `/chat/completions`.
+    OpenaiChat,
+    /// OpenAI's `/completions`.
+    OpenaiCompletions,
+    /// Anthropic's `/messages`.
+    AnthropicMessages,
+    /// No network at all: the offline stub, for a checkout with no endpoint to point at.
+    Dummy,
 }
 
 /// `[bus]`: where NATS listens.
@@ -108,6 +182,60 @@ impl Config {
             ),
             auth: Auth::from_secret(&credential),
         })
+    }
+
+    /// What every conversation's prompt opens with.
+    pub fn preamble(&self) -> String {
+        self.agent
+            .preamble
+            .clone()
+            .unwrap_or_else(|| DEFAULT_PREAMBLE.to_string())
+    }
+
+    /// The profile this bot runs on, with the provider it names.
+    ///
+    /// The default is the one `[agent].profile` names, else `main`, else the only profile
+    /// there is — and nothing configured at all is the dummy, which is what a checkout
+    /// starts as.
+    pub fn profile(&self) -> Result<Option<Resolved<'_>>> {
+        if self.profiles.is_empty() {
+            return Ok(None);
+        }
+        let name = match (&self.agent.profile, self.profiles.len()) {
+            (Some(named), _) => named.as_str(),
+            (None, 1) => self.profiles.keys().next().expect("one profile").as_str(),
+            (None, _) => DEFAULT_PROFILE,
+        };
+        let Some(profile) = self.profiles.get(name) else {
+            bail!(
+                "no `[profiles.{name}]` in the configuration: {} is/are configured",
+                self.profiles.keys().cloned().collect::<Vec<_>>().join(", ")
+            );
+        };
+        let Some(provider) = self.provider.get(&profile.provider) else {
+            bail!(
+                "profile `{name}` names provider `{}`, which has no `[provider.{}]`",
+                profile.provider,
+                profile.provider
+            );
+        };
+        Ok(Some(Resolved {
+            profile: name,
+            api_type: provider.api_type,
+            endpoint: provider.endpoint.as_deref(),
+            model: profile.model.as_str(),
+        }))
+    }
+
+    /// The environment variable a provider's token is read from: `PROVIDER_BIFROST_TOKEN`
+    /// for `[provider.bifrost]`. The rule is the name, so no file has to repeat it.
+    pub fn token_var(provider: &str) -> String {
+        let mut name = String::from("PROVIDER_");
+        for character in provider.chars() {
+            name.push(character.to_ascii_uppercase());
+        }
+        name.push_str("_TOKEN");
+        name
     }
 
     /// Where the bus is, resolved the same way.
@@ -172,6 +300,48 @@ mod tests {
                 .find(|(key, _)| *key == name)
                 .map(|(_, value)| (*value).to_string())
         }
+    }
+
+    #[test]
+    fn a_profile_can_be_named_or_left_to_the_only_one_there_is() {
+        let one = config(
+            "[provider.local]\napi_type = \"dummy\"\n\n[profiles.solo]\nprovider = \"local\"\nmodel = \"m\"\n",
+        );
+        let resolved = one.profile().expect("a profile").expect("one");
+        assert_eq!(resolved.profile, "solo");
+        assert_eq!(resolved.api_type, ApiType::Dummy);
+        assert_eq!(resolved.endpoint, None);
+        assert_eq!(resolved.model, "m");
+
+        let named = config(
+            "[provider.bifrost]\nendpoint = \"https://b.example\"\napi_type = \"openai_chat\"\n\
+             \n[profiles.main]\nprovider = \"bifrost\"\nmodel = \"a/b\"\n\
+             \n[profiles.coder]\nprovider = \"bifrost\"\nmodel = \"c/d\"\n\
+             \n[agent]\nprofile = \"coder\"\n",
+        );
+        let resolved = named.profile().expect("a profile").expect("one");
+        assert_eq!(resolved.profile, "coder");
+        assert_eq!(resolved.endpoint, Some("https://b.example"));
+        assert_eq!(resolved.model, "c/d");
+    }
+
+    #[test]
+    fn a_profile_that_names_a_provider_nobody_defined_says_both_names() {
+        let broken = config("[profiles.coder]\nprovider = \"bifrost\"\nmodel = \"c/d\"\n");
+        let refused = broken
+            .profile()
+            .expect_err("a provider is missing")
+            .to_string();
+        assert!(
+            refused.contains("coder") && refused.contains("bifrost"),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn a_token_variable_is_named_after_its_provider() {
+        assert_eq!(Config::token_var("bifrost"), "PROVIDER_BIFROST_TOKEN");
+        assert_eq!(Config::token_var("my-local"), "PROVIDER_MY-LOCAL_TOKEN");
     }
 
     #[test]

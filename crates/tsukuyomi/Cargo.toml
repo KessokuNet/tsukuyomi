@@ -34,9 +34,10 @@ serde_json.workspace = true
 surrealdb.workspace = true
 surrealkit.workspace = true
 toml.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["io-std"] }
 
 [dev-dependencies]
+tempfile.workspace = true
 # The shard's tests bound every wait, so a broken hub fails instead of hanging.
 tokio = { workspace = true, features = ["time"] }
 

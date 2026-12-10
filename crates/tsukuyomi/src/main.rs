@@ -20,7 +20,7 @@
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
-use stable_eyre::eyre::{Context, bail};
+use stable_eyre::eyre::Context;
 
 /// The command line, and the help.
 #[derive(Debug, Parser)]
@@ -58,7 +58,11 @@ enum Command {
         dry_run: bool,
     },
 
-    /// Run as a bot: open the configured channels, take wakes, answer. (not yet)
+    /// Run the bot: listen on its surface, take arrivals, answer.
+    ///
+    /// Today the surface is the terminal (stdin in, stdout out) and the model is the offline
+    /// stub, because no provider client and no platform adapter exist yet. The loop, the
+    /// scheduling and the store are the real ones.
     Run,
 
     /// Hidden, for `cargo test`: drive a turn to its first tool checkpoint, then exit.
@@ -94,10 +98,7 @@ async fn main() -> stable_eyre::Result<()> {
     let config = tsukuyomi::config::Config::load().context("the configuration")?;
     match Arguments::parse().command {
         Command::Migrate { dry_run } => tsukuyomi::schema::run(dry_run, &config).await,
-        Command::Run => bail!(
-            "no channel is wired yet: `crates/tsukuyomi` has channels, wakes and children as stubs, \
-             and the loop is driven from a test until they exist"
-        ),
+        Command::Run => tsukuyomi::bot::run(&config).await,
         Command::OfflineHalf { dir } => {
             tsukuyomi::offline::half(&dir).await?;
             Ok(())

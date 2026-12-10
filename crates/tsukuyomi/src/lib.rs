@@ -12,6 +12,9 @@
 //! What it owns is the assembly ([`wiring`]) and the things that have no meaning without a
 //! running bot:
 //!
+//! * **agent** — one turn: the batch a context hands over, driven through rig's `AgentRun`
+//!   (the loop), and the answer handed to a [`Speaker`](agent::Speaker). This is the join
+//!   between the shard and the loop;
 //! * **channels** — the shard: one task per context, so each chat's arrivals queue there and
 //!   run their turns without holding up another chat. The messenger that feeds a context (a
 //!   Discord, Slack, Telegram or Teams connection, the web page, the terminal) is not
@@ -40,10 +43,13 @@
 
 #![forbid(unsafe_code)]
 
+pub mod agent;
+pub mod bot;
 pub mod channels;
 pub mod children;
 pub mod config;
 pub mod env;
+pub mod messenger;
 pub mod offline;
 pub mod schema;
 pub mod wakes;
