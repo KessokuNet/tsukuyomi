@@ -29,6 +29,7 @@ toml.workspace = true
 tsukuyomi-toolhost.workspace = true
 
 [dev-dependencies]
+tempfile.workspace = true
 tsukuyomi-toolhost.workspace = true
 
 [lints]

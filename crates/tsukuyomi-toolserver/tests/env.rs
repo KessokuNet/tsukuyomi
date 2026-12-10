@@ -6,34 +6,22 @@
 //! and its answer as `{exitCode}`.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tsukuyomi_toolserver::env::Env;
 
-/// A scratch directory under `/var/tmp` that removes itself when the test ends.
-struct Scratch(PathBuf);
-
-impl std::ops::Deref for Scratch {
-    type Target = Path;
-    fn deref(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-fn scratch(name: &str) -> Scratch {
-    let directory =
-        PathBuf::from("/var/tmp").join(format!("tsukuyomi-env-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&directory);
-    std::fs::create_dir_all(&directory).expect("a scratch directory");
-    Scratch(directory)
+/// A scratch directory under `/var/tmp`, removed when the test ends.
+///
+/// `/var/tmp` rather than `tempfile`'s default because these tests compare resolved paths
+/// with what the tools report, and a temporary directory that is itself a symlink would make
+/// the two disagree.
+fn scratch(name: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("tsukuyomi-env-{name}-"))
+        .tempdir_in("/var/tmp")
+        .expect("a scratch directory")
 }
 
 /// An environment whose frames nobody reads: the calls in these tests answer in one frame.
@@ -54,8 +42,8 @@ async fn call(env: &Env, id: u64, method: &str, args: Value) -> Result<Value, St
 #[tokio::test]
 async fn a_command_runs_in_the_connection_directory_and_answers_its_exit_code() {
     let directory = scratch("exec");
-    let (env, _frames) = env(&directory);
-    std::fs::write(directory.join("here.txt"), "present").expect("a file");
+    let (env, _frames) = env(directory.path());
+    std::fs::write(directory.path().join("here.txt"), "present").expect("a file");
 
     let answer = call(&env, 1, "exec", json!({"command": "ls here.txt; exit 3"}))
         .await
@@ -85,7 +73,7 @@ async fn a_command_runs_in_the_connection_directory_and_answers_its_exit_code() 
 #[tokio::test]
 async fn a_command_that_times_out_says_so() {
     let directory = scratch("timeout");
-    let (env, _frames) = env(&directory);
+    let (env, _frames) = env(directory.path());
     let error = call(
         &env,
         1,
@@ -100,7 +88,7 @@ async fn a_command_that_times_out_says_so() {
 #[tokio::test]
 async fn output_past_the_spill_thresholds_lands_in_a_file() {
     let directory = scratch("spill");
-    let (env, _frames) = env(&directory);
+    let (env, _frames) = env(directory.path());
     let answer = call(
         &env,
         1,
@@ -126,7 +114,7 @@ async fn output_past_the_spill_thresholds_lands_in_a_file() {
 #[tokio::test]
 async fn files_read_write_and_describe_themselves_the_way_pots_expects() {
     let directory = scratch("files");
-    let (env, _frames) = env(&directory);
+    let (env, _frames) = env(directory.path());
 
     call(&env, 1, "createDir", json!({"path": "sub/dir"}))
         .await
@@ -164,7 +152,7 @@ async fn files_read_write_and_describe_themselves_the_way_pots_expects() {
     assert!(info["mtimeMs"].as_f64().expect("a number") > 0.0);
     assert_eq!(
         info["path"],
-        directory.join("sub/dir/a.txt").display().to_string()
+        directory.path().join("sub/dir/a.txt").display().to_string()
     );
 
     let listed = call(&env, 6, "listDir", json!({"path": "sub/dir"}))
@@ -216,8 +204,8 @@ async fn files_read_write_and_describe_themselves_the_way_pots_expects() {
 #[tokio::test]
 async fn a_text_line_reader_hands_over_lines_and_says_which_ended() {
     let directory = scratch("lines");
-    let (env, _frames) = env(&directory);
-    std::fs::write(directory.join("lines.txt"), "first\nsecond\nlast").expect("a file");
+    let (env, _frames) = env(directory.path());
+    std::fs::write(directory.path().join("lines.txt"), "first\nsecond\nlast").expect("a file");
 
     let opened = call(&env, 1, "openTextLineReader", json!({"path": "lines.txt"}))
         .await
@@ -254,8 +242,8 @@ async fn a_text_line_reader_hands_over_lines_and_says_which_ended() {
 #[tokio::test]
 async fn a_binary_reader_reads_ranges_and_locates_lines() {
     let directory = scratch("binary");
-    let (env, _frames) = env(&directory);
-    std::fs::write(directory.join("mixed.txt"), "one\ntwo\nthree\n").expect("a file");
+    let (env, _frames) = env(directory.path());
+    std::fs::write(directory.path().join("mixed.txt"), "one\ntwo\nthree\n").expect("a file");
 
     let opened = call(&env, 1, "openBinaryReader", json!({"path": "mixed.txt"}))
         .await
@@ -304,8 +292,8 @@ async fn a_binary_reader_reads_ranges_and_locates_lines() {
 #[tokio::test]
 async fn a_directory_reader_pages_and_a_watcher_reports_a_change() {
     let directory = scratch("watch");
-    let (env, mut frames) = env(&directory);
-    std::fs::create_dir_all(directory.join("watched")).expect("a directory");
+    let (env, mut frames) = env(directory.path());
+    std::fs::create_dir_all(directory.path().join("watched")).expect("a directory");
 
     let opened = call(&env, 1, "openDirReader", json!({"path": "watched"}))
         .await
@@ -335,7 +323,7 @@ async fn a_directory_reader_pages_and_a_watcher_reports_a_change() {
     .expect("a watcher");
     assert_eq!(opened["mode"], "polling");
 
-    std::fs::write(directory.join("watched/new.txt"), "written").expect("a write");
+    std::fs::write(directory.path().join("watched/new.txt"), "written").expect("a write");
     let frame = tokio::time::timeout(std::time::Duration::from_secs(5), frames.recv())
         .await
         .expect("a change")

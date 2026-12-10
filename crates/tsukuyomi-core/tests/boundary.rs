@@ -58,9 +58,8 @@ fn config() -> RunConfig {
 
 #[tokio::test]
 async fn a_checkpoint_after_tools_wants_a_model_call_not_the_tools_again() {
-    let store = FileRunStore::new(
-        std::env::temp_dir().join(format!("tsukuyomi-boundary-{}", std::process::id())),
-    );
+    let scratch = tempfile::tempdir().expect("a scratch directory");
+    let store = FileRunStore::new(scratch.path().join("store"));
 
     let driver = Driver::new(&CallsTwice, &Say, &store);
     driver
