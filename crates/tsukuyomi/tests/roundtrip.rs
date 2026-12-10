@@ -278,6 +278,7 @@ async fn every_table_round_trips_through_its_type() {
                     "type",
                     Value::from_t("text".to_string()),
                 )])],
+                extra: None,
                 at: now(),
             },
         )
@@ -301,6 +302,10 @@ async fn every_table_round_trips_through_its_type() {
                     ("id", Value::from_t("call_1".to_string())),
                     ("name", Value::from_t("laundry_forecast".to_string())),
                 ])],
+                extra: Some(object(&[(
+                    "stop",
+                    Value::from_t("tool_use".to_string()),
+                )])),
                 at: now(),
             },
         )

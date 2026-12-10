@@ -229,7 +229,7 @@ be pruned by an explicit retention job; a schema comment is not such a job.
 
 ### The migration and store transition
 
-`tsukuyomi migrate` embeds the five migration files in the binary, checks the ledger and
+`tsukuyomi migrate` embeds the migration files in the binary, checks the ledger and
 checksums, and applies each missing file and its ledger row in one explicit transaction.
 A repeated run skips applied files; altered bytes of an applied file are refused. Changes
 are new forward migrations. Type tightening does not convert stored values: backfill is

@@ -73,6 +73,10 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "0005_knowledge",
         sql: include_str!("../../../schema/migrations/0005_knowledge.surql"),
     },
+    Migration {
+        name: "0006_entry_extra",
+        sql: include_str!("../../../schema/migrations/0006_entry_extra.surql"),
+    },
 ];
 
 /// The ledger table the first migration creates.

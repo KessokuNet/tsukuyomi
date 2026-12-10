@@ -102,6 +102,14 @@ it here would defeat that). `step.raw_request`/`raw_response` are the provider p
 `entry.content` is rig's content parts, verbatim. What the *dataset* needs is typed; what the
 *library* needs is opaque, and stays that way on purpose.
 
+A message also carries fields beside its role and its parts: rig 0.47's assistant turn is
+`AssistantMessage { content, origin, stop }`, where `origin` decides whether the provider's
+own items replay and `stop` says how the turn ended. Those ride in `entry.extra`, one opaque
+object, so the schema names none of the library's fields and a rig upgrade is not a migration.
+`tsukuyomi_store::transcript` is the only code that knows either shape; it reassembles the
+message from `role`, `content` and `extra` and its round-trip test is the contract — a turn
+that resumes from a row must be the turn that died.
+
 ## The tables
 
 ### The loop
@@ -110,7 +118,7 @@ it here would defeat that). `step.raw_request`/`raw_response` are the provider p
 | --- | --- |
 | `conversation` | the id the loop is driven by (`key`, unique — exactly the string `RunStore::load` takes), the surface it belongs to, entry count and last activity |
 | `run` | one drive of the loop: `state`, `checkpoint` while in flight, turns, resumes, token totals, stop reason, error |
-| `entry` | one message of the transcript: `role`, `text`, rig's `content` parts, `seq` (unique per conversation), the run and step that produced it |
+| `entry` | one message of the transcript: `role`, `text`, rig's `content` parts, `extra` (what the message carried beside its role and parts, such as an assistant turn's origin and stop), `seq` (unique per conversation), the run and step that produced it |
 | `step` | one model call: provider, model, four token counts, latency, stop reason, request size, raw request/response |
 | `tool_call` | one call of a batch: host, name, arguments, structured result, the text the model read, duration, ok/error, malformed |
 
@@ -530,6 +538,9 @@ Server `surrealdb-4.0.1` (the fleet's), namespace `tsukuyomi` created for this w
 * The 1024 dimensions are `embed.qwen3`'s and the fleet's own: the pots store's `embedding`
   table has 89,979 rows under a `DISKANN DIMENSION 1024` index, written by the worker whose
   subject is `embed.qwen3`.
+* `0006_entry_extra` came after that run (an entry's `extra`, see rule 5) and has **not** been
+  applied to a live server yet: the database-backed resumption proof is what will do it, since
+  it needs the migrations and a running store anyway.
 
 * The migrations were built and tested: `cargo check -p tsukuyomi --all-targets` and
   `cargo test --workspace` are clean, and the tests in `migrate.rs` — ordering, skip, drift

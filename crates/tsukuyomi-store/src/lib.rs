@@ -29,6 +29,7 @@
 //! writes one shape both ways.
 
 pub mod model;
+pub mod transcript;
 pub mod typed;
 
 use std::fmt;

@@ -145,6 +145,13 @@ pub struct Entry {
     pub text: Option<String>,
     /// rig's content parts, verbatim: `[{type:"text",text:…},{type:"tool_call",…}]`.
     pub content: Vec<Object>,
+    /// What the message carried beside its role and parts, as one opaque object.
+    ///
+    /// rig 0.47's `AssistantMessage` puts an assistant turn's origin (the wire, provider and
+    /// model, whose sameness rule decides whether the provider's items replay) and its stop
+    /// reason here. The schema names neither field on purpose: this is the library's payload,
+    /// and `crate::transcript` is the only code that reads it.
+    pub extra: Option<Object>,
     pub at: Datetime,
 }
 
