@@ -41,6 +41,7 @@
 //! react to it without being told how.
 
 pub mod a2a;
+pub mod delta;
 pub mod discord;
 pub mod terminal;
 

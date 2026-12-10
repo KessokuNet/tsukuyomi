@@ -164,6 +164,60 @@ impl SurrealRunStore {
         self.query(query).await
     }
 
+    /// The addresses of the places this bot answers in on `channel`, oldest first.
+    ///
+    /// A `place` row is how a bot is invited somewhere: a Discord channel it was added to, a
+    /// Delta thread it was asked to answer in. What the surfaces are is the table's business,
+    /// so the platform asks for its own channel and nothing else.
+    pub async fn places(&self, channel: &str) -> Result<Vec<String>> {
+        let answer = self
+            .query(&format!(
+                "SELECT address FROM place WHERE channel = {} ORDER BY at;",
+                serde_json::json!(channel)
+            ))
+            .await?;
+        Ok(answer
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|row| row["address"].as_str().map(str::to_string))
+            .collect())
+    }
+
+    /// Record that this bot answers in `address` on `channel`, when it does not know already.
+    ///
+    /// Idempotent: a place the bot is already in is left alone, so an agent asking twice is
+    /// not an error and does not move the row.
+    pub async fn visit(&self, address: &str, channel: &str, kind: &str) -> Result<()> {
+        let existing = self
+            .query(&format!(
+                "SELECT id FROM place WHERE address = {};",
+                serde_json::json!(address)
+            ))
+            .await?;
+        if existing.as_array().is_some_and(|rows| !rows.is_empty()) {
+            return Ok(());
+        }
+        self.query(&format!(
+            "CREATE place SET address = {}, channel = {}, kind = {};",
+            serde_json::json!(address),
+            serde_json::json!(channel),
+            serde_json::json!(kind)
+        ))
+        .await?;
+        Ok(())
+    }
+
+    /// Stop counting `address` as a place this bot answers in.
+    pub async fn forget(&self, address: &str) -> Result<()> {
+        self.query(&format!(
+            "DELETE place WHERE address = {};",
+            serde_json::json!(address)
+        ))
+        .await?;
+        Ok(())
+    }
+
     /// Run SurrealQL and return the last statement's result.
     ///
     /// The endpoint takes the query as the body, with no separate variable mechanism, so

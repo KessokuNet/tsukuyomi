@@ -30,7 +30,7 @@ url = "nats://127.0.0.1:4222"
 # reaches an endpoint names one — neither is refused, not guessed at.
 #
 # [provider.bifrost]
-# endpoint = "https://bifrost.example/v1"
+# endpoint = "https://bifrost.chi1.cappuchino.xyz/v1"
 # api_type = "openai_chat"          # openai_chat | anthropic_messages | dummy (openai_completions: no client yet)
 # env = "PROVIDER_BIFROST_TOKEN"    # or: file = "/run/secrets/bifrost.token"
 #

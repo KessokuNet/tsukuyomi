@@ -40,6 +40,7 @@ use crate::channels::{Hub, Inbox};
 use crate::config::{ApiType, Config};
 use crate::offline::OfflineModel;
 use crate::platforms::a2a::A2a;
+use crate::platforms::delta::{DeltaPlatform, DeltaThread, SOURCE as DELTA_SOURCE};
 use crate::platforms::discord::Discord;
 use crate::platforms::terminal::Terminal;
 use crate::platforms::{Actions, Platform};
@@ -51,15 +52,16 @@ use crate::wire::Wire;
 /// A platform that ends — the terminal when stdin closes, one that failed — leaves the others
 /// running; Ctrl-C stops them all, and each renders what it was owed before it returns.
 pub async fn run(config: &Config) -> Result<()> {
-    let platforms = platforms(config).await?;
-
-    let store = SurrealRunStore::new(config.store().context("the store's address")?);
+    let store = Arc::new(SurrealRunStore::new(
+        config.store().context("the store's address")?,
+    ));
+    let platforms = platforms(config, Arc::clone(&store)).await?;
     let spec = RunSpec {
         preamble: Some(config.preamble()),
         ..RunSpec::default()
     };
     let tools = Arc::new(Actions::new(&platforms, tools(config).await?));
-    let agent = Agent::new(model(config)?, tools, Arc::new(store), spec)
+    let agent = Agent::new(model(config)?, tools, store, spec)
         .await
         .map_err(|error| eyre!("the agent cannot start: {error}"))?;
     let hub = Arc::new(Hub::new(agent));
@@ -102,7 +104,7 @@ pub async fn run(config: &Config) -> Result<()> {
 }
 
 /// The platforms the configuration plugs in, each ready to run.
-async fn platforms(config: &Config) -> Result<Vec<Arc<dyn Platform>>> {
+async fn platforms(config: &Config, store: Arc<SurrealRunStore>) -> Result<Vec<Arc<dyn Platform>>> {
     let user = std::env::var("USER").unwrap_or_else(|_| "you".to_string());
     let mut platforms: Vec<Arc<dyn Platform>> = vec![Arc::new(Terminal::new(user))];
     if let Some(listener) = config.a2a()? {
@@ -111,6 +113,17 @@ async fn platforms(config: &Config) -> Result<Vec<Arc<dyn Platform>>> {
     if let Some(token) = config.discord()? {
         platforms.push(Arc::new(Discord::new(token)));
     }
+    // Delta answers where a `place` row says it may: the rows are how the agent invites
+    // itself, so this reads them rather than any configuration.
+    let threads: Vec<DeltaThread> = store
+        .places("delta")
+        .await
+        .context("the Delta places")?
+        .iter()
+        .filter_map(|address| address.strip_prefix("delta:"))
+        .map(|thread| DeltaThread::new(thread, DELTA_SOURCE))
+        .collect();
+    platforms.push(Arc::new(DeltaPlatform::new(store, threads)));
     Ok(platforms)
 }
 

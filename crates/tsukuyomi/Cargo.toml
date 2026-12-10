@@ -43,7 +43,7 @@ serde_json.workspace = true
 surrealdb.workspace = true
 surrealkit.workspace = true
 toml.workspace = true
-tokio = { workspace = true, features = ["io-std", "signal"] }
+tokio = { workspace = true, features = ["io-std", "signal", "process"] }
 uuid.workspace = true
 
 [dev-dependencies]
