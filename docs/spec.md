@@ -1,0 +1,601 @@
+# The tsukuyomi specification
+
+Specification, 2026-12-10, reconciled with the earlier Draft 1 on `docs/spec` (`5b40e80`).
+This is the shape of the rewrite, not a claim that the rewrite is finished. It brings the loop, the storage design and the A2A decisions into one account,
+including the parts that do not exist yet. The implementation baseline read for this document
+is `577cf1a` on `main`; later changes should update the status here rather than silently turn a
+requirement into an assertion about running code.
+
+## What is being rewritten
+
+Tsukuyomi names the framework, repository and runtime. **Kaguya** is the bot that lives in
+it, and her name does not change. **pots** names the TypeScript gateway she runs on today.
+Service/image/home-directory and environment/NATS-subject renames belong to the separate
+rename plan, not to the schema cutover or this runtime specification. Historical `pots_*`
+tables are not a rename TODO.
+
+tsukuyomi is a full rewrite of pots in Rust, A2A-native. It is the agent as a program: the
+connections that hear things, the inbox that decides whether to wake, the conversation that
+survives a restart, the model/tool loop, the children working in the background, and the way
+an answer reaches somebody. It is not a tool host, an editor plugin, or another frontend
+wrapped around pots. Those are useful pieces of the repository, but none is the system.
+
+What it replaces is pots' runtime and orchestration, including the split that makes an API
+request start an agent whose output must be reconstructed from a work feed. The model-call
+boundary and the outward wire belong to the same Rust runtime in the rewrite. That does not
+mean inference is necessarily local or that tsukuyomi owns a model's weights. It means the
+runtime receives the model's output directly, instead of trying to recover deltas from a
+second agent's transcript.
+
+The initial deployment is one bot per runtime process and one trusted workspace, not a
+plugin framework, hosted control plane or multi-tenant service. Several bots can be separate
+processes; shared database/toolhost isolation must not be assumed just from that separation.
+
+A2A-native does not mean every event is an A2A task. A chat message may be read without a
+reply; a timer may cause a turn; a child may finish when nobody is listening. The primitive
+that accommodates all three is a **wake**. A2A is a first-class way into and out of that
+machine, alongside chat and the OpenAI-compatible wire, not the scheduler disguised as a
+protocol.
+
+The current repository has the checkpointed loop, tool protocol and server, a typed schema
+and migration runner, and an ACP bridge into pots. It does **not** have a running bot:
+`tsukuyomi run` refuses with that explanation. Channels, wakes and children are documentation
+stubs; there is no model provider implementation, native A2A listener, `/v1` listener, KV
+cache implementation, or working JavaScript sandbox. The ACP bridge is a transitional
+window on pots, not evidence that tsukuyomi already runs an editor's turn itself.
+
+## The pieces and their boundaries
+
+There are seven crates today. The split is by ownership, not by one crate per protocol or
+per platform. In particular, the following table describes the crates actually in the
+workspace; it does not reserve names for unwritten ones.
+
+| crate | owns | does not own |
+| --- | --- | --- |
+| `tsukuyomi` | assembly in `wiring`, the CLI and migrations; the future bot's channels, wake queue and children | a model provider today, or an implemented bot scheduler |
+| `tsukuyomi-core` | Rig's step machine wrapped in the checkpoint rule, the driver, `Model`, `ToolHost`, `RunStore`, and a reference file store | a platform, database schema, tool implementation, or provider choice |
+| `tsukuyomi-store` | SurrealDB access, the schema's row types and typed operations; also the older checkpoint/message pair store | prompt assembly, scheduling, or deciding which events deserve attention |
+| `tsukuyomi-toolhost` | the tool-wire types and client, greeting, calls and cancellation; `SocketToolHost` implements `ToolHost` | running the tools or choosing the agent's next step |
+| `tsukuyomi-toolserver` | the other end of that wire, built-in tools, pots-compatible environment RPC and host-local MCP connections | conversations, model calls, or agent permissions/approvals |
+| `tsukuyomi-codemode` | the intended JavaScript-to-tools seam; currently a definition and a wrapper that refuses `codemode` execution | a working QuickJS runtime today |
+| `tsukuyomi-acp` | ACP on stdio, translating an editor's session into a pots session through HTTP and SSE | its own prompt, model, transcript store, or tool execution in an ACP turn today |
+
+`tsukuyomi-core` depends on no other tsukuyomi crate. Rig's `AgentRun` is the sans-I/O,
+serialisable step machine; `prepare_request` builds the request. The driver decides when to
+ask the model, execute tools and save. A caller brings the three I/O seams: `Model` transports
+one prepared request and returns an assistant turn; `ToolHost` advertises definitions and
+executes JSON calls; `RunStore` loads and saves a conversation's checkpoint/history pair.
+The loop must remain testable with a stub model and a counting tool, without a network.
+
+Assembly belongs to `tsukuyomi`, because only the program should need to know all those
+parts at once. `Parts::open` currently opens the older SurrealDB store and a socket tool host
+behind `CodeModeHost`; it does not construct a model. A native surface should drive that
+same loop, not invent a second one. The eventual home of the A2A and `/v1` implementation
+within the workspace is not settled here.
+
+## The loop: arrival is not execution
+
+A **conversation** outlives a turn and is named by a stable key. A **wake** is a persisted
+reason to do something in that conversation. A **turn** is the agent responding to that
+reason, possibly by saying nothing. A **run** is the computation of a turn: model calls,
+tool batches, checkpoint and outcome. A **step** in the dataset is one model call. A
+**child** is a background worker with its own conversation and run, a brief and a final
+answer. A run is neither a new conversation nor an A2A task.
+
+These distinctions decide the order of the intended bot loop. An adapter produces a
+candidate event with its identity, place, text, files and message id. The inbox records the
+message on arrival, whether or not the agent will speak. Cheap adapter rules and then a
+judge decide whether the event makes a wake. A wake is queued persistently; it is not merely
+a callback waiting in a process. The consumer admits one turn per conversation. Recovery
+resumes an existing run with its original wake and input; later wakes remain pending and are
+not acknowledged merely because that run resumed. With no run to recover, the consumer can
+start a run for the next wake. The answer, if any,
+is rendered by the appropriate surface. Recording a message, admitting a turn and delivering
+an answer are different acts and must not be represented as one successful HTTP call.
+
+A chat message arriving during a turn is logged immediately. If the gate decides it deserves
+another turn, its wake waits. This is not permission to queue a second synchronous `/v1`
+request: that surface refuses concurrent turns, as specified below. A passive arrival and a
+request demanding execution have different contracts even when they name one conversation.
+
+Messages are only one producer. Timers, routine firings, child completions, startup and the
+NATS wake bus also produce candidate events. A due wake-producing timer records the wake it
+made; the schema also permits a timer that only runs a routine. Firing and restart recovery
+must not silently lose or double-fire either kind. A routine can run a command, wake with a
+note, or start a child, and each firing gets its own
+`routine_run`. `next_at` belongs to the scheduler; `failing` suppresses repeated reports of
+one continuing failure until a success resets it. The queue, due-time calculation, bus
+acknowledgement and crash-safe firing transactions are not implemented yet. They belong to
+orchestration, not to the model step machine or an A2A task store.
+
+### The unread delta
+
+The turn carries the **unread delta**, not a new copy of the conversation: the entries added
+since the last turn admitted by the gate. In the A2A mapping these are parts of one
+`message/send`; the wire carries what is new and prompt assembly decides what history the
+model also needs. Ten messages that did not wake the bot are not lost, and are not ten
+pending tasks. They may become context for the next turn that does wake it.
+
+This is decided behaviour, not implemented storage plumbing. `entry.run` is already
+optional, so an entry can exist before a run. The schema does not yet have the platform
+`messageId`, the entry's caller, a dedupe index, or an unread/consumed cursor. They need a
+forward migration and a write path. The dedupe requirement is that a retried send with the
+same message id cannot start a second turn. An agent retry must still resolve against the
+original exchange/task, its recorded outcome, or an explicit protocol error; dropping it at
+the dedupe gate is not resolution. Dedupe scope across surfaces/principals and the mechanism
+for attaching an in-flight retry to its original exchange remain open. Advancing the cursor
+must not mean either dropping an unprocessed message after a crash or appending the same incoming message again when a run finishes.
+
+### Asking, calling, saving
+
+The driver that exists today loads the stored history and optional checkpoint. With no
+checkpoint it starts a fresh run with that history and saves **before the first model
+call**. With a checkpoint it resumes the saved prompt; a new `prompt` argument does not
+replace a resumed run's input. Configuration is supplied on resume, rather than frozen in
+the checkpoint. Tool definitions are supplied through `RunConfig`; the socket host caches
+its catalogue. A fresh run currently defaults to a budget of 16 model calls.
+
+The machine then asks for a model call, a tool batch, or `Done`. A model call is one prepared
+request in and one complete `ModelReply` out today. A batch is every call that model turn
+asked for. The current driver executes them sequentially, not in parallel. A malformed call
+is not run; a tool error becomes a failed tool result the model can read, rather than killing
+the run merely because a tool failed. Unsupported Rig recovery/retry outcomes are returned
+as errors rather than simulated.
+
+**A checkpoint may be made only before the first model call, or after every call in a tool
+batch has an answer and before the next model call.** `Run<Unsettled>` has no serialised
+form. `ToolBatch::settle` consumes the batch and run and refuses an open call; `Checkpoint`
+is the persisted form. On `Done`, clearing the in-flight checkpoint and keeping the finished
+turn's messages must be one atomic save. Checkpoints retain Rig's own format; a format
+version Rig cannot read must fail visibly, not resume with invented defaults.
+
+The boundary gives a precise guarantee: resuming a **successfully saved post-batch
+checkpoint** asks the model next, not the tools that were already answered. It does not give
+exactly-once side effects under arbitrary crashes. A process can die after a tool changed the
+world but before the batch was saved; the older checkpoint can then lead to that tool being
+called again. That window exists both inside a batch and between settlement and durable
+save. Tool idempotency or a durable per-call recovery protocol is a separate problem, not
+something typestate has solved. Delivery of an answer to a platform has the same kind of
+external-side-effect problem.
+
+### Children and stopping
+
+A child is the same agent with a separate conversation, not a second thread inside its
+parent's transcript. The intended child runner shares a cap across descendants, starts from
+a self-contained brief, keeps state and result in `child`, and routes completion back to the
+starter. If the starter is not running, completion must still reach the bot rather than be
+lost. Stopping a child stops its descendants too. Scheduling and the exact completion-wake
+policy are not implemented yet; the existing `children` stub is a design, not a worker pool.
+
+A2A cancellation targets the child. The intended run stop lands at a step boundary, after
+the current model call or tool batch; it must not report that an irreversible tool action was
+undone. `Run::cancel` exists, but `Driver::drive` has no cancellation token and
+`Model::complete` has no abort operation. The driver's `Stop::AfterFirstToolBatch` is a test
+seam, not production task cancellation. A tool-server `cancel` can stop an individual host
+call; that capability does not by itself wire child cancellation into the driver.
+
+## Storage: one truth for each question
+
+The rewrite's schema lives in namespace **`tsukuyomi`**, database **`kaguya`**, separate from
+pots' `kaguya`/`kaguya`. No migration here imports, reads or repairs pots' store. A full rewrite
+is not permission to apply a similarly named schema over live bot data.
+
+The detail and the experiments behind it are in [storage.md](storage.md). The invariants
+that a reader of this specification needs are these:
+
+| question | truth in the target schema |
+| --- | --- |
+| which conversation is this? | `conversation.key`; `place` and `person` say where and who, not a second session store |
+| what was said or shown to the model? | `entry`, ordered by unique `(conversation, seq)`; structured content is preserved beside flattened text |
+| what computation can resume? | the in-flight `run.checkpoint`, opaque Rig text |
+| what model actually answered, and what did it cost? | `step.provider`, `step.model`, payloads and token counts; `run.model` is only the configured model |
+| what tool was asked and what did the model read back? | `tool_call`, including arguments, structured result where present, `result_text`, error and malformed status |
+| why did the bot run? | `wake`, including verbatim wake text and trigger; not inferred afterwards from an assistant message |
+| what background work exists? | `child`; `spawned` relates a parent conversation to it |
+| what should happen later, and what actually fired? | `timer`, `routine` and `routine_run` |
+| what interval failed or took time? | `trace` and `span`; attributes are queryable objects, not JSON text inside strings |
+| what is deliberately remembered or kept? | `memory` and `artifact`; `about`, `cited` and `carried` retain their links |
+| what can recall search? | `embedding`, an index pointing at records, not the authoritative knowledge itself |
+
+A mandatory single parent is a `record<…>` field: entry to conversation, step to run, call
+to step. Traversable many-to-many relationships are edges. Denormalised fields such as
+`step.conversation` and `tool_call.run` exist for indexed exports, not as alternative parents.
+`conversation.entry_count` is a maintained summary; the transcript is the entries.
+
+The unique index on computed `run.open` enforces one `in_flight` run per conversation:
+`open` is the conversation in that state and `NONE` otherwise. It does not yet make a
+scheduler or define how a persisted `suspended` run is claimed. A unique optional
+`timer.request_id` allows many anonymous timers but not two timers with one id. Knowledge
+embeddings are unique on `(source, column)`; unchanged text can be skipped by hash and
+re-embedding is an upsert. `artifact.sha256` deduplicates identical bytes, whose storage is
+outside the row in a bucket/object key. There is no artifact upload or recall service here
+yet just because their rows exist.
+
+### Append-only is a policy, not a magic table option
+
+The intended arrival transcript is append-only in identity and order: a gate's silence
+must not delete an entry, and consumption must not renumber it. Model steps, tool-call rows,
+wakes and routine firings preserve the episode that happened; their outcome fields can be
+filled as work ends. They are not all immutable rows. Runs, children, timers and routines
+have mutable lifecycle state. Replacing a fact marks the old memory's `superseded_by`, rather
+than quietly changing its text; embeddings are replaceable index material.
+
+The DDL does not enforce global append-only behaviour, and there is no retention or
+compaction implementation that makes that promise today. In particular, the older loop
+store rewrites a message array and `storage.md` records that compaction has no event of its
+own. An auditable compaction/archive policy is still needed before a production transcript
+can be called append-only without qualification. Large `step.raw_*` payloads may eventually
+be pruned by an explicit retention job; a schema comment is not such a job.
+
+### The migration and store transition
+
+`tsukuyomi migrate` embeds the five migration files in the binary, checks the ledger and
+checksums, and applies each missing file and its ledger row in one explicit transaction.
+A repeated run skips applied files; altered bytes of an applied file are refused. Changes
+are new forward migrations. Type tightening does not convert stored values: backfill is
+work that must be written explicitly. Renames are add, backfill, remove, not a cosmetic Rust
+rename. Schema and row types land together; projections need their own decode types.
+
+The command defaults to `tsukuyomi`/`kaguya` and refuses namespace `kaguya` unless deliberately
+overridden with `TSUKUYOMI_MIGRATE_ALLOW_ANY=1`. Do not infer that every store has that default:
+`SurrealConfig::from_env`, used by the **older** `SurrealRunStore`, still defaults to
+`kaguya`/`kaguya`. The migration guard is specific to the migration path.
+
+There are currently two distinct storage implementations. The typed 4.x SDK path knows the
+migration tables. The driver-facing `SurrealRunStore` uses HTTP `/sql` and the older
+`tsukuyomi_run`/`tsukuyomi_conversation` pair, which those migrations do not define. It has
+not been replaced by a `RunStore` over `conversation`/`run`/`entry`. Its `load` also makes two
+reads, and its `save` has a transaction TODO: two statements in one HTTP body are **not** an
+atomic pair. The trait requires atomicity; that implementation does not yet meet it. The
+reference file store replaces one file by rename, which proves the pair shape for the
+boundary tests, not database concurrency or power-loss durability.
+
+The schema's one-way doors are deliberate: `SCHEMAFULL` rejects a bad write in the loop;
+closed state enums and record unions make additions migrations; permissions are currently
+`NONE` for non-root users, with a root runtime rather than scoped tenants. The schema and
+analyzers are per database. Those are constraints to implement against, not fields to loosen
+until a failing write goes away.
+
+Recall keeps knowledge and vectors separate. The schema has BM25 and a 1024-dimensional
+cosine vector index. `storage.md` documents why `rig-surrealdb` 0.47.2 is not a working
+solution against this 4.x server: its 3.3.5 client rejects the version, its bound-string
+filters do not filter, its search scans rather than using KNN, and its writer cannot supply
+our provenance fields. A 4.x query/`VectorStore` seam is the live option; no functioning
+hybrid recall implementation is claimed here.
+
+## The wires
+
+All native entry points meet the inbox and the same conversation/run ownership rule. They
+differ in what they owe the caller. A person in a chat place is not owed an answer to every
+message. An agent making `message/send`, an editor prompting a session, or an HTTP client
+asking for a completion is owed resolution. It cannot be left waiting because the judge
+chose silence. For A2A that means a `Message` reply or a real child-backed task, not a fake
+task state meaning “the bot might feel like talking later”.
+
+### A2A: messages for exchanges, tasks for children
+
+The 2026-12-08 A2A discussion, recorded in [a2a-native.md](a2a-native.md), withdrew the early
+**task = run** mapping. This specification keeps the replacement: a conversation exchange
+returns a `Message`; work that outlives that exchange gets a child and therefore a task.
+Needing a task is about lifecycle and a waiting caller, not about the model taking several
+calls to answer.
+
+| A2A concept | native meaning |
+| --- | --- |
+| `contextId` | `conversation.key` |
+| message | an entry, with message identity and caller once that migration exists |
+| `message/send` | an admitted turn carrying the deduped unread delta |
+| `Message` response | the exchange's answer |
+| `taskId` | a `child` row's id, never a `run` id |
+| task history | the child's brief and its conversation entries |
+| task artifact | the child's final answer, `child.result` |
+| task status/update | a projection of child lifecycle state |
+| `tasks/get` | read that child, subject to caller visibility |
+| `tasks/cancel` | stop that child and descendants; its run stops at a boundary |
+
+The first task lifecycle is `submitted → working → completed | failed | canceled`.
+The schema spells its states `starting`, `working`, `waiting`, `done`, `failed`, `stopped`;
+the protocol is a projection, not a schema rename. `waiting` must not be advertised as an
+implemented `input-required` flow while approvals and person-input handling are absent.
+
+The selected transport approach is the official Rust SDK, `a2a-server-lf` from
+`a2aproject/a2a-rs`, with its wire types, request handling, JSON-RPC/REST and SSE. It is a
+design selection, **not a dependency in the current manifests**; no executor or task-store
+implementation exists here yet. Our executor drives the persisted loop and our task-store
+view reads children. `rig-a2a`'s in-memory context/Agent wrapper is not a replacement for
+those boundaries. Native A2A must not grow a second authoritative task table beside `child`.
+
+The card is generated from runtime configuration: identity, version, interfaces, modes,
+skills, capabilities and security. The initial authentication design is a Bearer token and
+an allowlist, turning a caller into a principal. Preserve task ownership: a caller sees its
+tasks, an owner can see all. Principal/ownership storage is not yet modelled, so this is a
+requirement, not a security property the present schema enforces.
+
+Task streaming follows child state updates and the final artifact, with SSE and task
+subscription/re-attachment. One final artifact per child is enough for the first pass;
+chunk streaming/coalescing is deferred. An ordinary `Message` exchange does not become a
+task just to acquire a stream. Unsolicited speech later is an `Outbound` into a known
+conversation/place, not a continuation of an old A2A request or an A2A push notification.
+
+### `/v1`: the model's stream, not a transcript approximation
+
+The OpenAI-compatible surface is a requirement from 2026-12-10, not a listener already in
+the repository. Chat Completions and Responses are the first usable wire target. Retain the
+earlier draft's proposed route set: `GET /v1/models`, `POST /v1/chat/completions`,
+`POST /v1/responses`, and the session API: `POST /v1/sessions`,
+`POST /v1/sessions/<id>/prompt`, `GET /v1/sessions/<id>/stream`,
+`POST /v1/sessions/<id>/tool_result`, `DELETE /v1/sessions/<id>`. These are a target contract,
+not routes implemented here or a settled first-pass order for every session operation. The
+precise supported fields and Responses/session lifecycle still need a compatibility contract.
+“Compatible” must not silently mean every OpenAI endpoint exists.
+
+**Streaming is passthrough.** Reasoning deltas, text deltas and tool-call **argument
+fragments** go outward as the model produces them. The runtime may translate event envelopes
+for the chosen surface, but must not wait for a complete assistant message or a parsed tool
+argument object before emitting the corresponding deltas. Preserve call identity and order
+across fragments, and distinguish generation from actual tool execution. A terminal event
+and final usage/outcome must agree with the completed call; a partially emitted argument is
+not a tool that has run.
+
+This cannot be supplied by the present `Model::complete` alone, which returns one complete
+reply. The model/driver boundary needs a streaming path that can both emit deltas and settle
+the final assistant turn into Rig's run. Sending the finished `ModelReply` in artificially
+small pieces afterwards is not that path. Keepalives are a fallback for a quiet connection,
+not the streaming mechanism. Nor is a trace/work-feed line an acceptable replacement for a
+model argument fragment. This is the distinction from pots' coalesced transcript/work-feed
+path, not a requirement to expose unfiltered internal diagnostics or secrets.
+
+`prompt_cache_key` on Chat Completions, and a cache hint on Responses, must reach and be
+**honoured by the KV tier**. Forwarding a field and forgetting it is not implementation.
+The key selects/reuses eligible cached prompt state; it is not a conversation id, an
+idempotency key, or permission to share private context between principals. There is no KV
+tier implementation in this repository, and the Responses hint's spelling, isolation and
+invalidation rules are open. The spec does not pick a model backend by pretending the field
+alone creates caching.
+
+Client instructions ride **beside** the bot's own prompt, never replacing it. A client can
+supply instructions for its request; it cannot erase the runtime's identity, policy and
+context assembly by choosing a system/developer message or the Responses instructions
+field. Their exact assembly order needs to be documented when implemented, including resumed
+runs whose saved prompt must not be overwritten.
+
+There is **one turn per conversation**. A concurrent `/v1` turn is refused with **409 and
+`Retry-After`**, not queued, not merged into the active prompt, and not started as a second
+run. The busy check belongs to admission and must be backed by the same ownership rule as
+the database's in-flight-run constraint, not just a lock local to one HTTP handler. The
+retry interval and how the client selects/continues a conversation remain questions.
+
+The earlier draft also retains client-owned tools as a session requirement: stream the
+model's call to the client, wait for the client's result, and resume that same turn through
+`tool_result`. The completed call must be identifiable beside its argument deltas, without
+executing or announcing it twice. This is not an implemented pause/resume path in tsukuyomi.
+An unanswered tool batch cannot be checkpointed under the present core rule. How the
+session continuation persists outstanding client calls without violating that rule, and
+whether sessions use children or first-class conversation ownership, remain open.
+
+## Surfaces and tools
+
+The messenger idea is the useful part of a2a-serve to copy: each surface owns receiving
+candidate events, sending an outbound and editing a previous reference, plus a name and
+capabilities. It does not own the agent loop. The shared envelope needs a message dedupe id,
+caller identity, conversation/place, reply reference, text/files and interactions. Sender
+authorization precedes privileged preparation, including attachment downloads. Turn admission
+is the separate inbox/gating decision, not authorization to prepare an attachment. That order
+is a requirement; there is no native inbox or preparation hook in the code yet.
+
+Capabilities describe a surface's affordances: editing, buttons, threads, typing, maximum
+text, Markdown and streaming. An edit flag lets a renderer revise rather than post again; a
+maximum-text flag lets it split a reply; buttons let it render a question as a choice rather
+than pretending every platform has Discord components. They do not grant authority, bypass
+the gate, or turn a missing approval workflow into a supported one. Platform-specific layout
+stays in the adapter, not in the A2A protocol.
+
+Discord, Slack, Telegram, Teams, web and terminal are intended bot surfaces named in
+`crates/tsukuyomi/src/lib.rs` and the schema. None is
+implemented as a native tsukuyomi chat adapter yet, and this document does not choose their
+porting order. A thread is a plausible conversation key, not an already-settled rule for
+cross-surface continuity. `conversation.parent` allows related conversations; it does not
+by itself decide that a DM and a thread share one run.
+
+### ACP is currently a bridge
+
+An ACP client spawns `tsukuyomi-acp` and speaks JSON-RPC over stdio. The implemented methods
+are `initialize`, `session/new`, `session/load`, `session/prompt`, `session/cancel`, and
+outward session updates for text, thoughts and tool calls/results. The crate uses ACP's SDK
+types. Protocol frames alone go to stdout while serving.
+
+Today a session is a pots web place. A directory ending in `foo` derives room
+`tsukuyomi-foo`, place `web:#tsukuyomi-foo`, and session id `pots:web:#tsukuyomi-foo`.
+`--prefix` changes the prefix and `--room` pins a room. The id survives reconnection because
+it is derived, not allocated; directories with the same basename can collide. Load replays
+history, and subscription begins before sending the prompt so early frames are not missed.
+The bridge reconnects from the last SSE frame id and avoids showing a streamed answer twice
+when the same words arrive as a posted message.
+
+A local busy lock refuses a second prompt while the bridge follows one. Cancelling stops
+**following** the turn; it cannot cancel pots' turn through the current web-place API. The
+bot continues and its message can still land. The default 30-minute wait limit is a bridge
+setting, not the answer to the native A2A request-lifetime question. These limitations must
+not be carried over as if they were native cancellation semantics.
+
+No ACP auth methods, modes, client-supplied MCP toolset or client `terminal/*`/`fs/*` calls
+are used. Image/audio prompt blocks cannot be forwarded faithfully by this bridge. The
+`Sessions` interface is the intended seam to replace its pots-web implementation later;
+there is no native session implementation in the crate now. `check` also inspects the local
+tool socket, but the bridge's bot turn does not execute local tools just because that socket
+answers.
+
+### Toolhost, toolserver, codemode
+
+Tools live on the machine with the files and programs, outside the agent loop. The wire is
+protocol 1, newline-delimited JSON: `hello`/`welcome` or `bye`, numbered `call`/`result`,
+`event` for output before the result, and `cancel`. `welcome` can carry the host name and
+catalogue; `tool.list` is the fallback, and `tool.call` carries a name and JSON arguments.
+The shared wire definition is in `tsukuyomi-toolhost`, used by both ends rather than copied.
+
+The server supports a Unix socket with a token in `<socket>.token` (both mode 0600), and
+stdio suitable for `ssh <host> tsukuyomi-toolserver --stdio`; SSH is the authentication in
+that mode. A trusted connection carries cwd, bot and shell environment. Those are execution
+context, not a filesystem sandbox. The built-ins are `read`, `write`, `edit`, `grep`, `find`
+and `bash`, with pots-shaped arguments/results and documented differences: exact-only edit,
+no image resizing, glob walking rather than `fd`, and streamed shell output with truncation
+and a spill file. The server also serves pots' environment RPC, including files, readers,
+commands and polled watches, so it is usable independently of the rewrite.
+
+The server can execute calls concurrently; `SocketToolHost` serialises access to its
+connection and the current driver executes batches sequentially. Do not infer parallel
+agent tool batches from the server's concurrency. The current toolhost client discards
+`event` frames and returns only the completed result, so the server's shell-output stream
+does not yet reach the driver. Forwarding progress into a native surface needs another
+client/driver path. Host-call cancellation and socket
+hangup can stop running calls, but do not undo completed writes. Stdio EOF has a bounded
+finish/drain policy rather than immediately throwing accepted calls away.
+
+Host-local MCP child-process servers are implemented. Their tools join the greeting as
+`<server>.<tool>`; failed connections are reported and omitted, leaving the built-ins usable.
+HTTP MCP endpoints can be written in the config but are explicitly not connected yet. The
+agent-side merging of several host catalogues, host-name prefixes and collision policy is
+still design work, not a feature proved by one host greeting.
+
+Codemode is intended to let one JavaScript call orchestrate many tools through
+`tools.<name>(args)` and catalogue help, returning JSON and logs. Keep the earlier draft's
+**djs** direction (`earendil-works/djs`): the 2026-12-09 design calls for an embedded engine
+with snapshots as the script persistence story, not QuickJS or a pi-durable dependency. The
+current crate's module comment still proposes QuickJS; that is an older stub description,
+not an implemented engine or a reason to discard the later design.
+
+The sandbox must have no direct filesystem/network and needs time and memory limits; its
+only tools are the host's catalogue. Currently `CodeModeHost` advertises `codemode`, forwards
+ordinary tools, and returns `Unsupported` for a script. No engine dependency or executable
+sandbox exists. The engine's Rust integration, snapshot compatibility and persistence of
+pending host calls are not verified here; a snapshot must not silently replay a tool side
+effect. Durable script resumption, parallel calls and inherited tool authority remain
+requirements/questions, not established guarantees.
+
+## Configuration is part of the boundary
+
+Secrets come from configuration, never constants in the binary. The settings that exist
+today are not yet a complete bot-definition format:
+
+| setting | current source and qualification |
+| --- | --- |
+| SurrealDB server | `SURREAL_URL`, default `https://surreal.chi1.cappuchino.xyz` |
+| namespace/database | `SURREAL_NS` / `SURREAL_DB`; migrate defaults to `tsukuyomi`/`kaguya`, the old pair store still defaults to `kaguya`/`kaguya` |
+| database auth | `SURREALDB_AUTH` or `SURREAL_AUTH`; the HTTP path accepts Basic/Bearer forms, the typed root-sign-in path does not yet accept Bearer tokens |
+| toolserver settings | `--config`, or `$XDG_CONFIG_HOME/tsukuyomi/toolserver.toml` (falling back under `~/.config`), with host name, socket and host-local MCP definitions |
+| tool transport | `--socket` or `--stdio`; with `XDG_RUNTIME_DIR`, the server defaults to `tsukuyomi-tools.sock` there |
+| ACP bridge | `TSUKUYOMI_POTS_URL`, `TSUKUYOMI_POTS_TOKEN`, prefix/room/timeout and `TSUKUYOMI_TOOLS`, with corresponding flags |
+
+Socket defaults without a runtime directory are not uniform yet: the toolserver uses a
+process-named temporary socket while ACP can derive `/run/user/<uid>/tsukuyomi-tools.sock`.
+Configure a shared explicit path rather than assuming those fallbacks discover each other.
+A host's config belongs to the host; clients learn its name/tools from the greeting, not by
+reading its secrets or MCP file. Native bot identity, providers, listeners, allowlists and
+scheduler settings still need a runtime configuration contract. Nothing in the present CLI
+starts that bot: `migrate` applies schema, the hidden offline commands prove a run boundary,
+and `run` says it is not wired.
+
+## What deliberately waits
+
+The earlier draft's next implementation order is retained: cut the loop onto the typed
+`conversation`/`run`/`entry` store with a real database resumption proof, bring a real model
+provider across the `Model` seam, then expose Chat Completions/Responses with passthrough
+streaming. Native inbox/children/A2A and the session continuation path still need their own
+end-to-end proofs; this ordering does not make them optional. No model provider is chosen
+here, and the current complete-reply trait alone does not satisfy the streaming requirement.
+
+The first pass proves a persisted native agent and its basic exchanges; it does not reproduce
+every surrounding pots service at once. Minimal A2A get/cancel and one child result, an
+honest `/v1` stream and a real inbox/store path matter more than breadth of protocol flags.
+Missing foundations above are still required work; “not implemented” is not the same as
+“deliberately out of scope”.
+
+Approvals and `input-required` wait because a real version needs structured questions,
+owner-only answers, grants and a person-input surface. Advertising the state without that
+machinery would lie. A2A push notifications, webhooks, relays, Mesh/SLIM, contacts and
+outbound calls to other agents wait too: speaking into a known chat conversation already
+covers unsolicited replies. gRPC/protobuf, advanced task listing and artifact chunk
+coalescing are not necessary to prove the child-backed task mapping.
+
+Pairing/sign-in, per-listener policies, tenants, scoped row permissions, per-caller
+containers/workspaces and egress isolation are deferred. The initial deployment is one bot,
+one workspace and trusted credentials, not a public multi-tenant coding service. A token and
+allowlist are a narrow initial authentication design, not the eventual isolation story.
+
+A separate platform-event archive, cross-channel human identity, historical tool catalogues,
+versioned prompt records, audited compaction and embedded money/prices are not modelled in
+the first schema. `entry` says what was seen; `wake` says why a turn ran; `wake.raw` can retain
+a confusing trigger. Token accounting is recorded while moving prices belong in a lookup,
+not a permanent price column on every step. Porting every chat card/form, pots' management
+pages and its operational CLI wholesale is not asserted as first-pass work. There is no
+automatic pots data cutover in this spec. The 2026-12-10 scope decision makes pots #228 and
+#229 the final pots additions needed by Delta and the wire contract; new pots-only features
+are not a second track of this rewrite. Identity and service renames remain a separate plan.
+
+## Open questions
+
+These are questions, not defaults disguised as implementation. A later decision should
+answer one with its reasoning and date, and update the corresponding requirement above.
+
+* **Whose turn is a judge-admitted delta?** The speaker's, the bot's judgement, or a turn
+  with both kinds of provenance? Which caller identity does its `message/send` carry?
+* **Where does the unread cursor live, and when is it advanced?** How are arrival entries,
+  resumed checkpoints and the final transcript committed without duplicating or dropping
+  input? What scopes message-id dedupe across platforms and principals?
+* **How long may an agent request stay open before becoming a child-backed task?** Is the
+  task created immediately or after a bounded inline wait, and what justifies that bound?
+* **Is the outbound `Conv` a place or a session key?** If several places share a context,
+  which receives an unsolicited answer, and who may make that association?
+* **Does a mention bypass the gate or merely strengthen its evidence?** What happens in a
+  place the bot was not invited to or cannot write to?
+* **How is run ownership claimed and recovered?** How do queued wakes, `suspended` runs,
+  child stops and a process restart interact with `run.open`, without two consumers driving
+  one conversation or an abandoned run blocking it forever?
+* **What closes the side-effect/save gap?** Which tools need idempotency keys or a durable
+  call ledger, and how is an ambiguous tool outcome or outbound-send outcome reconciled?
+* **What is the exact `/v1` compatibility contract?** How is a conversation selected, which
+  fields/events are supported, what does `Retry-After` say, and what does a stream disconnect
+  cancel or leave running? Are resumable stream ids part of the first contract?
+* **How does streaming settle into the existing Rig boundary?** Which events are exposed,
+  how is final usage kept consistent, and what backpressure/reconnect policy avoids turning
+  deltas into another coalesced work feed?
+* **What KV implementation honours the cache hint?** What is the Responses hint called,
+  how are keys isolated, and what invalidates cached prompt state after instructions,
+  tools, model or context change?
+* **What is the instruction assembly order?** How are bot policy, client instructions,
+  unread context and resumed input represented without one replacing another?
+* **How are principals and task ownership stored?** The schema has platform people, not an
+  implemented A2A allowlist/owner relation; what is the migration and visibility rule?
+* **Which native adapter lands first, and where do native session/A2A/wire modules live?**
+  How is the ACP bridge replaced without keeping a second transcript or retaining basename
+  collisions as the permanent session identity?
+* **What is the retention/compaction contract?** Which payloads may expire, how is archived
+  history cited, and what event explains a summarised model context without renumbering the
+  authoritative arrival log?
+* **Should `span.links` accept tool-call records?** Its current type accepts only spans
+  while its comment suggests tool calls; is the type or the comment the intended design?
+* **How is djs embedded and versioned?** Is the Rust integration a pinned git dependency,
+  vendored crate or another boundary, and what snapshot/pending-call format survives an
+  engine upgrade? The design direction is chosen; those integration facts are not verified.
+* **Which model provider lands first?** Does it use an OpenAI-compatible upstream or
+  provider-specific Rig clients, and which implementation can preserve the required deltas?
+* **What are codemode's resource and recovery limits, and how are host catalogues merged?**
+  Which tool authority reaches a script, how are name collisions handled, and what survives
+  a sandbox or host disconnect?
+
+## What counts as evidence
+
+The current checkpoint proof is `crates/tsukuyomi-core/tests/boundary.rs` and
+`crates/tsukuyomi/tests/resume.rs`: an open batch cannot settle, and two separate processes
+resume a saved post-tool boundary with the counting tool executed once. That is not an
+arbitrary kill point test, a SurrealDB transaction test, or an end-to-end native bot test.
+`crates/tsukuyomi/tests/roundtrip.rs` checks schema/type round trips and drift against a scratch
+namespace when database credentials are supplied; without them it skips with a notice.
+`storage.md` records the live 4.0.1 migration and query-plan experiments. Toolserver and ACP
+tests exercise their own transports and mappings, not the absent native scheduler.
+
+Before the rewrite can replace pots, the evidence must extend across arrival/gating/dedupe,
+atomic transcript/checkpoint saves and restart recovery, child lifecycle/cancellation and
+caller visibility, plus real incremental `/v1` reasoning/text/argument streams and cache
+behaviour. A green offline loop is the foundation. It is not the whole system, which is why
+this document keeps the missing pieces visible.
