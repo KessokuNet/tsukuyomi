@@ -66,7 +66,9 @@ tokio = { version = "1.48", features = ["macros", "rt-multi-thread", "io-util", 
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # An answer's `messageId`: time-ordered, so a log of answers sorts the way they were made.
-uuid = { version = "1", features = ["v7"] }
+# An id the runtime mints is a ULID: 26 characters of Crockford base32, time-ordered,
+# so a log sorts the way it was made and the id reads as a record id.
+ulid = "1.2"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

@@ -63,3 +63,34 @@ pub mod schema;
 pub mod wakes;
 pub mod wire;
 pub mod wiring;
+
+/// An id the runtime mints: a message's, a send's, a wake's, a child's task.
+///
+/// A ULID — 26 characters of Crockford base32, the time first — so answers and
+/// entries sort the way they were made. It stays a [`ulid::Ulid`] until
+/// something outside needs a string: the A2A `messageId`, a log line, a URL. In
+/// the store it is a record's **key**, never a text column beside the row, which
+/// is the shape SurrealDB's own `ulid()` and `RecordIdKey::ulid()` produce.
+pub fn id() -> ulid::Ulid {
+    ulid::Ulid::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A UUID would be 36 characters with hyphens; an id that is not 26 of
+    /// Crockford base32 is not the thing the schema, the wire and the logs are
+    /// written against.
+    #[test]
+    fn an_id_is_a_ulid() {
+        let one = id().to_string();
+        assert_eq!(one.len(), 26, "{one}");
+        assert!(
+            one.chars()
+                .all(|c| "0123456789ABCDEFGHJKMNPQRSTVWXYZ".contains(c)),
+            "{one} is not Crockford base32"
+        );
+        assert_ne!(one, id().to_string());
+    }
+}

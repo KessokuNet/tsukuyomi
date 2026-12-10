@@ -268,6 +268,12 @@ to step. Traversable many-to-many relationships are edges. Denormalised fields s
 `step.conversation` and `tool_call.run` exist for indexed exports, not as alternative parents.
 `conversation.entry_count` is a maintained summary; the transcript is the entries.
 
+An id the runtime mints for someone outside the store — a message, a send, a wake, a `child`'s
+task — is a ULID: 26 characters of Crockford base32, time first, minted by `tsukuyomi::id`.
+In the store it is the record's **key**, never a text column beside the row; where nothing needs
+the id before the write, the store mints it with `ulid()`. SurrealDB 4.0.2 has no separate
+`ulid` field type: `rand::ulid()` and `RecordIdKey::ulid()` produce this same string key.
+
 The unique index on computed `run.open` enforces one `in_flight` run per conversation:
 `open` is the conversation in that state and `NONE` otherwise. It does not yet make a
 scheduler or define how a persisted `suspended` run is claimed. A unique optional

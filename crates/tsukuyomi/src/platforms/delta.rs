@@ -161,7 +161,7 @@ fn agent_message(message_id: &str, text: &str) -> Value {
 
 /// A fresh id for a message this agent writes.
 fn message_id() -> String {
-    uuid::Uuid::now_v7().to_string()
+    crate::id().to_string()
 }
 
 /// What a turn is owed: the message's id, what it says, and who said it.

@@ -422,7 +422,7 @@ async fn serve<T: Turns>(turns: Arc<T>, context: ContextId, mut queue: mpsc::Rec
 
         let reply: Reply = match turns.turn(&context, &arrivals).await {
             Ok(text) => Ok(Arc::new(Answer {
-                message_id: uuid::Uuid::now_v7().to_string(),
+                message_id: crate::id().to_string(),
                 text,
             })),
             Err(error) => {

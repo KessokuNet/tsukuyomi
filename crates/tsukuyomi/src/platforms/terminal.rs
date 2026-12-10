@@ -38,7 +38,7 @@ impl Platform for Terminal {
             return Err(format!("the terminal has only `terminal:{}`", self.user).into());
         }
         println!("{to}> {text}");
-        Ok(format!("{to}/{}", uuid::Uuid::now_v7()))
+        Ok(format!("{to}/{}", crate::id()))
     }
 
     async fn run(&self, wire: Arc<Wire>, mut stop: Stop) -> Result<(), Error> {

@@ -44,7 +44,7 @@ surrealdb.workspace = true
 surrealkit.workspace = true
 toml.workspace = true
 tokio = { workspace = true, features = ["io-std", "signal", "process"] }
-uuid.workspace = true
+ulid.workspace = true
 
 [dev-dependencies]
 reqwest.workspace = true

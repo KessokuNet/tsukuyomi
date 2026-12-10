@@ -60,6 +60,13 @@ Six, and each one changes what counts as "needed".
    it, embeds the text outside this process, and writes the `embedding` row. The
    job survives a worker restart, and a failed embed comes back rather than being
    lost. Recall reads SurrealDB's own indexes.
+7. **Ids are ULIDs.** Every id the runtime mints — a message's, a send's, a wake's,
+   a child's task — is 26 characters of Crockford base32, the time first, from one
+   place (`tsukuyomi::id`, which returns a `ulid::Ulid` and becomes a string only
+   at the wire). In the store the ULID is the record's **key**, never a text column
+   beside the row; the store mints it with `ulid()` when nothing needs it before
+   the write. SurrealDB 4.0.2 has no separate `ulid` field type — its `rand::ulid()`
+   and `RecordIdKey::ulid()` are this same 26-character string key.
 
 And one working rule, in `AGENTS.md`: one cargo job at a time, through pueue.
 
