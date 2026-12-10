@@ -17,7 +17,7 @@ pub mod error;
 pub mod protocol;
 pub mod socket;
 
-pub use client::{Connection, Hello, Welcome};
+pub use client::{Connection, Hello, Welcome, default_socket};
 pub use error::{Error, Result};
 pub use protocol::{Frame, PROTOCOL, WireError};
 pub use socket::{Methods, SocketToolHost};

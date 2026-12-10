@@ -225,3 +225,119 @@ async fn a_catalog_in_the_greeting_is_used_without_asking_for_it() {
     server.await.expect("the server ends");
     let _ = std::fs::remove_file(&socket);
 }
+
+/// Greet on `stream` with the catalog in the greeting, and hand back its halves.
+async fn greet(
+    stream: UnixStream,
+) -> (
+    tokio::io::Lines<BufReader<tokio::net::unix::OwnedReadHalf>>,
+    tokio::net::unix::OwnedWriteHalf,
+) {
+    let (read, mut write) = stream.into_split();
+    let mut lines = BufReader::new(read).lines();
+    lines.next_line().await.expect("a read").expect("a hello");
+    let welcome = serde_json::json!({
+        "type": "welcome", "protocol": 1, "uid": 700, "pots": "0.0.0-test",
+        "tools": [{ "name": "echo", "description": "", "parameters": {} }],
+    });
+    write
+        .write_all(format!("{welcome}\n").as_bytes())
+        .await
+        .expect("a write");
+    (lines, write)
+}
+
+/// The answer to `call`: what its arguments said.
+fn echo(call: &serde_json::Value) -> String {
+    let answer = serde_json::json!({
+        "type": "result", "id": call["id"], "ok": true,
+        "value": { "said": call["args"]["arguments"]["text"] },
+    });
+    format!("{answer}\n")
+}
+
+#[tokio::test]
+async fn calls_cross_on_one_connection_and_each_gets_its_own_answer() {
+    let socket = a_socket_path("crossing.sock");
+    let _ = std::fs::remove_file(&socket);
+    let listener = UnixListener::bind(&socket).expect("a socket");
+    // The host holds the first call until the second has come, then answers the second first:
+    // a client that waited for one answer before sending the next call would never get either.
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("a connection");
+        let (mut lines, mut write) = greet(stream).await;
+        let mut calls = Vec::new();
+        for _ in 0..2 {
+            let line = lines.next_line().await.expect("a read").expect("a call");
+            calls.push(serde_json::from_str::<serde_json::Value>(&line).expect("json"));
+        }
+        for call in calls.iter().rev() {
+            write
+                .write_all(echo(call).as_bytes())
+                .await
+                .expect("a write");
+        }
+        while lines.next_line().await.expect("a read").is_some() {}
+    });
+
+    let host = SocketToolHost::connect(&socket, Hello::default())
+        .await
+        .expect("the host connects");
+    let (first, second) = (
+        serde_json::json!({ "text": "first" }),
+        serde_json::json!({ "text": "second" }),
+    );
+    let (slow, fast) = tokio::time::timeout(TIMEOUT, async {
+        tokio::join!(host.execute("echo", &first), host.execute("echo", &second))
+    })
+    .await
+    .expect("both calls are answered while the other waits");
+    assert_eq!(slow.expect("the first")["said"], "first");
+    assert_eq!(fast.expect("the second")["said"], "second");
+
+    drop(host);
+    server.await.expect("the server ends");
+    let _ = std::fs::remove_file(&socket);
+}
+
+#[tokio::test]
+async fn a_host_that_went_away_is_connected_again_for_the_next_call() {
+    let socket = a_socket_path("again.sock");
+    let _ = std::fs::remove_file(&socket);
+    let listener = UnixListener::bind(&socket).expect("a socket");
+    let server = tokio::spawn(async move {
+        // The first connection hangs up on the first call, as a host that restarts does.
+        let (stream, _) = listener.accept().await.expect("a connection");
+        let (mut lines, write) = greet(stream).await;
+        lines.next_line().await.expect("a read").expect("a call");
+        drop((lines, write));
+        // The second answers.
+        let (stream, _) = listener.accept().await.expect("a second connection");
+        let (mut lines, mut write) = greet(stream).await;
+        while let Some(line) = lines.next_line().await.expect("a read") {
+            let call: serde_json::Value = serde_json::from_str(&line).expect("json");
+            write
+                .write_all(echo(&call).as_bytes())
+                .await
+                .expect("a write");
+        }
+    });
+
+    let host = SocketToolHost::connect(&socket, Hello::default())
+        .await
+        .expect("the host connects");
+    let lost = host
+        .execute("echo", &serde_json::json!({ "text": "lost" }))
+        .await
+        .expect_err("the call in flight when the host left fails, and is not sent again");
+    assert!(lost.to_string().contains("closed"), "{lost}");
+    let after = host
+        .execute("echo", &serde_json::json!({ "text": "after" }))
+        .await
+        .expect("the next call reaches the host that came back");
+    assert_eq!(after["said"], "after");
+
+    drop(host);
+    server.await.expect("the server ends");
+    let _ = std::fs::remove_file(&socket);
+}

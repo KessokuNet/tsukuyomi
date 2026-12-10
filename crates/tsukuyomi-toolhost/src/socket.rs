@@ -24,6 +24,8 @@
 //! ← {"type":"result","id":2,"ok":true,"value":{"stdout":"…"}}
 //! ```
 
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -59,29 +61,43 @@ impl Default for Methods {
 }
 
 /// A tool host reached over its socket.
+///
+/// Every turn of every context shares it, and none waits for another's call: the connection
+/// carries them all at once. When the connection ends — the host restarted, say — the calls
+/// in flight fail, and the next call opens a new connection; a call is never sent twice,
+/// because a `bash` that ran once must not run again.
 pub struct SocketToolHost {
-    connection: Mutex<Connection>,
+    connection: Mutex<Arc<Connection>>,
+    /// Where to connect again, when the host was reached by [`SocketToolHost::connect`].
+    again: Option<(PathBuf, Hello)>,
     methods: Methods,
     call_timeout: Duration,
-    /// The definitions the host gave, asked for once: a run advertises the same tools for
-    /// every turn it takes.
+    /// The definitions the host gave, asked for once per connection: a run advertises the
+    /// same tools for every turn it takes.
     definitions: Mutex<Option<Vec<ToolDef>>>,
 }
 
 impl SocketToolHost {
-    /// A host on an open connection.
+    /// A host on an open connection, which is not opened again once it ends.
     pub fn new(connection: Connection) -> Self {
         Self {
-            connection: Mutex::new(connection),
+            connection: Mutex::new(Arc::new(connection)),
+            again: None,
             methods: Methods::default(),
             call_timeout: DEFAULT_CALL_TIMEOUT,
             definitions: Mutex::new(None),
         }
     }
 
-    /// Connect to the socket at `socket` and greet it; see [`Connection::connect`].
-    pub async fn connect(socket: impl AsRef<std::path::Path>, hello: Hello) -> Result<Self, Error> {
-        Ok(Self::new(Connection::connect(socket, hello).await?))
+    /// Connect to the socket at `socket` and greet it; see [`Connection::connect`]. The
+    /// connection is opened again, the same way, when it ends.
+    pub async fn connect(socket: impl AsRef<Path>, hello: Hello) -> Result<Self, Error> {
+        let socket = socket.as_ref().to_path_buf();
+        let connection = Connection::connect(&socket, hello.clone()).await?;
+        Ok(Self {
+            again: Some((socket, hello)),
+            ..Self::new(connection)
+        })
     }
 
     /// Use other method names than [`Methods::default`].
@@ -95,23 +111,38 @@ impl SocketToolHost {
         self.call_timeout = timeout;
         self
     }
+
+    /// The live connection: the one there is, or a new one when it has ended and the host
+    /// can be reached again. The lock is held only while connecting, never during a call.
+    async fn connection(&self) -> CoreResult<Arc<Connection>> {
+        let mut current = self.connection.lock().await;
+        if current.ended()
+            && let Some((socket, hello)) = &self.again
+        {
+            let fresh = Connection::connect(socket, hello.clone())
+                .await
+                .map_err(tool_host_error)?;
+            *current = Arc::new(fresh);
+            // A host that came back may serve other tools than the one that left.
+            *self.definitions.lock().await = None;
+        }
+        Ok(Arc::clone(&current))
+    }
 }
 
 #[async_trait]
 impl ToolHost for SocketToolHost {
     async fn definitions(&self) -> CoreResult<Vec<ToolDef>> {
+        let connection = self.connection().await?;
         let mut cached = self.definitions.lock().await;
         if let Some(definitions) = cached.as_ref() {
             return Ok(definitions.clone());
         }
         // A host that greeted with its catalog has answered already; `tool.list` is for the
         // ones that greet with pots' frames alone.
-        let greeted = self.connection.lock().await.welcome().tools.clone();
+        let greeted = connection.welcome().tools.clone();
         let definitions = if greeted.is_empty() {
-            let value = self
-                .connection
-                .lock()
-                .await
+            let value = connection
                 .call(&self.methods.list, None, self.call_timeout)
                 .await
                 .map_err(tool_host_error)?;
@@ -133,9 +164,8 @@ impl ToolHost for SocketToolHost {
         arguments: &serde_json::Value,
     ) -> CoreResult<serde_json::Value> {
         let args = serde_json::json!({ "name": name, "arguments": arguments });
-        self.connection
-            .lock()
-            .await
+        self.connection()
+            .await?
             .call(&self.methods.call, Some(args), self.call_timeout)
             .await
             .map_err(tool_host_error)

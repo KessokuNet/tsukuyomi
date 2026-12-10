@@ -20,38 +20,13 @@
 //! name and its tools; the token is read from `<socket>.token` by the client, and is never
 //! a flag, an environment variable or a constant here.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use stable_eyre::eyre::{Context, Result};
 use tsukuyomi_core::{ToolDef, ToolHost};
 use tsukuyomi_toolhost::{Connection, Hello, SocketToolHost};
 
-/// The socket a tool server listens on without being told: the user's runtime directory,
-/// beside pots' own sockets.
-pub fn default_socket() -> PathBuf {
-    if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
-        return PathBuf::from(runtime).join("tsukuyomi-tools.sock");
-    }
-    match runtime_directory() {
-        Some(runtime) => runtime.join("tsukuyomi-tools.sock"),
-        None => PathBuf::from("/tmp/tsukuyomi-tools.sock"),
-    }
-}
-
-/// `/run/user/<uid>`, for a process started without the session's environment (an
-/// `ssh host command`, a unit that did not import it): the directory is the one the user's
-/// uid names, not a guess.
-#[cfg(unix)]
-fn runtime_directory() -> Option<PathBuf> {
-    use std::os::unix::fs::MetadataExt;
-    let uid = std::fs::metadata("/proc/self").ok()?.uid();
-    Some(PathBuf::from(format!("/run/user/{uid}")))
-}
-
-#[cfg(not(unix))]
-fn runtime_directory() -> Option<PathBuf> {
-    None
-}
+pub use tsukuyomi_toolhost::default_socket;
 
 /// A tool host for a session in `cwd`, as the loop will take it.
 pub async fn connect(
@@ -137,7 +112,10 @@ mod tests {
         let hello = hello(Path::new("/srv/work/app"), Some("kaguya"));
         assert_eq!(hello.bot.as_deref(), Some("kaguya"));
         assert_eq!(hello.cwd.as_deref(), Some("/srv/work/app"));
-        assert!(hello.token.is_none(), "the token comes from the socket, not a caller");
+        assert!(
+            hello.token.is_none(),
+            "the token comes from the socket, not a caller"
+        );
     }
 
     #[test]

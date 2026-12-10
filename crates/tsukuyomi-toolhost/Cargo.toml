@@ -1,6 +1,6 @@
 [package]
 name = "tsukuyomi-toolhost"
-description = "The client for tsukuyomi's tool-host socket: NDJSON frames, JSON tool definitions, one call at a time."
+description = "The client for tsukuyomi's tool-host socket: NDJSON frames, JSON tool definitions, many calls at once on one connection."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,7 +13,7 @@ async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["io-util", "net", "sync", "fs"] }
+tokio = { workspace = true, features = ["io-util", "net", "sync", "fs", "rt", "time"] }
 
 [lints]
 workspace = true

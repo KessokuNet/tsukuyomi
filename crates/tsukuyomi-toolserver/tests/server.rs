@@ -66,7 +66,7 @@ async fn a_socket_greets_names_its_host_and_reads_a_file() {
     std::fs::write(&file, "the first line\nthe second line\n").expect("a file");
 
     let server = serve(&socket, "test-host").await;
-    let mut connection = Connection::connect(
+    let connection = Connection::connect(
         &socket,
         Hello {
             cwd: Some(directory.display().to_string()),
