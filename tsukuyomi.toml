@@ -1,0 +1,20 @@
+# Everything here is public: this file is committed.
+#
+# Secrets are not configuration and do not live here — the SurrealDB credential is
+# `SURREALDB_AUTH` (or `SURREAL_AUTH`) in the environment, and only there. A real environment
+# variable also wins over every value below, so a deployment overrides this file by exporting
+# what it needs rather than by editing it.
+#
+# The values are `docker-compose.yml`'s stack. A key this file does not know is an error
+# rather than a silent no-op, so a typo says so on the next command.
+
+[store]
+url = "http://127.0.0.1:8000"
+# The schema's home. Not `kaguya`, which is the pair store pots still runs on.
+namespace = "tsukuyomi"
+database = "kaguya"
+
+[bus]
+# JetStream's client port. Nothing reads this yet: the runtime delivers in-process
+# (docs/spec.md, "The store is the truth, the bus is the doorbell").
+url = "nats://127.0.0.1:4222"

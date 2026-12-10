@@ -18,6 +18,8 @@ use tsukuyomi_core::{RunStore, ToolHost};
 use tsukuyomi_store::SurrealRunStore;
 use tsukuyomi_toolhost::{Hello, SocketToolHost};
 
+use crate::config::Config;
+
 /// A turn's parts, less the model.
 pub struct Parts {
     /// Where runs in flight and conversations are kept.
@@ -27,14 +29,22 @@ pub struct Parts {
 }
 
 impl Parts {
-    /// Open the store from its environment and greet the tool host at `socket`.
+    /// Open the store from `config` and greet the tool host at `socket`.
     ///
-    /// The store needs `SURREALDB_AUTH` (see
-    /// [`SurrealConfig::from_env`](tsukuyomi_store::SurrealConfig::from_env)); the tool host
-    /// needs the socket pots serves and the token beside it.
-    pub async fn open(socket: impl AsRef<Path>, bot: &str) -> stable_eyre::Result<Self> {
-        let store = SurrealRunStore::from_env()
-            .context("the run store cannot be opened from the environment")?;
+    /// The store's address is resolved by [`Config::store`] — environment, then
+    /// `tsukuyomi.toml`, then the default — so the runtime and `migrate` cannot disagree
+    /// about which database they mean; the tool host needs the socket pots serves and the
+    /// token beside it.
+    pub async fn open(
+        socket: impl AsRef<Path>,
+        bot: &str,
+        config: &Config,
+    ) -> stable_eyre::Result<Self> {
+        let store = SurrealRunStore::new(
+            config
+                .store()
+                .context("the store's address cannot be resolved")?,
+        );
         let socket = socket.as_ref();
         let connection = SocketToolHost::connect(
             socket,

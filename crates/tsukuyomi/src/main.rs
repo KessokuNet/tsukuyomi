@@ -19,8 +19,8 @@
 
 use std::path::PathBuf;
 
-use stable_eyre::eyre::bail;
 use clap::{Parser, Subcommand};
+use stable_eyre::eyre::{Context, bail};
 
 /// The command line, and the help.
 #[derive(Debug, Parser)]
@@ -31,8 +31,11 @@ use clap::{Parser, Subcommand};
     after_help = "\
 migrate applies `database/schema/*.surql` (baked into this binary) with SurrealKit: every
 file whose content changed since it was applied is re-applied, and an unchanged one is skipped.
-It reads SURREAL_URL, SURREAL_NS, SURREAL_DB and SURREALDB_AUTH (see tsukuyomi-store), and
-creates the namespace and database if they are not there. What changed is logged on stderr.
+Where the store is comes from `tsukuyomi.toml` (see `crates/tsukuyomi/src/config.rs`) and the
+environment, in that order of increasing precedence; the credential is only ever an environment
+variable. It creates the namespace and database if they are not there, and logs what changed on
+stderr. A `.env` beside the checkout is read first — copy `.env.example` — and a variable
+already in the environment wins over it, so the file only saves the developer an export.
 
 Nothing is wired to a chat surface yet: `crates/tsukuyomi` has the channels, wakes and children
 modules as stubs, and the loop (`tsukuyomi-core`) is complete and tested. See README.md for what
@@ -85,8 +88,12 @@ enum Command {
 async fn main() -> stable_eyre::Result<()> {
     stable_eyre::install()?;
     log();
+    // Before the parse: `clap` reads some arguments from the environment, and the store reads
+    // its own later, so one read here covers both.
+    tsukuyomi::env::load().context("the .env beside the checkout cannot be read")?;
+    let config = tsukuyomi::config::Config::load().context("the configuration")?;
     match Arguments::parse().command {
-        Command::Migrate { dry_run } => tsukuyomi::schema::run(dry_run).await,
+        Command::Migrate { dry_run } => tsukuyomi::schema::run(dry_run, &config).await,
         Command::Run => bail!(
             "no channel is wired yet: `crates/tsukuyomi` has channels, wakes and children as stubs, \
              and the loop is driven from a test until they exist"

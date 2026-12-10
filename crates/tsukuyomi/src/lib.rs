@@ -12,28 +12,39 @@
 //! What it owns is the assembly ([`wiring`]) and the things that have no meaning without a
 //! running bot:
 //!
-//! * **channels** — one connection per chat surface (Discord, Slack, Telegram, Teams, the
-//!   web page, the terminal), each turning a platform's messages into events with an
-//!   address, and back;
+//! * **channels** — the shard: one task per context, so each chat's arrivals queue there and
+//!   run their turns without holding up another chat. The messenger that feeds a context (a
+//!   Discord, Slack, Telegram or Teams connection, the web page, the terminal) is not
+//!   written yet;
 //! * **wakes** — the queue of what to do next: a message that mentions the bot, a timer, a
-//!   child finishing, a wake from the bus. One turn at a time, in order, and a turn that
-//!   finds a run in flight resumes it rather than starting another;
+//!   child finishing, a wake from the bus. One turn at a time per conversation, in arrival
+//!   order, and a turn that finds a run in flight resumes it rather than starting another;
 //! * **children** — the same agent, started with a brief, working in the background, with
 //!   a cap on how many at once, and their results coming back as wakes.
+//! * **env** — the `.env` a developer keeps beside the checkout, read before anything reads a
+//!   variable: the credential of `docker-compose.yml` without an `export` first.
+//! * **config** — everything that is not a secret, in `tsukuyomi.toml`: the environment wins
+//!   over the file and the file over the default, and the credential never appears in it.
 //!
 //! # Status
 //!
-//! [`channels`], [`wakes`] and [`children`] are stubs: each says what it will hold and why
-//! the shape is worth having, and none of them runs. What does run is [`wiring`] (the parts,
-//! assembled), [`offline`] (a deterministic model and tool that prove the loop across a
-//! process boundary — see `tests/resume.rs`), and the `tsukuyomi` binary with its usage
-//! text.
+//! [`channels`] runs: the hub, one task per context, one turn at a time inside it, and the
+//! arrivals that waited handed over as one batch. Its tests are the shard's proof, and they
+//! need no database, no network and no model. What a turn *does* is [`channels::Turns`], so
+//! the messenger, the gate and the loop are the next pieces.
+//!
+//! [`wakes`] and [`children`] are stubs: each says what it will hold and why the shape is
+//! worth having, and neither runs. What does run is [`wiring`] (the parts, assembled),
+//! [`offline`] (a deterministic model and tool that prove the loop across a process
+//! boundary — see `tests/resume.rs`), and the `tsukuyomi` binary with its usage text.
 
 #![forbid(unsafe_code)]
 
 pub mod channels;
 pub mod children;
-pub mod schema;
+pub mod config;
+pub mod env;
 pub mod offline;
+pub mod schema;
 pub mod wakes;
 pub mod wiring;

@@ -41,6 +41,10 @@ use tsukuyomi_core::{Checkpoint, Error, Result, RunStore, Stored, TurnState};
 
 pub use typed::TypedStore;
 
+/// Where a store is when nothing says otherwise: the deployment's server. A checkout
+/// points elsewhere in `tsukuyomi.toml`; the environment still wins over both.
+pub const DEFAULT_URL: &str = "https://surreal.chi1.cappuchino.xyz";
+
 /// The table a run in flight lives in.
 pub const RUN_TABLE: &str = "tsukuyomi_run";
 /// The table a conversation lives in.
@@ -122,8 +126,7 @@ impl SurrealConfig {
                 Error::Store("no SURREALDB_AUTH (or SURREAL_AUTH) in the environment".to_string())
             })?;
         Ok(Self {
-            url: get("SURREAL_URL")
-                .unwrap_or_else(|| "https://surreal.chi1.cappuchino.xyz".to_string()),
+            url: get("SURREAL_URL").unwrap_or_else(|| DEFAULT_URL.to_string()),
             namespace: get("SURREAL_NS").unwrap_or_else(|| "kaguya".to_string()),
             database: get("SURREAL_DB").unwrap_or_else(|| "kaguya".to_string()),
             auth: Auth::from_secret(&auth),

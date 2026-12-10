@@ -21,9 +21,12 @@ SURREALDB_AUTH=… tsukuyomi migrate            # apply what changed
 SURREALDB_AUTH=… tsukuyomi migrate --dry-run  # say what would change, write nothing
 ```
 
-`SURREAL_URL`, `SURREALDB_AUTH` (or `SURREAL_AUTH`) and the namespace and database come from
-the same `SurrealConfig` the store reads, and the command **defaults to `tsukuyomi`/`kaguya`
-and refuses namespace `kaguya`** — the bot's own store, whose `person`, `place`, `memory` and
+The namespace and database come from `tsukuyomi.toml` (`[store]`), with `SURREAL_URL`,
+`SURREAL_NS` and `SURREAL_DB` winning over it and the built-in default last — one order, in
+`crates/tsukuyomi/src/config.rs`. The credential is not in that file at all: it is
+`SURREALDB_AUTH` (or `SURREAL_AUTH`), because the file is committed and a secret in it would be
+a secret published. The command **defaults to `tsukuyomi`/`kaguya` and refuses namespace
+`kaguya`** — the bot's own store, whose `person`, `place`, `memory` and
 `artifact` are different tables with the same names. That refusal is not theoretical: during
 this work a `migrate` with the old default (`kaguya`/`kaguya`, inherited from the pair store)
 applied `0001_base` into the bot's database before the guard existed. It was removed the same
@@ -516,6 +519,10 @@ Schemaful is a bet that the code's shapes are worth enforcing. What it costs, ho
   `prompt` row.
 * **Compaction.** A summarised conversation currently looks like entries disappearing and
   `seq` renumbering; there is no `compaction` row saying it happened.
+* **Outbound delivery.** Nothing records an answer on its way out. A queue cannot stand in for
+  it either: a platform send is a side effect that has to be retried, deduped and reconciled
+  after a crash, which wants a row (`send_id`, state, attempts, platform reference, the error)
+  and a relay per messenger. The answer path needs that table before it needs anything else.
 * **Money.** Tokens are recorded; prices move, so a price belongs in a lookup joined at query
   time, never in `step`.
 * **Session-per-client surfaces.** An ACP channel — an editor driving the agent, one session

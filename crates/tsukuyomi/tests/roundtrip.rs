@@ -9,7 +9,8 @@
 //!
 //! It needs a server and a credential, so it is skipped when `SURREALDB_AUTH` (or
 //! `SURREAL_AUTH`) is not set — loudly, with the line below, so a green run does not quietly
-//! mean "did not check".
+//! mean "did not check". A `.env` beside the checkout is read first (see `.env.example`), so
+//! the compose stack is `cp .env.example .env` and nothing else.
 //!
 //! ```sh
 //! export SURREALDB_AUTH=$(ksecret get service pi key surrealdb-root-basic)
@@ -24,12 +25,11 @@
 
 use surrealdb::types::{Datetime, Object, RecordId, RecordIdKey, SurrealValue, ToSql, Value};
 use tsukuyomi::schema;
-use tsukuyomi_store::SurrealConfig;
 use tsukuyomi_store::model::{
     About, Artifact, Carried, Child, ChildOutcome, ChildState, Cited, Conversation,
     ConversationKind, Embedding, Entry, EntryRole, Memory, MemoryKind, Person, Place, PlaceKind,
-    Routine, RoutineRun, RoutineRunResult, Run, RunState, Span, SpanStatus,
-    Spawned, Step, Timer, TimerSetBy, TimerState, ToolCall, Trace, Wake, WakeReason, WakeState,
+    Routine, RoutineRun, RoutineRunResult, Run, RunState, Span, SpanStatus, Spawned, Step, Timer,
+    TimerSetBy, TimerState, ToolCall, Trace, Wake, WakeReason, WakeState,
 };
 use tsukuyomi_store::typed::{self, TypedStore};
 
@@ -64,6 +64,9 @@ fn now() -> Datetime {
 
 #[tokio::test]
 async fn every_table_round_trips_through_its_type() {
+    // The same `.env` the binary reads, so `cp .env.example .env` is enough to point this test
+    // at the local stack; an exported variable still wins over it.
+    tsukuyomi::env::load().expect("the .env, when there is one, is readable");
     let Ok(secret) = std::env::var("SURREALDB_AUTH").or_else(|_| std::env::var("SURREAL_AUTH"))
     else {
         println!(
@@ -73,7 +76,10 @@ async fn every_table_round_trips_through_its_type() {
         return;
     };
 
-    let mut config = SurrealConfig::from_env().expect("a configuration");
+    // The same resolution the binary uses: `tsukuyomi.toml`, with the environment on top.
+    let file =
+        tsukuyomi::config::Config::load().expect("the configuration file, when there is one");
+    let mut config = file.store().expect("a store configuration");
     config.namespace = scratch_namespace();
     config.database = "kaguya".to_string();
     config.auth = tsukuyomi_store::Auth::from_secret(&secret);
@@ -158,7 +164,12 @@ async fn every_table_round_trips_through_its_type() {
         RecordIdKey::String("discord:#1472633405316268043".to_string()),
         "an explicit id is kept"
     );
-    let conversation = read_back(&store, conversation.id.clone().expect("an id"), conversation).await;
+    let conversation = read_back(
+        &store,
+        conversation.id.clone().expect("an id"),
+        conversation,
+    )
+    .await;
 
     let run = store
         .create(
@@ -187,7 +198,8 @@ async fn every_table_round_trips_through_its_type() {
         .await
         .expect("a run");
     assert_eq!(
-        run.open, Some(conversation.id.clone().unwrap()),
+        run.open,
+        Some(conversation.id.clone().unwrap()),
         "the database computed `open` from the state"
     );
     let run = read_back(&store, run.id.clone().expect("an id"), run).await;
@@ -264,10 +276,7 @@ async fn every_table_round_trips_through_its_type() {
                 seq: 0,
                 role: EntryRole::User,
                 text: Some("please check the laundry for tomorrow".to_string()),
-                content: vec![object(&[(
-                    "type",
-                    Value::from_t("text".to_string()),
-                )])],
+                content: vec![object(&[("type", Value::from_t("text".to_string()))])],
                 extra: None,
                 at: now(),
             },
@@ -292,16 +301,18 @@ async fn every_table_round_trips_through_its_type() {
                     ("id", Value::from_t("call_1".to_string())),
                     ("name", Value::from_t("laundry_forecast".to_string())),
                 ])],
-                extra: Some(object(&[(
-                    "stop",
-                    Value::from_t("tool_use".to_string()),
-                )])),
+                extra: Some(object(&[("stop", Value::from_t("tool_use".to_string()))])),
                 at: now(),
             },
         )
         .await
         .expect("an assistant entry");
-    let _assistant = read_back(&store, assistant_row.id.clone().expect("an id"), assistant_row).await;
+    let _assistant = read_back(
+        &store,
+        assistant_row.id.clone().expect("an id"),
+        assistant_row,
+    )
+    .await;
 
     let call = store
         .create(
@@ -340,7 +351,10 @@ async fn every_table_round_trips_through_its_type() {
                 place: place.id.clone(),
                 person: person.id.clone(),
                 text: "new message from Cappy".to_string(),
-                raw: Some(object(&[("platform", Value::from_t("discord".to_string()))])),
+                raw: Some(object(&[(
+                    "platform",
+                    Value::from_t("discord".to_string()),
+                )])),
                 state: WakeState::Done,
                 run: run.id.clone(),
                 at: now(),
@@ -524,7 +538,11 @@ async fn every_table_round_trips_through_its_type() {
         .await
         .expect("a child span");
     let child_span = read_back(&store, child_span.id.clone().expect("an id"), child_span).await;
-    assert_eq!(child_span.links.len(), 1, "a link is a record, and it stays one");
+    assert_eq!(
+        child_span.links.len(),
+        1,
+        "a link is a record, and it stays one"
+    );
     println!(
         "roundtrip: tool call {} round-tripped; span links to {}",
         call.name,
@@ -537,7 +555,8 @@ async fn every_table_round_trips_through_its_type() {
             Memory::TABLE,
             Memory {
                 id: None,
-                text: "Cappy prefers the Rust SDK with real types over stringly-typed queries".to_string(),
+                text: "Cappy prefers the Rust SDK with real types over stringly-typed queries"
+                    .to_string(),
                 kind: MemoryKind::Preference,
                 quoted: false,
                 at: now(),
@@ -683,10 +702,7 @@ async fn every_table_round_trips_through_its_type() {
 
     let drifted: Result<Option<EntryWithARenamedColumn>, _> =
         store.select(entry.id.clone().unwrap()).await;
-    let error = format!(
-        "{}",
-        drifted.expect_err("a renamed column must not decode")
-    );
+    let error = format!("{}", drifted.expect_err("a renamed column must not decode"));
     assert!(
         error.contains("text_that_was_renamed"),
         "the failure should name the field: {error}"
@@ -730,7 +746,8 @@ where
         .unwrap_or_else(|error| panic!("reading back {}: {error}", id.to_sql()));
     let read = read.unwrap_or_else(|| panic!("{} was written but does not read back", id.to_sql()));
     assert_eq!(
-        read, made,
+        read,
+        made,
         "{} did not survive the round trip: what was written and what was read differ",
         id.to_sql()
     );

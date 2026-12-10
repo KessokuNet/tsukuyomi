@@ -1,0 +1,62 @@
+# The two services a checkout needs: SurrealDB (the store) and NATS with JetStream (the bus).
+#
+# This is a laptop stack, not the deployment. Both ports are published on 127.0.0.1 and the
+# root password is `root`: fine for a container nobody else can reach, and not a secret — so
+# none of it belongs in `SURREALDB_AUTH` on a machine that matters. Copy `.env.example` to
+# `.env` to point the binary and its database test at these addresses.
+#
+# ```sh
+# docker compose up -d      # or: podman-compose up -d
+# docker compose down       # keeps the data
+# docker compose down -v    # throws it away
+# ```
+
+name: tsukuyomi
+
+services:
+  surrealdb:
+    # Fully qualified, because podman refuses to guess the registry when it has no terminal to
+    # ask on; `docker compose` reads the same name.
+    image: docker.io/surrealdb/surrealdb:v4.0.1
+    # `surrealkv:` rather than `memory:`, so an index, a changefeed and a restart behave here
+    # the way they do on the deployment. Not `rocksdb:`: in 4.x that scheme is deprecated and
+    # opens SurrealKV anyway (the server warns about it on start). Bound to 0.0.0.0 inside the
+    # container because the port mapping below is what restricts it to the host's loopback.
+    command:
+      ["start", "--bind", "0.0.0.0:8000", "--user", "root", "--pass", "root", "surrealkv:/data"]
+    ports:
+      - 127.0.0.1:8000:8000
+    volumes:
+      - surrealdb:/data
+    healthcheck:
+      # The image ships the CLI, and `is-ready` is the server's own readiness check; it
+      # defaults to ws://localhost:8000, which inside this container is this server.
+      test: ["CMD", "/surreal", "is-ready"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 5s
+
+  nats:
+    image: docker.io/library/nats:2.15.3-alpine
+    # `--jetstream` with a store directory on a volume: JetStream without persistence is not
+    # the queue this project depends on (docs/spec.md, "The store is the truth, the bus is the
+    # doorbell"). The HTTP monitoring port is named rather than assumed — this server does not
+    # open one by default — and it is where the healthcheck asks.
+    command:
+      ["--jetstream", "--store_dir", "/data", "--http_port", "8222"]
+    ports:
+      - 127.0.0.1:4222:4222 # the client port the runtime connects to
+      - 127.0.0.1:8222:8222 # /healthz, /jsz
+    volumes:
+      - nats:/data
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8222/healthz"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+# Named, so `down` does not take the database with it and `down -v` does.
+volumes:
+  surrealdb:
+  nats:

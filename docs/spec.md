@@ -82,26 +82,36 @@ tool batches, checkpoint and outcome. A **step** in the dataset is one model cal
 **child** is a background worker with its own conversation and run, a brief and a final
 answer. A run is neither a new conversation nor an A2A task.
 
-**A place is a shard.** A *place* is one addressable spot — one Discord channel or thread,
-one Slack channel, one web channel, one dm, the terminal — not a whole platform. Each place
-is driven by its own loop: it takes the arrivals for that place, queues their wakes, and
-drives them, so a slow turn in one place never holds up another. The conversation key *is*
-the place (`discord:#147…`), so "which conversations are mine" is the key itself, and a
-shard never drives another place's conversation. Inside a shard, conversations are
-independent — several may be mid-turn at once; what is excluded is two runs for one
-conversation, which `run.open`'s unique index enforces.
+**A channel is a shard, and its identity is an A2A context.** A *channel* is one addressable
+spot — one Discord channel or thread, one Slack channel, one web place, a dm, the terminal —
+not a whole platform. Its identity is the context id, which is also the loop's conversation
+key: a path whose first segment is the surface, minted by the adapter that knows the platform
+(`discord/<guild>/<channel>`, `slack/<workspace>/<channel>`), and opaque to everything above
+it — the store, the shard and the loop never parse it. Each channel is driven by its own loop:
+it takes the arrivals for that channel, queues their wakes, and drives them one turn at a
+time, so a slow turn in one channel never holds up another. The conversation key *is* the
+context, and a channel's default context is the channel itself, so "which conversations are
+mine" is the key itself, and a shard never drives another channel's conversation. What is
+excluded is two runs for one conversation, which `run.open`'s unique index enforces — in this
+process and across a restart. (The schema currently spells the channel row `place`; the
+rename is a migration, not a doc edit.)
 
-Places do not share a conversation, and agents do not share one either. Context crosses them
-by **reading**, not by merging: an agent can read a transcript another place or another agent
+The concurrency boundary is the context, and a channel's context is itself: one chat, one
+transcript, one task. Context from another channel is **read, as a tool** — the agent asks for
+what was said in `discord/<guild>/<other>` and gets those entries back — never merged by
+binding two channels to one key. `conversation.parent` records lineage, not a shared run.
+
+Channels do not share a conversation, and agents do not share one either. Context crosses them
+by **reading**, not by merging: an agent can read a transcript another channel or another agent
 owns, and every agent reads the same memory store in SurrealDB. Two conversations stay two
 conversations; what is common is what is read, not what is written into one thread.
 
 These distinctions decide the order of the intended bot loop. An adapter produces a
-candidate event with its identity, place, text, files and message id. The inbox records the
+candidate event with its identity, channel, text, files and message id. The inbox records the
 message on arrival, whether or not the agent will speak. Cheap adapter rules and then a
 judge decide whether the event makes a wake. A wake is queued persistently; it is not merely
 a callback waiting in a process. The shard admits one turn per conversation. Recovery — by
-the shard that owns its place — resumes an existing run with its original wake and input;
+the shard that owns its context — resumes an existing run with its original wake and input;
 later wakes remain pending, and are not acknowledged merely because that run resumed. With no
 run to recover, the shard starts one for the next wake. The answer, if any, is rendered by
 the appropriate surface. Recording a message, admitting a turn and delivering an answer are
@@ -139,6 +149,31 @@ original exchange/task, its recorded outcome, or an explicit protocol error; dro
 the dedupe gate is not resolution. Dedupe scope across surfaces/principals and the mechanism
 for attaching an in-flight retry to its original exchange remain open. Advancing the cursor
 must not mean either dropping an unprocessed message after a crash or appending the same incoming message again when a run finishes.
+
+### The store is the truth, the bus is the doorbell
+
+Two mechanisms, and neither does the other's job. The arrival log and the answer log are
+SurrealDB rows: an `entry` written when the message comes (with its platform `messageId`,
+unique per surface), a `wake` row queued when the gate says the arrival deserves a turn, and
+an `outbound` row for every answer on its way to a platform — the first thing the answer path
+needs and a table the schema does not have yet. None of these can live in a queue: a queue has
+no permanent unique index over a platform id, and no memory of a message once a consumer has
+read it. The queue is NATS JetStream, and it carries a **reference** — the context id and the
+wake id, never the message. A lost publish loses nothing: the wake row is still pending, and
+recovery is a scan for `state = 'pending'`, not a redelivery. A duplicated publish starts no
+second turn, because claiming a wake is a conditional update.
+
+The pots gateway already runs this shape on this host: one durable pull consumer per bot on
+the `WAKE` stream, acked only once the row is written. Keep that property — the ack means "the
+row is written", never "the turn ran" — and keep JetStream's id dedupe (`Nats-Msg-Id`, a
+120-second window on this stream) out of the place where permanent message dedupe belongs:
+the database.
+
+The first deployment puts the adapters inside the runtime process, so the signal is a call —
+`channels::Hub::deliver` — and the bus carries only the wake sources that are already outside
+it: alerts, T3 threads, pueue jobs, cron. An adapter that moves into its own process writes
+the row and publishes the reference, and the consumer routes it by context id into the same
+per-channel task. It is one consumer per bot, never one per channel.
 
 ### Asking, calling, saving
 
@@ -494,9 +529,10 @@ today are not yet a complete bot-definition format:
 
 | setting | current source and qualification |
 | --- | --- |
-| SurrealDB server | `SURREAL_URL`, default `https://surreal.chi1.cappuchino.xyz` |
-| namespace/database | `SURREAL_NS` / `SURREAL_DB`; migrate defaults to `tsukuyomi`/`kaguya`, the old pair store still defaults to `kaguya`/`kaguya` |
-| database auth | `SURREALDB_AUTH` or `SURREAL_AUTH`; the HTTP path accepts Basic/Bearer forms, the typed root-sign-in path does not yet accept Bearer tokens |
+| SurrealDB server | `tsukuyomi.toml` `[store].url` (the checkout names the local stack), then `SURREAL_URL` over it; default `https://surreal.chi1.cappuchino.xyz` |
+| namespace/database | `[store].namespace` / `[store].database`, default `tsukuyomi`/`kaguya`, with `SURREAL_NS` / `SURREAL_DB` winning; the old pair store still defaults to `kaguya`/`kaguya` |
+| configuration precedence | environment, then `tsukuyomi.toml` (or `TSUKUYOMI_CONFIG`), then the default — one order for every setting; a key the file does not know is refused rather than ignored |
+| database auth | `SURREALDB_AUTH` or `SURREAL_AUTH`, and never the config file: the file is committed; the HTTP path accepts Basic/Bearer forms, the typed root-sign-in path does not yet accept Bearer tokens |
 | toolserver settings | `--config`, or `$XDG_CONFIG_HOME/tsukuyomi/toolserver.toml` (falling back under `~/.config`), with host name, socket and host-local MCP definitions |
 | tool transport | `--socket` or `--stdio`; with `XDG_RUNTIME_DIR`, the server defaults to `tsukuyomi-tools.sock` there |
 | ACP bridge | `TSUKUYOMI_POTS_URL`, `TSUKUYOMI_POTS_TOKEN`, prefix/room/timeout and `TSUKUYOMI_TOOLS`, with corresponding flags |
@@ -559,11 +595,11 @@ answer one with its reasoning and date, and update the corresponding requirement
   input? What scopes message-id dedupe across platforms and principals?
 * **How long may an agent request stay open before becoming a child-backed task?** Is the
   task created immediately or after a bounded inline wait, and what justifies that bound?
-* **Who may read across places?** Places and agents do not share a conversation — each place
-  is its own, and context crosses by reading the shared memory store or another agent's
-  transcript — so what is left is visibility (which conversations an agent or a person may
-  read) and what an outbound `Conv` names when a turn came from a timer, a child or `/v1`
-  rather than from a place.
+* **Who may read across contexts?** Channels and agents do not share a conversation — each
+  channel is its own, and context crosses when a turn reads another context as a tool, or
+  reads the shared memory store — so what is left is visibility (which contexts an agent or a
+  person may read) and what an outbound `Conv` names when a turn came from a timer, a child or
+  `/v1` rather than from a channel.
 * **Does a mention bypass the gate or merely strengthen its evidence?** What happens in a
   place the bot was not invited to or cannot write to?
 * **How is run ownership claimed and recovered?** How do queued wakes, `suspended` runs,

@@ -17,6 +17,8 @@
 //!   actually applied rather than silently skipped, and an unchanged file is not re-sent.
 //! * **The namespace is checked.** `kaguya` is pots' store, whose `person`, `place`, `memory`
 //!   and `artifact` are not these; this refuses it unless the override is set on purpose.
+//!   Where the namespace and database come from — environment, then `tsukuyomi.toml`, then the
+//!   default — is [`crate::config`]'s rule, not this file's.
 //!
 //! What this is *not*: a migration history. There is no `--to` and no order, and a change that
 //! cannot be written as a new definition — dropping a table, reshaping a field and its data —
@@ -27,9 +29,11 @@
 surrealkit::embed_schema!("../../database/schema");
 
 use stable_eyre::eyre::{Result, bail, eyre};
-use surrealkit::{Surreal, Sync};
 use surrealdb::Connection;
-use tsukuyomi_store::{SurrealConfig, typed};
+use surrealkit::{Surreal, Sync};
+use tsukuyomi_store::typed;
+
+use crate::config::Config;
 
 /// Every schema file, in path order, as the schema they make up.
 pub use embedded_schema::SCHEMA;
@@ -41,14 +45,18 @@ const COMPATIBILITY: u32 = 4;
 ///
 /// SurrealKit logs one line per file it applies (filter with `RUST_LOG=surrealkit=info`), so
 /// with `dry_run` the same lines say what *would* change and nothing is written.
-pub async fn run(dry_run: bool) -> Result<()> {
-    let config = configured()?;
-    identifier(&config.database)?;
-    identifier(&config.namespace)?;
-    let db = typed::connect(&config)
+pub async fn run(dry_run: bool, config: &Config) -> Result<()> {
+    let store = config.store()?;
+    identifier(&store.database)?;
+    identifier(&store.namespace)?;
+    refuse_the_pots_namespace(
+        &store.namespace,
+        std::env::var("TSUKUYOMI_MIGRATE_ALLOW_ANY").as_deref() == Ok("1"),
+    )?;
+    let db = typed::connect(&store)
         .await
         .map_err(|error| eyre!("{error}"))?;
-    bootstrap(&db, &config.database).await?;
+    bootstrap(&db, &store.database).await?;
     apply(&db, dry_run).await
 }
 
@@ -73,37 +81,13 @@ async fn apply(db: &Surreal<surrealdb::engine::any::Any>, dry_run: bool) -> Resu
 /// unchanged.
 pub async fn bootstrap<C: Connection>(db: &Surreal<C>, database: &str) -> Result<()> {
     identifier(database)?;
-    let statement = format!("DEFINE DATABASE IF NOT EXISTS {database} COMPATIBILITY {COMPATIBILITY};");
+    let statement =
+        format!("DEFINE DATABASE IF NOT EXISTS {database} COMPATIBILITY {COMPATIBILITY};");
     db.query(statement)
         .await
         .and_then(|response| response.check())
         .map_err(|error| eyre!("creating the database: {error}"))?;
     Ok(())
-}
-
-/// The configuration this command uses: the connection from the environment, the schema's
-/// own namespace and database as the defaults, and the guard.
-fn configured() -> Result<SurrealConfig> {
-    let mut config = SurrealConfig::from_env().map_err(|error| eyre!("{error}"))?;
-    // `SurrealConfig`'s defaults are the older pair store's (`kaguya`/`kaguya`), and a command
-    // that inherits them is one typo away from applying this schema into pots' database. The
-    // schema's home is `tsukuyomi`/`kaguya`, so that is the default here and the other one is
-    // refused.
-    config.namespace = env_or("SURREAL_NS", "tsukuyomi");
-    config.database = env_or("SURREAL_DB", "kaguya");
-    refuse_the_pots_namespace(
-        &config.namespace,
-        std::env::var("TSUKUYOMI_MIGRATE_ALLOW_ANY").as_deref() == Ok("1"),
-    )?;
-    Ok(config)
-}
-
-/// A variable's value, or `fallback` when it is unset or empty.
-fn env_or(name: &str, fallback: &str) -> String {
-    std::env::var(name)
-        .ok()
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| fallback.to_string())
 }
 
 /// Refuse to apply this schema into pots' namespace.

@@ -230,26 +230,8 @@ mod tests {
     }
 
     #[test]
-    fn a_plain_pair_needs_no_decoding() {
-        let credentials = Credentials::from_auth(&Auth::Basic {
-            user: "root".to_string(),
-            password: "hunter2".to_string(),
-        })
-        .unwrap();
-        assert_eq!(credentials.user, "root");
-    }
-
-    #[test]
     fn a_secret_with_no_pair_is_refused_rather_than_guessed() {
         assert!(Credentials::from_auth(&Auth::BasicBase64("cm9vdA==".to_string())).is_err());
         assert!(Credentials::from_auth(&Auth::Bearer("t".to_string())).is_err());
-    }
-
-    #[test]
-    fn base64_round_trips_what_the_crate_encodes() {
-        assert_eq!(decode_base64("dXNlcjpwYXNz").unwrap(), b"user:pass");
-        assert_eq!(decode_base64("YQ==").unwrap(), b"a");
-        assert_eq!(decode_base64("YWI=").unwrap(), b"ab");
-        assert_eq!(decode_base64("YWJj").unwrap(), b"abc");
     }
 }

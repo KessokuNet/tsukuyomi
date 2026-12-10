@@ -7,13 +7,29 @@ applied with `tsukuyomi migrate` (SurrealKit, embedded at build time), and writt
 types (one struct per table, `SurrealValue`) in `crates/tsukuyomi-store/src/model/`. Why each
 table and each shape is the way it is: [docs/storage.md](docs/storage.md).
 
+## Running it
+
+```sh
+cp .env.example .env      # the compose stack's throwaway credential, and nothing else
+docker compose up -d      # SurrealDB and NATS with JetStream; `podman-compose` works too
+cargo run -- migrate      # apply database/schema/*.surql to it
+```
+
+Two files, split by whether they may be committed. `tsukuyomi.toml` holds what is not a secret
+— the store's address, its namespace `tsukuyomi` and database `kaguya`, the bus — and is
+tracked. `.env` holds the one credential and is ignored. Precedence is one order everywhere:
+a real environment variable, then `tsukuyomi.toml`, then the built-in default; the credential
+is read from the environment only. `docker compose down` keeps the volumes and `down -v` throws
+them away. The stack publishes both ports on 127.0.0.1 only and its password is `root`, which
+is why only the credential needs to stay out of Git.
+
 ## The stack
 
 House rules, and what each one buys:
 
 * **tokio** — the runtime; every binary is `#[tokio::main]`.
-* **axum** — anything that listens. The A2A transport arrives on it (the SDK's JSON-RPC and
-  REST bindings), and so will the web page.
+* **axum and tower** — the server stack, for anything that listens. The A2A transport arrives
+  on them (the SDK's JSON-RPC and REST bindings), and so will the web page.
 * **tracing** — every binary installs a subscriber that writes to stderr, at `RUST_LOG` or
   `info`. A binary's stdout is its wire or its output (the ACP frames, `migrate`'s list), so
   nothing a person reads for diagnostics goes there.
