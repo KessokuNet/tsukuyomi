@@ -20,9 +20,18 @@ Verified in this checkout, not assumed:
 | `pots_artifact` (`src/core/artifacts.ts:89`) | artifact rows | `artifact`, **as-is** |
 | `pi_*` (`src/agent/durable-migration.ts`) | pi-durable's conversation and harness state | `conversation`, `run`, `entry`, `step`, `tool_call` |
 
-pots has **no** `about`/`cited` tables: a memory's provenance is `user_id` plus `source` and
-`metadata` on the row itself. Under "keep everything else as-is" those columns are a finding —
-the graph this runtime expects does not exist to be migrated.
+There are **two graphs**, and they are not the same one:
+
+* pots has `about` with about 3,100 edges, and they are `journal -> task_ref|host` — journal
+  provenance. It has no `cited` table at all.
+* this runtime's `about` is `IN memory OUT person|place|conversation`, and `cited` is
+  `IN memory OUT entry` (`0005_knowledge.surql:47,52`).
+
+So pots' edges are not memory edges and cannot be written into `about`: its endpoints are
+ENFORCED, and `journal`/`task_ref`/`host` do not exist here. They are copied verbatim into
+`pots_about` (`0012_journal_about.surql`), schemaless, with pots' ids and `in`/`out` strings —
+preserved, not merged, and read by nothing in this runtime until someone decides whether to
+widen `about` or model the journal.
 
 ## The conversions, by shape
 
@@ -49,6 +58,26 @@ Per table:
 | `pots_bot_routine_runs` | `routine_run` | `id`→id, `routine`→link, `started_at`/`ended_at`→datetimes, `result`→`result`, `exit_code`→`exit_code`, `output`→`output` |
 | `pots_gw_messages`/`events` | `entry` | `rid`→id, `conversation`→conversation link, `seq`→`seq`, `role`→`role`, `text`→`text`, time→`at` |
 | `pi_*` | `conversation`, `run`, `step`, `tool_call` | not written down yet: `src/agent/durable-migration.ts` defines the shape and has not been read here |
+
+## The edges built during the import
+
+Three separate jobs, in this order:
+
+1. **pots' own edges, verbatim.** `pots_about` as described above. Nothing is rewritten and
+   nothing is dropped; the report counts them and says they are journal provenance.
+2. **`about` from `memory.user_id`.** One edge `memory -> person` per memory whose `user_id` is
+   a real person, with the `person` row created on first sight and keyed by its handle plus its
+   address list. A memory whose `user_id` is the bot itself gets no edge, and `agent_id` never
+   produces one: neither is something a fact is about.
+3. **`cited` after the runtime tables.** `memory.metadata.logs` holds `gw_message` sequence
+   numbers; those only become entry ids once the log is in. So `cited` (`memory -> entry`) is
+   built in the same migration, *after* the runtime tables, by resolving each log reference
+   through the `pots_gw_messages` id map. A reference that does not resolve — a message
+   outside the export, a deleted one — is counted with its memory id and its seq number, not
+   dropped.
+
+Ordering matters and is why this is one migration rather than three: `about` needs the person
+index, `cited` needs the entry index, and both need the runtime id map first.
 
 ## What is not done, and why
 
