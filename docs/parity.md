@@ -95,7 +95,10 @@ Eight, and each one changes what counts as "needed".
     the model that gave them, persisted per `channel:eventId` before the decision,
     so a replay does not pay for the same judgment twice; the gate compares both
     against one threshold and a verdict with an error wakes the bot rather than
-    swallowing the message. `off` is "every message that is not addressed wakes".
+    swallowing the message. `off`, and no `[judge]` at all, is pots' default:
+    every message wakes the bot, and the bot decides whether to say anything.
+    What runs today is the chat form over the bot's own model (`main`) or a
+    profile; the classifier form and the persisted verdict are not built yet.
 11. **The runtime is stateless; the state is around it.** A tsukuyomi process
     holds nothing it cannot lose: the run and the transcript are rows in
     SurrealDB, arrivals and wakes are on the bus, and any process may pick up
@@ -143,10 +146,10 @@ And one working rule, in `AGENTS.md`: one cargo job at a time, through pueue.
 | pots | tsukuyomi | status |
 | --- | --- | --- |
 | Every message is recorded whether or not it wakes the bot | nothing is written on arrival; the batch lives in the hub | Absent |
-| Cheap adapter rules | Discord: a DM or a mention | Partial — the only rule |
-| Judge: "is this about me, should I answer", over the bot's responsibilities | none | Absent |
+| Cheap adapter rules: a DM, a mention, the bot's own components or commands, steer while working | Discord: a DM, a mention of the bot, a click or a form wake without the judge; everything else is marked `addressed: false` | Partial — no role mentions, no steer |
+| Judge: "is this about me, should I answer", over the bot's responsibilities | `[judge] model = "main" \| "<profile>" \| "off"`, `threshold` (0.5): pots' chat prompt and JSON input (the bot's name, `responsibilities.md` else `AGENTS.md`, the last 20 lines with the new ones marked), wakes when `related` and `respond` both reach the threshold; an error wakes | Partial — no debounce (3s/20s), no persisted verdicts, no retries, no classifier form |
 | Being woken is not speaking | every batch is a turn, and its answer is whatever the model wrote | Absent |
-| Unread delta: messages that did not wake the bot become context for the next turn | the batch of arrivals, in memory; `conversation.read_seq` advances with each finished turn's save | Partial — cursor kept, arrivals not yet rows |
+| Unread delta: messages that did not wake the bot become context for the next turn | arrivals the judge declined are held in memory per context (up to 50) and lead the next woken batch; `conversation.read_seq` advances with each finished turn's save | Partial — cursor kept, arrivals not yet rows, a restart loses the held ones |
 | `messageId` dedupe, so a redelivery is not a second turn | in memory, per context, last 256 ids; the durable key exists (`entry_message` unique on conversation and `message_id`, 0007) but nothing writes arrivals yet | Partial — not durable until the gate writes entries |
 | One turn per conversation | one task per context in the hub | Runs |
 

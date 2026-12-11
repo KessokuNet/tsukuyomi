@@ -137,6 +137,23 @@ impl Prompt {
         Ok(self.tera.render(TEMPLATE, &context)?.trim().to_string())
     }
 
+    /// What the bot is called, when the configuration says.
+    pub fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+
+    /// What the bot is responsible for, as the judge is told it: the bot folder's
+    /// `responsibilities.md`, or its `AGENTS.md` when there is none, read as they are now.
+    pub fn responsibilities(&self) -> String {
+        let written = self
+            .folder
+            .as_ref()
+            .and_then(|folder| std::fs::read_to_string(folder.join("responsibilities.md")).ok())
+            .map(|text| text.trim().to_string())
+            .filter(|text| !text.is_empty());
+        written.or_else(|| self.persona()).unwrap_or_default()
+    }
+
     fn persona(&self) -> Option<String> {
         let path = self.folder.as_ref()?.join("AGENTS.md");
         let mut last = self

@@ -7,10 +7,11 @@
 //!
 //! # What wakes the bot
 //!
-//! The gate proper does not exist yet, so this platform applies the cheap rules
-//! `docs/a2a-native.md` gives an adapter: a **direct message** or a **mention** is addressed
-//! to the bot, and nothing else is sent at all. A bot's own messages, and every other bot's,
-//! are never read. Without that, every line in every channel the bot can see would be a turn.
+//! This platform applies the cheap rules `docs/a2a-native.md` gives an adapter: a **direct
+//! message**, a **mention** and a click on the bot's own component are addressed to it, and
+//! wake it. Every other person's message in a channel the bot can see is sent too, marked
+//! overheard, and the agent's gate decides it ([`crate::judge`]). A bot's own messages, and
+//! every other bot's, are never read.
 //!
 //! # What an answer looks like
 //!
@@ -76,7 +77,7 @@ use twilight_model::id::Id;
 use twilight_model::id::marker::{ChannelMarker, MessageMarker, UserMarker};
 
 use super::{Error, Platform, Seen, Stop, request, stopped};
-use crate::wire::Wire;
+use crate::wire::{ADDRESSED, Wire};
 
 /// The longest message Discord accepts, in characters.
 const LIMIT: usize = 2000;
@@ -201,7 +202,7 @@ impl Platform for Discord {
                     // Before `Ready` the bot does not know its own id, so cannot tell a
                     // mention of itself from one of anybody.
                     let Some(me) = me else { continue };
-                    let Some(text) = to_me(&created.message, me) else {
+                    let Some((text, addressed)) = heard(&created.message, me) else {
                         continue;
                     };
                     sends.spawn(answer(
@@ -211,6 +212,7 @@ impl Platform for Discord {
                         Arc::clone(&typing),
                         &created.message,
                         text,
+                        addressed,
                     ));
                 }
                 Event::InteractionCreate(created) => {
@@ -415,6 +417,7 @@ fn answer(
     typing: Arc<Typing>,
     message: &DiscordMessage,
     text: String,
+    addressed: bool,
 ) -> impl Future<Output = ()> + Send + 'static {
     let channel: Id<ChannelMarker> = message.channel_id;
     let woke: Id<MessageMarker> = message.id;
@@ -424,21 +427,26 @@ fn answer(
         &text,
     );
     sent.message.message_id = format!("#{channel}/{woke}");
+    if !addressed && let Some(metadata) = sent.message.metadata.as_mut() {
+        metadata.insert(ADDRESSED.to_string(), false.into());
+    }
+    // Overheard, the judge may let it pass: the channel is not shown the bot typing for it.
+    let typing = addressed.then_some(typing);
     deliver(wire, http, seen, typing, channel, sent)
 }
 
 /// Send `sent` through the wire, and post the answer in `channel` the first time it is seen.
-/// The channel shows the bot typing for as long as the turn works.
+/// With `typing`, the channel shows the bot typing for as long as the turn works.
 async fn deliver(
     wire: Arc<Wire>,
     http: Arc<Client>,
     seen: Arc<Mutex<Seen>>,
-    typing: Arc<Typing>,
+    typing: Option<Arc<Typing>>,
     channel: Id<ChannelMarker>,
     sent: SendMessageRequest,
 ) {
     let params = a2a_server::ServiceParams::new();
-    let working = Typing::start(&typing, &http, channel);
+    let working = typing.map(|typing| Typing::start(&typing, &http, channel));
     let answered = wire.send_message(&params, sent).await;
     drop(working);
     let answer = match answered {
@@ -615,7 +623,7 @@ async fn interaction(
         Some(message) => format!("#{channel}/{message}?interaction={}", interaction.id),
         None => format!("#{channel}?interaction={}", interaction.id),
     };
-    deliver(wire, http, seen, typing, channel, sent).await;
+    deliver(wire, http, seen, Some(typing), channel, sent).await;
 }
 
 /// Whose components a message holds: the person it replies to, or anyone (`None`) when it
@@ -791,8 +799,9 @@ fn collect(components: &Value, into: &mut Vec<(String, String)>) {
     }
 }
 
-/// What a message says to the bot, or `None` when it is not addressed to it.
-fn to_me(message: &DiscordMessage, me: Id<UserMarker>) -> Option<String> {
+/// What a person's message says, and whether it was meant for the bot; `None` for a bot's
+/// message, or one that says nothing.
+fn heard(message: &DiscordMessage, me: Id<UserMarker>) -> Option<(String, bool)> {
     addressed(
         &message.content,
         message.author.bot,
@@ -802,23 +811,24 @@ fn to_me(message: &DiscordMessage, me: Id<UserMarker>) -> Option<String> {
     )
 }
 
-/// The cheap rules, on plain values: a bot is never answered, a DM always is, a guild message
-/// only when it mentions `me` — and the mention itself is not part of what was said.
+/// The cheap rules, on plain values: a bot is never heard; a DM and a mention of `me` are
+/// meant for the bot, and the mention itself is not part of what was said; anything else in
+/// a channel is overheard, for the judge.
 fn addressed(
     content: &str,
     from_a_bot: bool,
     direct: bool,
     mentioned: bool,
     me: &str,
-) -> Option<String> {
-    if from_a_bot || !(direct || mentioned) {
+) -> Option<(String, bool)> {
+    if from_a_bot {
         return None;
     }
     let text = content
         .replace(&format!("<@{me}>"), "")
         .replace(&format!("<@!{me}>"), "");
     let text = text.trim();
-    (!text.is_empty()).then(|| text.to_string())
+    (!text.is_empty()).then(|| (text.to_string(), direct || mentioned))
 }
 
 /// `text` in pieces of at most `limit` characters, broken at a line when one is in reach.
@@ -927,16 +937,23 @@ mod tests {
 
     #[test]
     fn only_a_dm_or_a_mention_is_addressed_and_the_mention_is_dropped() {
-        assert_eq!(addressed("hi", false, true, false, "1"), Some("hi".into()));
+        assert_eq!(
+            addressed("hi", false, true, false, "1"),
+            Some(("hi".into(), true))
+        );
         assert_eq!(
             addressed("<@1> hi there", false, false, true, "1"),
-            Some("hi there".into())
+            Some(("hi there".into(), true))
         );
         assert_eq!(
             addressed("<@!1>hi", false, false, true, "1"),
-            Some("hi".into())
+            Some(("hi".into(), true))
         );
-        assert_eq!(addressed("hi", false, false, false, "1"), None, "chatter");
+        assert_eq!(
+            addressed("hi", false, false, false, "1"),
+            Some(("hi".into(), false)),
+            "chatter is overheard, for the judge"
+        );
         assert_eq!(addressed("hi", true, true, true, "1"), None, "a bot");
         assert_eq!(
             addressed("<@1>", false, false, true, "1"),

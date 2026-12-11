@@ -244,6 +244,7 @@ impl Openai {
             message_id: None,
             person: None,
             text,
+            addressed: true,
         };
         self.wire
             .watch(key, arrival)

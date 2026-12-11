@@ -70,6 +70,10 @@ use crate::channels::{Answer, Arrival, ContextId, Delta, Fragment, Inbox, Watch}
 /// identity, so only a wire the process built for its own messenger reads it.
 pub const FROM: &str = "from";
 
+/// The metadata key a trusted wire reads `false` from when a message was overheard rather
+/// than meant for the bot: `{"addressed": false}`. Absent, a message is meant for it.
+pub const ADDRESSED: &str = "addressed";
+
 /// The longest `contextId` a wire takes, in bytes: a key, not a document.
 const LONGEST_CONTEXT: usize = 512;
 
@@ -162,6 +166,7 @@ impl Wire {
         self.context(&wire_context)?;
         let arrival = Arrival {
             person: self.sender(&message),
+            addressed: self.addressed(&message),
             text: text(&message)?,
             // Namespaced like the context, so it is an address: the agent can answer or react
             // to it, and two wires' ids never collide.
@@ -203,6 +208,18 @@ impl Wire {
             })?
             .map_err(|reason| A2AError::internal(reason.to_string()))?;
         Ok(reply(&answer, wire_context))
+    }
+
+    /// Whether a message is meant for the bot. Only a wire the process built for its own
+    /// messenger may say it was overheard; to anyone else's, every message is meant for it.
+    fn addressed(&self, message: &Message) -> bool {
+        !self.trusted
+            || message
+                .metadata
+                .as_ref()
+                .and_then(|metadata| metadata.get(ADDRESSED))
+                .and_then(serde_json::Value::as_bool)
+                != Some(false)
     }
 
     /// Who a message is from, when this wire is one that may say.

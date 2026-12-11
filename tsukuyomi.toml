@@ -55,6 +55,13 @@ url = "nats://127.0.0.1:4222"
 #                                   # relative to this file; without it, only the core prompt
 # admins = ["discord:@254542844197470209"]  # may use components meant for someone else
 
+# --- which messages wake the bot ---------------------------------------------------
+#
+# [judge]                           # which unaddressed messages wake the bot; without this
+# model = "main"                    # section every message does. "main" is the bot's own
+# threshold = 0.5                   # model, or name a [profiles.*]; "off" is the same as none.
+#                                   # A DM, a mention, a click or a form always wakes.
+
 # --- recall by meaning -------------------------------------------------------------
 #
 # An OpenAI-compatible `/embeddings` model (TEI, llama.cpp, vLLM, Ollama, a hosted one) on one

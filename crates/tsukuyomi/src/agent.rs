@@ -12,11 +12,22 @@
 //! 3. what the model finally said is the turn's answer, returned to the hub, which hands it to
 //!    whoever asked — over A2A, that is the `Message` the `message/send` resolves with.
 //!
-//! Concurrency is inherited, not managed here: one `Agent` is shared by every context's task
-//! and holds no per-conversation state. All the state a turn needs is keyed by the context
-//! id in the store, which is why two chats can run at once through one `Agent`.
+//! Before any of that, the gate: a batch with nothing in it addressed to the bot — every
+//! message only overheard in a channel — goes to the [`Judge`] when there is one, with the
+//! channel's last messages around it. A batch the judge declines runs no turn; its messages
+//! wait as unread and go to the next turn that does run, as a person catching up reads what
+//! they did not answer. A judge that fails wakes the bot rather than swallowing the message.
+//!
+//! Concurrency is inherited, not managed here: one `Agent` is shared by every context's task.
+//! The run and the transcript are keyed by the context id in the store, which is why two chats
+//! can run at once through one `Agent`. What the gate keeps — a channel's last messages and
+//! its unread ones — is in memory for now, until arrivals are written as rows on arrival
+//! (docs/parity.md, "Ingress").
 
-use std::sync::Arc;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
+
+use chrono::Utc;
 
 use rig_agent::run::RunSpec;
 use tsukuyomi_core::{
@@ -24,7 +35,13 @@ use tsukuyomi_core::{
 };
 
 use crate::channels::{Arrival, ContextId, TurnError, Turns, Watchers};
+use crate::judge::{Judge, Line};
 use crate::prompt::Prompt;
+
+/// How many of a channel's last messages the judge is shown, as pots' `judgeContextMessages`.
+const RECENT: usize = 20;
+/// How many declined messages a channel keeps for its next turn.
+const UNREAD: usize = 50;
 
 /// A bot: the three parts a run needs.
 pub struct Agent {
@@ -41,6 +58,13 @@ pub struct Agent {
     budget: Option<ContextBudget>,
     /// What the host serves, asked once: a run advertises the catalogue it started with.
     tools: Vec<ToolDef>,
+    /// Who decides an overheard batch. `None`: every message wakes the bot, which decides
+    /// for itself whether to say anything (pots' `off`).
+    judge: Option<Judge>,
+    /// Each channel's last messages, its own answers among them, as the judge is shown them.
+    recent: Mutex<HashMap<ContextId, VecDeque<Line>>>,
+    /// Each channel's messages the judge declined, for its next turn.
+    unread: Mutex<HashMap<ContextId, Vec<Arrival>>>,
 }
 
 impl Agent {
@@ -60,7 +84,107 @@ impl Agent {
             prompt: None,
             budget: None,
             tools,
+            judge: None,
+            recent: Mutex::new(HashMap::new()),
+            unread: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// The same bot, with `judge` deciding the batches nobody addressed to it.
+    pub fn with_judge(mut self, judge: Judge) -> Self {
+        self.judge = Some(judge);
+        self
+    }
+
+    /// What the bot is called, for the judge.
+    fn name(&self) -> String {
+        self.prompt
+            .as_ref()
+            .and_then(Prompt::name)
+            .unwrap_or("the bot")
+            .to_string()
+    }
+
+    /// The gate: whether `arrivals` wake the bot. Addressed, they do; overheard, the judge
+    /// says, shown the channel's last messages with these marked new.
+    async fn wakes(&self, context: &ContextId, arrivals: &[Arrival]) -> bool {
+        let Some(judge) = &self.judge else {
+            return true;
+        };
+        if arrivals.iter().any(|arrival| arrival.addressed) {
+            return true;
+        }
+        let now = Utc::now();
+        let mut conversation: Vec<Line> = lock(&self.recent)
+            .get(context)
+            .map(|lines| lines.iter().cloned().collect())
+            .unwrap_or_default();
+        conversation.extend(arrivals.iter().map(|arrival| Line {
+            id: arrival.message_id.clone(),
+            author: arrival.person.clone(),
+            text: arrival.text.clone(),
+            at: now,
+            new: true,
+        }));
+        let responsibilities = self
+            .prompt
+            .as_ref()
+            .map(Prompt::responsibilities)
+            .unwrap_or_default();
+        match judge
+            .judge(
+                &self.name(),
+                &responsibilities,
+                context.as_str(),
+                &conversation,
+            )
+            .await
+        {
+            Ok(verdict) => {
+                let woke = verdict.wakes(judge.threshold());
+                tracing::info!(
+                    %context,
+                    events = arrivals.len(),
+                    related = verdict.related,
+                    respond = verdict.respond,
+                    threshold = judge.threshold(),
+                    model = judge.name(),
+                    decision = if woke { "woke" } else { "declined" },
+                    "judge"
+                );
+                woke
+            }
+            Err(error) => {
+                tracing::warn!(%context, %error, model = judge.name(), "the judge failed: the bot decides");
+                true
+            }
+        }
+    }
+
+    /// Keep `lines` as `context`'s latest messages, for the judge.
+    fn remember(&self, context: &ContextId, lines: impl IntoIterator<Item = Line>) {
+        let mut recent = lock(&self.recent);
+        let kept = recent.entry(context.clone()).or_default();
+        for line in lines {
+            kept.push_back(Line { new: false, ..line });
+            while kept.len() > RECENT {
+                kept.pop_front();
+            }
+        }
+    }
+
+    fn heard(&self, context: &ContextId, arrivals: &[Arrival]) {
+        let now = Utc::now();
+        self.remember(
+            context,
+            arrivals.iter().map(|arrival| Line {
+                id: arrival.message_id.clone(),
+                author: arrival.person.clone(),
+                text: arrival.text.clone(),
+                at: now,
+                new: false,
+            }),
+        );
     }
 
     /// The same bot, its system prompt built by `prompt` for every turn.
@@ -108,6 +232,24 @@ impl Turns for Agent {
         arrivals: &[Arrival],
         watchers: &Watchers,
     ) -> Result<String, TurnError> {
+        let woke = self.wakes(context, arrivals).await;
+        self.heard(context, arrivals);
+        if !woke {
+            let mut unread = lock(&self.unread);
+            let held = unread.entry(context.clone()).or_default();
+            held.extend(arrivals.iter().cloned());
+            let over = held.len().saturating_sub(UNREAD);
+            held.drain(..over);
+            return Ok(String::new());
+        }
+        // What the judge let pass before, then this: the unread delta, oldest first.
+        let held = lock(&self.unread).remove(context).unwrap_or_default();
+        let batch: Vec<Arrival> = held
+            .iter()
+            .cloned()
+            .chain(arrivals.iter().cloned())
+            .collect();
+
         let mut spec = self.spec.clone();
         if let Some(prompt) = &self.prompt {
             // A run already in flight keeps the prompt it was checkpointed with; this is the
@@ -125,21 +267,53 @@ impl Turns for Agent {
         if watchers.any() {
             driver = driver.with_events(&emit);
         }
-        let outcome = driver
+        let outcome = match driver
             .drive(
                 context.as_str(),
                 &config,
-                Self::prompt(arrivals),
+                Self::prompt(&batch),
                 Stop::AtDone,
             )
-            .await?;
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                // A turn that failed read nothing: what was held stays unread for the retry.
+                if !held.is_empty() {
+                    let mut unread = lock(&self.unread);
+                    let kept = unread.entry(context.clone()).or_default();
+                    kept.splice(0..0, held);
+                }
+                return Err(error.into());
+            }
+        };
 
         // No response means the turn did not reach `Done` — a suspension, which only a test
         // asks for today. The answer is then empty: the checkpoint is what says where it is.
-        Ok(outcome
+        let answer = outcome
             .response
             .as_ref()
             .map(|response| response.output())
-            .unwrap_or_default())
+            .unwrap_or_default();
+        if !answer.trim().is_empty() {
+            self.remember(
+                context,
+                [Line {
+                    id: None,
+                    author: Some(self.name()),
+                    text: answer.clone(),
+                    at: Utc::now(),
+                    new: false,
+                }],
+            );
+        }
+        Ok(answer)
     }
+}
+
+/// `mutex`, poisoned or not: what it guards is a cache, not an invariant.
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }

@@ -37,8 +37,9 @@ use tsukuyomi_toolhost::{Hello, SocketToolHost};
 
 use crate::agent::Agent;
 use crate::channels::{Hub, Inbox};
-use crate::config::{ApiType, Config};
+use crate::config::{ApiType, Config, JudgeSetting};
 use crate::embed::{Embed, Embedder, sweep};
+use crate::judge::Judge;
 use crate::memory::MemoryTools;
 use crate::offline::OfflineModel;
 use crate::platforms::a2a::A2a;
@@ -81,12 +82,16 @@ pub async fn run(config: &Config) -> Result<()> {
         tools = tools.with_embedder(Arc::clone(embedder), Arc::clone(&written));
     }
     let tools = Arc::new(tools);
-    let mut agent = Agent::new(model(config)?, tools, Arc::new(runs), spec)
+    let model = model(config)?;
+    let mut agent = Agent::new(Arc::clone(&model), tools, Arc::new(runs), spec)
         .await
         .map_err(|error| eyre!("the agent cannot start: {error}"))?
         .with_prompt(prompt);
     if let Some(budget) = budget(config)? {
         agent = agent.with_budget(budget);
+    }
+    if let Some(judge) = judge(config, &model)? {
+        agent = agent.with_judge(judge);
     }
     let hub = Arc::new(Hub::new(agent));
 
@@ -254,6 +259,28 @@ fn model(config: &Config) -> Result<Arc<dyn tsukuyomi_core::Model>> {
             Ok(Arc::new(provider))
         }
     }
+}
+
+/// Who decides, for a message not addressed to the bot, whether it is worth a turn.
+///
+/// None is pots' `off`: every message wakes the bot, and the bot itself decides whether to speak.
+fn judge(config: &Config, main: &Arc<dyn tsukuyomi_core::Model>) -> Result<Option<Judge>> {
+    let judge = match config.judge()? {
+        JudgeSetting::Off => return Ok(None),
+        JudgeSetting::Main { threshold } => Judge::new(Arc::clone(main), "main", threshold),
+        JudgeSetting::Profile { profile, threshold } => {
+            let token = config.provider_token(profile.provider)?;
+            let provider = Provider::new(&profile, token)?;
+            let name = provider.name().to_owned();
+            Judge::new(Arc::new(provider), name, threshold)
+        }
+    };
+    tracing::info!(
+        model = judge.name(),
+        threshold = judge.threshold(),
+        "a judge decides which unaddressed messages wake the bot"
+    );
+    Ok(Some(judge))
 }
 
 /// How much room the configured model has, when its profile says.

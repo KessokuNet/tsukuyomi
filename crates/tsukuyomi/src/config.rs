@@ -64,6 +64,8 @@ pub struct Config {
     tools: Tools,
     /// The model that turns text into vectors, for recall by meaning.
     embedding: Option<Embedding>,
+    /// Who decides whether a message not addressed to the bot wakes it.
+    judge: Option<Judge>,
     /// The folder the file was read from: what a relative path in it is relative to.
     #[serde(skip)]
     home: Option<PathBuf>,
@@ -298,6 +300,42 @@ pub enum ApiType {
     Dummy,
 }
 
+/// `[judge]`: the model asked whether a message that was not addressed to the bot is one it
+/// should wake for (docs/parity.md, decision 10).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Judge {
+    /// `main` (the bot's own model), a `[profiles.<name>]`, or `off` (every message wakes).
+    model: String,
+    /// The probability both of the judge's answers must reach for a wake.
+    #[serde(default = "half")]
+    threshold: f64,
+}
+
+fn half() -> f64 {
+    0.5
+}
+
+/// `[judge]`, resolved.
+#[derive(Debug, Clone, PartialEq)]
+pub enum JudgeSetting<'a> {
+    /// `off`, and no `[judge]` at all, as in pots: every message wakes the bot, and the bot
+    /// decides for itself whether to say anything.
+    Off,
+    /// `main`: the bot's own model judges.
+    Main {
+        /// See [`Judge::threshold`].
+        threshold: f64,
+    },
+    /// A profile of its own judges.
+    Profile {
+        /// The judge's model.
+        profile: Resolved<'a>,
+        /// See [`Judge::threshold`].
+        threshold: f64,
+    },
+}
+
 /// `[embedding]`: an OpenAI-compatible `/embeddings` model, on one of the `[provider.*]`s.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -427,7 +465,12 @@ impl Config {
             (None, 1) => self.profiles.keys().next().expect("one profile").as_str(),
             (None, _) => DEFAULT_PROFILE,
         };
-        let Some(profile) = self.profiles.get(name) else {
+        self.profile_named(name).map(Some)
+    }
+
+    /// `[profiles.<name>]`, with the provider it names.
+    pub fn profile_named(&self, name: &str) -> Result<Resolved<'_>> {
+        let Some((name, profile)) = self.profiles.get_key_value(name) else {
             bail!(
                 "no `[profiles.{name}]` in the configuration: {} is/are configured",
                 self.profiles.keys().cloned().collect::<Vec<_>>().join(", ")
@@ -446,15 +489,38 @@ impl Config {
                 profile.provider
             );
         };
-        Ok(Some(Resolved {
-            profile: name,
+        Ok(Resolved {
+            profile: name.as_str(),
             provider: profile.provider.as_str(),
             api_type: provider.api_type,
             endpoint: provider.endpoint.as_deref(),
             model: profile.model.as_str(),
             context_window: profile.context_window,
             reasoning_effort: profile.reasoning_effort,
-        }))
+        })
+    }
+
+    /// Who decides whether a message that was not addressed to the bot wakes it.
+    pub fn judge(&self) -> Result<JudgeSetting<'_>> {
+        let Some(judge) = &self.judge else {
+            return Ok(JudgeSetting::Off);
+        };
+        if !(0.0..=1.0).contains(&judge.threshold) {
+            bail!(
+                "`[judge].threshold` is {}; it is a probability, between 0 and 1",
+                judge.threshold
+            );
+        }
+        Ok(match judge.model.as_str() {
+            "off" => JudgeSetting::Off,
+            "main" => JudgeSetting::Main {
+                threshold: judge.threshold,
+            },
+            profile => JudgeSetting::Profile {
+                profile: self.profile_named(profile)?,
+                threshold: judge.threshold,
+            },
+        })
     }
 
     /// The token `[provider.<name>]` points at.
@@ -1029,5 +1095,45 @@ mod tests {
             None
         );
         assert!(toml::from_str::<Config>(&file("reasoning_effort = \"loud\"\n")).is_err());
+    }
+
+    #[test]
+    fn a_judge_is_off_main_or_a_profile_and_its_threshold_is_a_probability() {
+        let file = |judge: &str| {
+            format!(
+                "[provider.p]\napi_type = \"openai_chat\"\nenv = \"T\"\n\
+                 [profiles.main]\nprovider = \"p\"\nmodel = \"m\"\n\
+                 [profiles.small]\nprovider = \"p\"\nmodel = \"s\"\n{judge}"
+            )
+        };
+        assert_eq!(config(&file("")).judge().unwrap(), JudgeSetting::Off);
+        assert_eq!(
+            config(&file("[judge]\nmodel = \"off\"\n")).judge().unwrap(),
+            JudgeSetting::Off
+        );
+        assert_eq!(
+            config(&file("[judge]\nmodel = \"main\"\n"))
+                .judge()
+                .unwrap(),
+            JudgeSetting::Main { threshold: 0.5 }
+        );
+        let small = config(&file("[judge]\nmodel = \"small\"\nthreshold = 0.7\n"));
+        match small.judge().unwrap() {
+            JudgeSetting::Profile { profile, threshold } => {
+                assert_eq!(profile.model, "s");
+                assert_eq!(threshold, 0.7);
+            }
+            other => panic!("expected the small profile, got {other:?}"),
+        }
+        assert!(
+            config(&file("[judge]\nmodel = \"nobody\"\n"))
+                .judge()
+                .is_err()
+        );
+        assert!(
+            config(&file("[judge]\nmodel = \"main\"\nthreshold = 1.5\n"))
+                .judge()
+                .is_err()
+        );
     }
 }

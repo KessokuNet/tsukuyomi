@@ -130,6 +130,10 @@ pub struct Arrival {
     pub person: Option<String>,
     /// What the turn is told, verbatim.
     pub text: String,
+    /// Whether it was meant for the bot: a DM, a mention, a click on its own component, or
+    /// anything on a wire that is talking to the bot. A message it only overheard is not, and
+    /// waits on the judge.
+    pub addressed: bool,
 }
 
 impl Arrival {
@@ -139,7 +143,14 @@ impl Arrival {
             message_id: None,
             person: None,
             text: text.into(),
+            addressed: true,
         }
+    }
+
+    /// The same arrival, overheard rather than meant for the bot.
+    pub fn overheard(mut self) -> Self {
+        self.addressed = false;
+        self
     }
 
     /// The same arrival with the platform's id attached.
