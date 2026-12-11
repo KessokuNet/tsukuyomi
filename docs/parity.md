@@ -129,6 +129,7 @@ And one working rule, in `AGENTS.md`: one cargo job at a time, through pueue.
 | --- | --- | --- |
 | terminal, `pots chat` | `platforms/terminal.rs` | Runs |
 | Discord: gateway, DM and mention, send, edit, react, threads | `platforms/discord.rs`, `send`/`react`/`call` over the platform's own API | Runs |
+| Discord: buttons, menus and forms | components posted with `call`; a click, a choice or a submission is acknowledged within Discord's 3 seconds and arrives in words at `#<channel>/<message>?interaction=<id>`; a `form:<name>` button opens the bot folder's `forms/<name>.json` at once (pots stores forms in `gw_forms`; here they are files the agent writes) | Runs; no slash commands, no per-person refusal of a click (the agent judges whose click counts), no `pots form post` shorthand |
 | A2A in: `message/send` answered with a `Message` | `wire.rs`, `platforms/a2a.rs`, bearer token, generated card | Runs; `message/stream` streams the turn as a stream-only task's artifact chunks and ends `completed` with the answer `Message`; task methods say not-found |
 | A2A out: calling another agent | `src/a2a/client.ts` in pots | Absent |
 | OpenAI `/v1`, sessions, SSE | `platforms/openai.rs` on the A2A listener and its token: models, Chat Completions, Responses, streamed or whole | Partial — no session API or `/v1/conversations`, no client tools, `previous_response_id` in memory only |
@@ -155,7 +156,7 @@ And one working rule, in `AGENTS.md`: one cargo job at a time, through pueue.
 | Resumption across a process restart | `tests/resume.rs`: two processes, one tool call | Runs |
 | Model provider | rig's client per `api_type`: `openai_chat`, `anthropic_messages` | Runs: complete replies, and rig's stream when a turn is watched |
 | Streaming | `Model::stream` (text, reasoning, tool-argument fragments, the call written whole) → driver `Fragment`s → `Hub::watch` → A2A `message/stream` and `/v1` SSE | Runs on A2A and `/v1`; the terminal and Discord do not render deltas (decision 5); no abort mid-stream |
-| Bot definition: persona, responsibilities, skills | `prompt.rs`: a Tera template (built in, or the bot folder's `prompt.md.tera`) over the name, the folder's `AGENTS.md`, the conversation's platform and the `<available_skills>` catalog from `turul-agent-skills` (the folder's `skills/`, then `~/.agents/skills`), rebuilt for every new run | Runs; no shipped skills yet, so a bot without a folder has no skill list |
+| Bot definition: persona, responsibilities, skills | `prompt.rs`: a Tera template (built in, or the bot folder's `prompt.md.tera`) over the name, the folder's `AGENTS.md`, the conversation's platform and the `<available_skills>` catalog from `turul-agent-skills` (the folder's `skills/`, then `~/.agents/skills`, and the skills tsukuyomi ships, last), rebuilt for every new run; a skill with `metadata: platform` is listed only on that platform | Runs; one shipped skill, `discord` |
 | Compaction when the context is full | soft: the oldest tool results are replaced | Runs |
 | Summary compaction, "turning the page" | none | Absent |
 

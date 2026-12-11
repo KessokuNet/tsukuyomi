@@ -28,14 +28,31 @@
 //! JSON body as params ([`Platform::call`]). The request goes out through twilight's client, so
 //! it shares the bot's token and its rate limits, and Discord's own error comes back verbatim.
 //!
+//! # Buttons, menus and forms
+//!
+//! The agent posts components with `call`. A click on a button, a choice in a menu and a form's
+//! submission come back as arrivals in the channel, said in words (what was clicked, its
+//! `custom_id`, who did it), and the turn's answer is a reply to the message the button is on.
+//! Discord shows the person an error unless an interaction is answered within 3 seconds, far
+//! less than a turn, so each one is acknowledged first ("the message may change later") and the
+//! turn runs after. Its address is the message's with `?interaction=<id>`: a second click on
+//! the same message is a second arrival, and a redelivered one is the same.
+//!
+//! A modal has to be Discord's first answer to the click, so a form cannot wait for a turn
+//! either. A button whose `custom_id` is `form:<name>` (or `form:<name>:<extra>`) opens the
+//! modal in the bot folder's `forms/<name>.json` — Discord's modal data, a `title` and
+//! `components` — at once, and only its submission wakes the bot. A form that cannot open
+//! wakes it with the reason. Commands (`/name`) are not handled: tsukuyomi registers none.
+//!
 //! The token comes from `[discord]`'s `env` or `file`, the rule every secret here follows.
 //! The bot needs the privileged Message Content intent enabled in the developer portal, or
 //! guild messages arrive with empty content.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use a2a::SendMessageResponse;
+use a2a::{SendMessageRequest, SendMessageResponse};
 use a2a_server::RequestHandler;
 use async_trait::async_trait;
 use serde_json::{Value, json};
@@ -45,6 +62,7 @@ use twilight_gateway::{
 };
 use twilight_http::Client;
 use twilight_http::request::{Method, RequestBuilder};
+use twilight_model::application::interaction::{Interaction, InteractionData, InteractionType};
 use twilight_model::channel::Message as DiscordMessage;
 use twilight_model::channel::message::AllowedMentions;
 use twilight_model::id::Id;
@@ -62,6 +80,8 @@ pub struct Discord {
     http: Arc<Client>,
     /// The DM channel of each person the bot has written to, by user id.
     dms: Mutex<HashMap<String, String>>,
+    /// Where the forms a `form:<name>` button opens are kept: the bot folder's `forms/`.
+    forms: Option<PathBuf>,
 }
 
 impl Discord {
@@ -75,7 +95,14 @@ impl Discord {
             token,
             http,
             dms: Mutex::default(),
+            forms: None,
         }
+    }
+
+    /// The same connection, opening the forms kept in `folder` when their button is clicked.
+    pub fn with_forms(mut self, folder: PathBuf) -> Self {
+        self.forms = Some(folder);
+        self
     }
 
     /// One REST request with the bot's token: `path` without its leading `/`, `body` as JSON.
@@ -124,7 +151,9 @@ impl Platform for Discord {
         let http = &self.http;
         let intents = Intents::GUILD_MESSAGES | Intents::DIRECT_MESSAGES | Intents::MESSAGE_CONTENT;
         let mut shard = Shard::new(ShardId::ONE, self.token.clone(), intents);
-        let wanted = EventTypeFlags::READY | EventTypeFlags::MESSAGE_CREATE;
+        let wanted = EventTypeFlags::READY
+            | EventTypeFlags::MESSAGE_CREATE
+            | EventTypeFlags::INTERACTION_CREATE;
 
         let seen = Arc::new(Mutex::new(Seen::default()));
         let mut sends = JoinSet::new();
@@ -164,6 +193,15 @@ impl Platform for Discord {
                         Arc::clone(&seen),
                         &created.message,
                         text,
+                    ));
+                }
+                Event::InteractionCreate(created) => {
+                    sends.spawn(interaction(
+                        Arc::clone(&wire),
+                        Arc::clone(http),
+                        Arc::clone(&seen),
+                        self.forms.clone(),
+                        created.0,
                     ));
                 }
                 _ => {}
@@ -240,8 +278,12 @@ enum Target {
     Person(String),
 }
 
-/// An address (without `discord:`) as a target: `#c`, `#c/m`, `#c/thread/m` or `@user`.
+/// An address (without `discord:`) as a target: `#c`, `#c/m`, `#c/thread/m` or `@user`. A
+/// click's address is its message's with `?interaction=<id>`, which points at the message.
 fn target(address: &str) -> Result<Target, Error> {
+    let address = address
+        .split_once('?')
+        .map_or(address, |(address, _)| address);
     let bad = || -> Error {
         format!(
             "`discord:{address}` is not a Discord address: #<channel>, #<channel>/<message>, \
@@ -361,41 +403,255 @@ fn answer(
         &text,
     );
     sent.message.message_id = format!("#{channel}/{replying_to}");
-    async move {
-        let params = a2a_server::ServiceParams::new();
-        let answer = match wire.send_message(&params, sent).await {
-            Ok(SendMessageResponse::Message(answer)) => answer,
-            Ok(SendMessageResponse::Task(task)) => {
-                tracing::warn!(task = %task.id, "a Discord message was answered with a task");
-                return;
-            }
-            Err(error) => {
-                tracing::error!(%error, %channel, "a Discord message was not answered");
-                return;
-            }
-        };
-        let first = seen
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .first(&answer.message_id);
-        let text = answer.text().unwrap_or_default();
-        if !first || text.trim().is_empty() {
+    deliver(wire, http, seen, channel, Some(replying_to), sent)
+}
+
+/// Send `sent` through the wire, and post the answer in `channel` the first time it is seen,
+/// as a reply to `replying_to` when there is one.
+async fn deliver(
+    wire: Arc<Wire>,
+    http: Arc<Client>,
+    seen: Arc<Mutex<Seen>>,
+    channel: Id<ChannelMarker>,
+    replying_to: Option<Id<MessageMarker>>,
+    sent: SendMessageRequest,
+) {
+    let params = a2a_server::ServiceParams::new();
+    let answer = match wire.send_message(&params, sent).await {
+        Ok(SendMessageResponse::Message(answer)) => answer,
+        Ok(SendMessageResponse::Task(task)) => {
+            tracing::warn!(task = %task.id, "a Discord message was answered with a task");
             return;
         }
-        let nobody = AllowedMentions::default();
-        for (index, part) in chunks(text, LIMIT).iter().enumerate() {
-            let mut post = http
-                .create_message(channel)
-                .content(part)
-                .allowed_mentions(Some(&nobody));
-            if index == 0 {
-                post = post.reply(replying_to).fail_if_not_exists(false);
-            }
-            if let Err(error) = post.await {
-                tracing::error!(%error, %channel, "an answer could not be posted to Discord");
-                return;
+        Err(error) => {
+            tracing::error!(%error, %channel, "a Discord message was not answered");
+            return;
+        }
+    };
+    let first = seen
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .first(&answer.message_id);
+    let text = answer.text().unwrap_or_default();
+    if !first || text.trim().is_empty() {
+        return;
+    }
+    let nobody = AllowedMentions::default();
+    for (index, part) in chunks(text, LIMIT).iter().enumerate() {
+        let mut post = http
+            .create_message(channel)
+            .content(part)
+            .allowed_mentions(Some(&nobody));
+        if index == 0
+            && let Some(message) = replying_to
+        {
+            post = post.reply(message).fail_if_not_exists(false);
+        }
+        if let Err(error) = post.await {
+            tracing::error!(%error, %channel, "an answer could not be posted to Discord");
+            return;
+        }
+    }
+}
+
+/// Answer an interaction within Discord's 3 seconds, then send what it says through the wire:
+/// a click or a choice, a form's submission, or a form that would not open.
+async fn interaction(
+    wire: Arc<Wire>,
+    http: Arc<Client>,
+    seen: Arc<Mutex<Seen>>,
+    forms: Option<PathBuf>,
+    interaction: Interaction,
+) {
+    let Some(channel) = interaction.channel.as_ref().map(|channel| channel.id) else {
+        return;
+    };
+    let message = interaction.message.as_ref().map(|message| message.id);
+    let text = match (&interaction.kind, &interaction.data) {
+        (InteractionType::MessageComponent, Some(InteractionData::MessageComponent(data))) => {
+            let components = interaction
+                .message
+                .as_ref()
+                .and_then(|message| serde_json::to_value(&message.components).ok())
+                .unwrap_or_default();
+            let click = clicked(&data.custom_id, &data.values, &components);
+            match form_name(&data.custom_id) {
+                Some(name) => {
+                    match open(&http, &interaction, forms.as_deref(), name, &data.custom_id).await {
+                        // Opened: its submission is what wakes the bot.
+                        Ok(()) => return,
+                        Err(why) => {
+                            acknowledge(&http, &interaction).await;
+                            format!("{click}, and no form opened: {why}")
+                        }
+                    }
+                }
+                None => {
+                    acknowledge(&http, &interaction).await;
+                    click
+                }
             }
         }
+        (InteractionType::ModalSubmit, Some(InteractionData::ModalSubmit(data))) => {
+            acknowledge(&http, &interaction).await;
+            let components = serde_json::to_value(&data.components).unwrap_or_default();
+            submitted(&data.custom_id, &components)
+        }
+        (kind, _) => {
+            tracing::debug!(
+                kind = kind.kind(),
+                "a Discord interaction tsukuyomi does not handle"
+            );
+            return;
+        }
+    };
+    let person = interaction
+        .author_id()
+        .map_or_else(|| "someone".to_string(), |user| format!("discord:@{user}"));
+    let mut sent = request(&format!("#{channel}"), &person, &text);
+    sent.message.message_id = match message {
+        Some(message) => format!("#{channel}/{message}?interaction={}", interaction.id),
+        None => format!("#{channel}?interaction={}", interaction.id),
+    };
+    deliver(wire, http, seen, channel, message, sent).await;
+}
+
+/// Discord's first answer to an interaction: `body`, sent without the bot's token, which the
+/// interaction's own token replaces.
+async fn respond(http: &Client, interaction: &Interaction, body: &Value) -> Result<(), Error> {
+    let path = format!(
+        "interactions/{}/{}/callback",
+        interaction.id, interaction.token
+    );
+    let request = RequestBuilder::raw(Method::Post, path)
+        .use_authorization_token(false)
+        .json(body)
+        .build()?;
+    http.request::<Value>(request).await?;
+    Ok(())
+}
+
+/// "The message may change later": the person sees no error, and nothing changes yet.
+async fn acknowledge(http: &Client, interaction: &Interaction) {
+    // 6: DEFERRED_UPDATE_MESSAGE.
+    if let Err(error) = respond(http, interaction, &json!({ "type": 6 })).await {
+        tracing::warn!(%error, interaction = %interaction.id, "a Discord interaction was not acknowledged");
+    }
+}
+
+/// Open the form `name` from `forms` as the click's answer, or say why it did not open.
+async fn open(
+    http: &Client,
+    interaction: &Interaction,
+    forms: Option<&Path>,
+    name: &str,
+    custom_id: &str,
+) -> Result<(), String> {
+    let forms = forms.ok_or("the bot has no folder, so it keeps no forms")?;
+    let path = forms.join(format!("{name}.json"));
+    let text = std::fs::read_to_string(&path)
+        .map_err(|error| format!("{} cannot be read: {error}", path.display()))?;
+    let modal = modal(&text, custom_id).map_err(|why| format!("{}: {why}", path.display()))?;
+    // 9: MODAL.
+    respond(http, interaction, &json!({ "type": 9, "data": modal }))
+        .await
+        .map_err(|error| format!("Discord refused it: {error}"))
+}
+
+/// The form a `form:<name>` or `form:<name>:<extra>` button opens, when the name is one a file
+/// can have.
+fn form_name(custom_id: &str) -> Option<&str> {
+    let name = custom_id.strip_prefix("form:")?;
+    let name = name.split_once(':').map_or(name, |(name, _)| name);
+    let fine = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_';
+    (!name.is_empty() && name.bytes().all(fine)).then_some(name)
+}
+
+/// A stored form as the modal Discord opens: its `title` and `components`, with the click's
+/// `custom_id` as its own, so the submission says which form, and which extra, it was.
+fn modal(text: &str, custom_id: &str) -> Result<Value, String> {
+    let mut form: Value =
+        serde_json::from_str(text).map_err(|error| format!("not JSON: {error}"))?;
+    let shaped = form.get("title").is_some_and(Value::is_string)
+        && form.get("components").is_some_and(Value::is_array);
+    if !shaped {
+        return Err("not a Discord modal's data (a `title` and `components`)".into());
+    }
+    form["custom_id"] = Value::String(custom_id.to_string());
+    Ok(form)
+}
+
+/// A click or a choice in words: the button's label from the message, or the values chosen.
+fn clicked(custom_id: &str, values: &[String], components: &Value) -> String {
+    if values.is_empty() {
+        match find(components, custom_id)
+            .and_then(|c| c.get("label"))
+            .and_then(Value::as_str)
+        {
+            Some(label) => format!("clicked \"{label}\" ({custom_id})"),
+            None => format!("clicked {custom_id}"),
+        }
+    } else {
+        format!("chose {} in {custom_id}", values.join(", "))
+    }
+}
+
+/// A form's submission in words: which form, then each field's `custom_id` and value.
+fn submitted(custom_id: &str, components: &Value) -> String {
+    let mut fields = Vec::new();
+    collect(components, &mut fields);
+    let fields: Vec<String> = fields
+        .into_iter()
+        .map(|(id, value)| format!("{id}: {value}"))
+        .collect();
+    format!("submitted the form {custom_id}:\n{}", fields.join("\n"))
+}
+
+/// The component with `custom_id`, anywhere in `components`.
+fn find<'a>(components: &'a Value, custom_id: &str) -> Option<&'a Value> {
+    match components {
+        Value::Object(fields) => {
+            if fields.get("custom_id").and_then(Value::as_str) == Some(custom_id) {
+                return Some(components);
+            }
+            fields.values().find_map(|value| find(value, custom_id))
+        }
+        Value::Array(items) => items.iter().find_map(|item| find(item, custom_id)),
+        _ => None,
+    }
+}
+
+/// Every submitted value in `components`, with the `custom_id` of its field.
+fn collect(components: &Value, into: &mut Vec<(String, String)>) {
+    match components {
+        Value::Object(fields) => {
+            let id = fields.get("custom_id").and_then(Value::as_str);
+            let value = match (fields.get("value"), fields.get("values")) {
+                (Some(Value::String(value)), _) => Some(value.clone()),
+                (Some(Value::Bool(value)), _) => Some(value.to_string()),
+                (_, Some(Value::Array(values))) => Some(
+                    values
+                        .iter()
+                        .map(|value| {
+                            value
+                                .as_str()
+                                .map_or_else(|| value.to_string(), str::to_string)
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                ),
+                _ => None,
+            };
+            if let (Some(id), Some(value)) = (id, value) {
+                into.push((id.to_string(), value));
+                return;
+            }
+            for value in fields.values() {
+                collect(value, into);
+            }
+        }
+        Value::Array(items) => items.iter().for_each(|item| collect(item, into)),
+        _ => {}
     }
 }
 
@@ -451,6 +707,64 @@ fn chunks(text: &str, limit: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_form_button_names_a_form_a_file_can_have() {
+        assert_eq!(form_name("form:bug-report"), Some("bug-report"));
+        assert_eq!(form_name("form:bug_report:42"), Some("bug_report"));
+        for wrong in [
+            "deploy:prod",
+            "form:",
+            "form:../secrets",
+            "form:a/b",
+            "form::x",
+        ] {
+            assert_eq!(form_name(wrong), None, "{wrong}");
+        }
+    }
+
+    #[test]
+    fn a_stored_form_opens_with_the_clicks_custom_id() {
+        let form = r#"{"title": "Report a bug", "components": []}"#;
+        let opened = modal(form, "form:bug:7").unwrap();
+        assert_eq!(opened["custom_id"], "form:bug:7");
+        assert_eq!(opened["title"], "Report a bug");
+        assert!(
+            modal(r#"{"components": []}"#, "form:bug").is_err(),
+            "no title"
+        );
+        assert!(modal("not json", "form:bug").is_err());
+    }
+
+    #[test]
+    fn a_click_is_said_with_its_label_and_a_choice_with_its_values() {
+        let components = json!([{ "type": 1, "components": [
+            { "type": 2, "style": 1, "label": "Test", "custom_id": "deploy:test" },
+            { "type": 2, "style": 4, "label": "Production", "custom_id": "deploy:prod" }
+        ] }]);
+        assert_eq!(
+            clicked("deploy:prod", &[], &components),
+            "clicked \"Production\" (deploy:prod)"
+        );
+        assert_eq!(clicked("gone", &[], &components), "clicked gone");
+        let chosen = ["low".to_string(), "high".to_string()];
+        assert_eq!(
+            clicked("severity", &chosen, &components),
+            "chose low, high in severity"
+        );
+    }
+
+    #[test]
+    fn a_submission_is_said_field_by_field_in_rows_and_labels() {
+        let components = json!([
+            { "type": 1, "components": [{ "type": 4, "custom_id": "summary", "value": "it broke" }] },
+            { "type": 18, "component": { "type": 3, "custom_id": "severity", "values": ["High"] } }
+        ]);
+        assert_eq!(
+            submitted("form:bug:7", &components),
+            "submitted the form form:bug:7:\nsummary: it broke\nseverity: High"
+        );
+    }
 
     #[test]
     fn only_a_dm_or_a_mention_is_addressed_and_the_mention_is_dropped() {
@@ -510,6 +824,11 @@ mod tests {
             "in a thread"
         );
         assert_eq!(target("@5").unwrap(), Target::Person("5".into()));
+        assert_eq!(
+            target("#1/2?interaction=9").unwrap(),
+            place("1", Some("2")),
+            "a click points at its message"
+        );
         for wrong in ["1", "#", "#a", "#1/", "@", "@x", "#1/2/3/4"] {
             assert!(target(wrong).is_err(), "{wrong}");
         }

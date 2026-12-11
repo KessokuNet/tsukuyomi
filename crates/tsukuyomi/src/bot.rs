@@ -120,7 +120,11 @@ async fn platforms(config: &Config, store: Arc<SurrealRunStore>) -> Result<Vec<A
         platforms.push(Arc::new(A2a::bind(listener).await?));
     }
     if let Some(token) = config.discord()? {
-        platforms.push(Arc::new(Discord::new(token)));
+        let mut discord = Discord::new(token);
+        if let Some(folder) = config.folder() {
+            discord = discord.with_forms(folder.join("forms"));
+        }
+        platforms.push(Arc::new(discord));
     }
     // Delta answers where a `place` row says it may: the rows are how the agent invites
     // itself, so this reads them rather than any configuration.

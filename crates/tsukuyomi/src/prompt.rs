@@ -17,6 +17,10 @@
 //! <folder>/prompt.md.tera    the template, when the built-in one will not do
 //! ```
 //!
+//! A skill whose front matter has `metadata: platform: <name>` is listed only in that
+//! platform's conversations. tsukuyomi ships a few skills of its own ([`shipped`]), written
+//! out at start so `read` can open them, and found after every other scope.
+//!
 //! Nothing is searched for upward from the working directory: the `AGENTS.md` there is the
 //! repository's rules for coding agents, not the bot's persona.
 //!
@@ -98,8 +102,15 @@ impl Prompt {
         let mut context = Context::new();
         context.insert("name", &self.name);
         context.insert("platform", &platform);
+        context.insert(
+            "folder",
+            &self
+                .folder
+                .as_ref()
+                .map(|folder| folder.display().to_string()),
+        );
         context.insert("persona", &self.persona());
-        context.insert("skills", &self.skills(loud));
+        context.insert("skills", &self.skills(platform, loud));
         Ok(self.tera.render(TEMPLATE, &context)?.trim().to_string())
     }
 
@@ -131,7 +142,9 @@ impl Prompt {
         (!text.is_empty()).then(|| text.to_string())
     }
 
-    fn skills(&self, loud: bool) -> Option<String> {
+    /// The catalog for a conversation on `platform`: every skill, less those that belong to
+    /// another platform.
+    fn skills(&self, platform: Option<&str>, loud: bool) -> Option<String> {
         let own = self.folder.iter().map(|folder| Scope {
             kind: ScopeKind::Project,
             root: folder.join("skills"),
@@ -147,7 +160,19 @@ impl Prompt {
                 tracing::debug!(%path, %error, "a skill is left out");
             }
         }
-        to_prompt(&found.skills)
+        let here: Vec<_> = found
+            .skills
+            .into_iter()
+            .filter(|skill| {
+                let wanted = skill
+                    .properties
+                    .metadata
+                    .get("platform")
+                    .map(String::as_str);
+                wanted.is_none() || wanted == platform
+            })
+            .collect();
+        to_prompt(&here)
     }
 }
 
@@ -161,6 +186,34 @@ pub fn user_scopes() -> Vec<Scope> {
         })
         .into_iter()
         .collect()
+}
+
+/// The skills tsukuyomi ships, by name.
+const SHIPPED: &[(&str, &str)] = &[("discord", include_str!("../skills/discord/SKILL.md"))];
+
+/// Write the skills tsukuyomi ships into `root` (each a `<name>/SKILL.md`, replacing what an
+/// older version wrote), and the scope that finds them: last, so a skill of the bot's own or
+/// its person's by the same name wins.
+pub fn shipped(root: &std::path::Path) -> std::io::Result<Scope> {
+    for (name, text) in SHIPPED {
+        let folder = root.join(name);
+        std::fs::create_dir_all(&folder)?;
+        std::fs::write(folder.join("SKILL.md"), text)?;
+    }
+    Ok(Scope {
+        kind: ScopeKind::User,
+        root: root.to_path_buf(),
+    })
+}
+
+/// Where [`shipped`] writes by default: `$XDG_CACHE_HOME/tsukuyomi/skills`, else
+/// `~/.cache/tsukuyomi/skills`.
+pub fn shipped_root() -> Option<PathBuf> {
+    let cache = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| std::env::home_dir().map(|home| home.join(".cache")))?;
+    Some(cache.join("tsukuyomi").join("skills"))
 }
 
 /// Why the prompt cannot be built.
@@ -228,8 +281,7 @@ mod tests {
         .unwrap();
         let system = prompt.system(None).unwrap();
         assert!(
-            system
-                .starts_with("You are Kaguya.\n\nYou keep the house.\n\nThis is one conversation"),
+            system.starts_with("You are Kaguya.\n\nYou keep the house.\n\nYour folder is "),
             "{system}"
         );
     }
@@ -256,12 +308,7 @@ mod tests {
         );
 
         std::fs::remove_file(&path).unwrap();
-        assert!(
-            prompt
-                .system(None)
-                .unwrap()
-                .starts_with("This is one conversation")
-        );
+        assert!(prompt.system(None).unwrap().starts_with("Your folder is "));
     }
 
     #[test]
@@ -295,6 +342,18 @@ mod tests {
         assert!(system.contains("Kept by the bot."), "{system}");
         assert!(!system.contains("Kept by the user."), "{system}");
         assert!(system.contains("Only the user has this."), "{system}");
+    }
+
+    #[test]
+    fn a_platforms_skill_is_listed_only_on_that_platform() {
+        let folder = tempfile::tempdir().unwrap();
+        let shipped_to = tempfile::tempdir().unwrap();
+        let scopes = vec![shipped(shipped_to.path()).unwrap()];
+        let prompt = Prompt::new(None, Some(folder.path().into()), scopes).unwrap();
+        let discord = prompt.system(Some("discord")).unwrap();
+        assert!(discord.contains("<name>\ndiscord\n</name>"), "{discord}");
+        let a2a = prompt.system(Some("a2a")).unwrap();
+        assert!(!a2a.contains("<available_skills>"), "{a2a}");
     }
 
     #[test]

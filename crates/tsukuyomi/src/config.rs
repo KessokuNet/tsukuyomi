@@ -24,7 +24,7 @@ use serde::Deserialize;
 use stable_eyre::eyre::{Context, Result, bail};
 use tsukuyomi_store::{Auth, DEFAULT_URL, SurrealConfig};
 
-use crate::prompt::{Prompt, user_scopes};
+use crate::prompt::{Prompt, shipped, shipped_root, user_scopes};
 
 /// The file, when `TSUKUYOMI_CONFIG` does not name another.
 pub const FILE: &str = "tsukuyomi.toml";
@@ -317,11 +317,22 @@ impl Config {
     /// keeps in `~/.agents/skills`. A folder that is not there, or a template in it that does
     /// not render, is an error now rather than on the first turn.
     pub fn prompt(&self) -> Result<Prompt> {
-        let folder = self.agent.folder.as_ref().map(|folder| match &self.home {
+        let mut scopes = user_scopes();
+        if let Some(root) = shipped_root() {
+            scopes
+                .push(shipped(&root).with_context(|| {
+                    format!("writing tsukuyomi's skills to {}", root.display())
+                })?);
+        }
+        Ok(Prompt::new(self.agent.name.clone(), self.folder(), scopes)?)
+    }
+
+    /// The bot folder, `[agent].folder`, a relative one resolved against this file's folder.
+    pub fn folder(&self) -> Option<PathBuf> {
+        self.agent.folder.as_ref().map(|folder| match &self.home {
             Some(home) if folder.is_relative() => home.join(folder),
             _ => folder.clone(),
-        });
-        Ok(Prompt::new(self.agent.name.clone(), folder, user_scopes())?)
+        })
     }
 
     /// The profile this bot runs on, with the provider it names.

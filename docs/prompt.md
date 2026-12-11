@@ -1,8 +1,8 @@
 # The system prompt
 
 Status: the builder runs (`crates/tsukuyomi/src/prompt.rs`, its template
-`prompt.md.tera`); skills are discovered and listed. tsukuyomi ships no skills
-yet, and memory has no line because there is no recall to point at.
+`prompt.md.tera`); skills are discovered and listed. tsukuyomi ships one skill,
+`discord`; memory has no line because there is no recall to point at.
 
 pots' prompt (`src/bot/prompt.ts`, 738 lines) is the reference for *what* a bot
 has to know, not for where it lives. pots says all of it up front, in every
@@ -47,8 +47,12 @@ Passed over: `agent-skills` (parse and validate, no discovery or catalog),
 1. the bot folder's `skills/` (a bot may write skills for itself);
 2. `~/.agents/skills/`, the skills its person keeps for every agent (not
    `~/.claude/skills`, which is one coding tool's own);
-3. later, the skills tsukuyomi ships, compiled in and written out to a cache
-   folder so `read` can open them.
+3. the skills tsukuyomi ships (`crates/tsukuyomi/skills/`), compiled in and
+   written out at start to `$XDG_CACHE_HOME/tsukuyomi/skills` (else
+   `~/.cache/tsukuyomi/skills`) so `read` can open them.
+
+A skill whose front matter has `metadata: platform: <name>` (the standard
+`metadata` map) is listed only in that platform's conversations.
 
 Nothing is searched for upward from the working directory: tsukuyomi runs in a
 checkout whose `AGENTS.md` and skills are for the coding agents working on it.
@@ -78,11 +82,9 @@ shows from the next turn on.
   text it will want to find again, the conversation tables as a record to read
   and never rewrite.
 * `children`: when to hand work to a child, briefs, waiting, stopping.
-* `discord`: what Discord adds beyond `send`/`react`/`call`: components
-  (buttons, selects, modals, the layout components) built with `call`, threads,
-  limits. One skill per platform, offered only in that platform's
-  conversations. Components need the gateway's interactions delivered back to
-  the bot first; until they are, the skill would point at half a mechanism.
+* `discord` (shipped): what Discord adds beyond `send`/`react`/`call`:
+  components built with `call`, clicks coming back, forms kept in the bot
+  folder's `forms/`, threads, limits. Listed only in Discord conversations.
 * `skills`: how to write a skill, so the bot can keep what it learned how to do.
 
 ## The system prompt
@@ -95,15 +97,19 @@ never point at a mechanism the bot does not have.
 |---|---|
 | `name` | `[agent].name` |
 | `persona` | the bot folder's `AGENTS.md`, trimmed, read again for every turn |
+| `folder` | the bot folder's path, so the bot can change its own files |
 | `platform` | the namespace of the conversation's context id: `discord`, `a2a`, … |
-| `skills` | the `<available_skills>` catalog, found again for every turn |
+| `skills` | the `<available_skills>` catalog for this platform, found again for every turn |
 
-The built-in template (`prompt.md.tera`), about 80 words before the skill list:
+The built-in template (`prompt.md.tera`), about 100 words before the skill list:
 
 ```markdown
 You are {name}.
 
 {persona}
+
+Your folder is {folder}. Its AGENTS.md, above, and its skills/ are yours to
+change.
 
 This is one conversation, on {platform}. Each message in it comes headed with
 its address and who sent it.

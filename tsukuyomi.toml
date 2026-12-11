@@ -48,7 +48,7 @@ url = "nats://127.0.0.1:4222"
 # [agent]
 # profile = "coder"                 # the default is `main`, or the only profile there is
 # name = "Kaguya"                   # what the prompt's first line calls the bot
-# folder = "bots/kaguya"            # its AGENTS.md, skills/ and optional prompt.md.tera,
+# folder = "bots/kaguya"            # its AGENTS.md, skills/, forms/ and optional prompt.md.tera,
 #                                   # relative to this file; without it, only the core prompt
 
 # --- the A2A wire ------------------------------------------------------------------
