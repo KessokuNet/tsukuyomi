@@ -116,7 +116,7 @@ impl Discord {
 
 #[async_trait]
 impl Platform for Discord {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "discord"
     }
 

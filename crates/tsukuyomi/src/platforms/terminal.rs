@@ -28,7 +28,7 @@ impl Terminal {
 
 #[async_trait]
 impl Platform for Terminal {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "terminal"
     }
 

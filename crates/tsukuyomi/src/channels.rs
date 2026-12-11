@@ -54,6 +54,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -166,7 +167,11 @@ pub struct Answer {
 pub type Reply = Result<Arc<Answer>, Arc<str>>;
 
 /// What a context's task does with its arrivals: run one turn.
-#[async_trait]
+///
+/// The return type is written out rather than left as `async fn` for one reason: the
+/// future has to be `Send` so the hub can spawn it, and an `async fn` in a trait promises
+/// nothing about auto traits. Implementations still write `async fn`; only the trait method
+/// spells the bound.
 pub trait Turns: Send + Sync + 'static {
     /// Run one turn for `context` with the arrivals that were waiting for it, and say what
     /// the bot answered.
@@ -177,7 +182,11 @@ pub trait Turns: Send + Sync + 'static {
     /// An error ends nothing: it is logged, the context stays open, and the next arrival gets
     /// its own turn. A turn that cannot recover says so in what it returns rather than taking
     /// the channel down with it.
-    async fn turn(&self, context: &ContextId, arrivals: &[Arrival]) -> Result<String, TurnError>;
+    fn turn(
+        &self,
+        context: &ContextId,
+        arrivals: &[Arrival],
+    ) -> impl Future<Output = Result<String, TurnError>> + Send;
 }
 
 /// The door into the contexts, as a wire sees it: hand an arrival over and be owed its answer.
@@ -498,7 +507,6 @@ mod tests {
         }
     }
 
-    #[async_trait]
     impl Turns for Scripted {
         async fn turn(
             &self,

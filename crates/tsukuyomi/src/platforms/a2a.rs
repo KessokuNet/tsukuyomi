@@ -54,7 +54,7 @@ impl A2a {
 
 #[async_trait]
 impl Platform for A2a {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "a2a"
     }
 

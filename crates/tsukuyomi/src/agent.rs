@@ -17,7 +17,6 @@
 
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use rig_agent::run::RunSpec;
 use tsukuyomi_core::{ContextBudget, Driver, Model, RunConfig, RunStore, Stop, ToolDef, ToolHost};
 
@@ -88,7 +87,6 @@ impl Agent {
     }
 }
 
-#[async_trait]
 impl Turns for Agent {
     async fn turn(&self, context: &ContextId, arrivals: &[Arrival]) -> Result<String, TurnError> {
         let config = RunConfig::new(self.spec.clone()).with_tools(&self.tools)?;

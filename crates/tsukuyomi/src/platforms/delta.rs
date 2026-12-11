@@ -366,7 +366,7 @@ impl DeltaPlatform {
 
 #[async_trait]
 impl Platform for DeltaPlatform {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "delta"
     }
 

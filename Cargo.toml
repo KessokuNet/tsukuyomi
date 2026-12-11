@@ -72,6 +72,11 @@ ulid = "1.2"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+# The 2018-idiom lints, on. Edition 2024 code should not carry its predecessor's
+# habits, and an elided lifetime the compiler infers is not the same thing as one
+# written down. A group needs a negative priority so one lint inside it can still
+# be raised or lowered on its own.
+rust_2018_idioms = { level = "warn", priority = -1 }
 
 [workspace.lints.clippy]
 print_stdout = "allow"

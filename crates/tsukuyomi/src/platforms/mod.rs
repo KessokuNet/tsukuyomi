@@ -63,11 +63,21 @@ pub type Error = Box<dyn std::error::Error + Send + Sync>;
 pub type Stop = watch::Receiver<bool>;
 
 /// A surface the bot is plugged into.
+///
+/// `#[async_trait]` stays for one reason: `run` is `async`, and an `async fn` in a trait is not
+/// dyn compatible (E0038), while platforms are held as `Arc<dyn Platform>` so that one process
+/// can serve them side by side. The attribute boxes the future, which is what makes the trait
+/// usable behind a pointer. A platform that is only ever used generically does not need this
+/// shape; the hub does.
 #[async_trait]
 pub trait Platform: Send + Sync + 'static {
     /// What this platform is called: its wire's namespace, and its name in logs. One word,
     /// with no `:` — the wire adds the separator.
-    fn name(&self) -> &str;
+    ///
+    /// `&'static str`, not `&str`, because the name is a constant. It cannot be a `const fn`:
+    /// a trait impl's method may not be `const` on stable (E0379), and an associated const
+    /// cannot be read through `dyn Platform`.
+    fn name(&self) -> &'static str;
 
     /// Whether this platform vouches for who its messages are from, so its wire may read
     /// the sender it names. A chat gateway does; an open endpoint does not.
@@ -336,7 +346,7 @@ mod tests {
 
     #[async_trait]
     impl Platform for Echo {
-        fn name(&self) -> &str {
+        fn name(&self) -> &'static str {
             "echo"
         }
         async fn run(&self, _wire: Arc<Wire>, _stop: Stop) -> Result<(), Error> {
