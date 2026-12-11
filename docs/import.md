@@ -58,7 +58,7 @@ Per table:
 | `pots_bot_routine_runs` | `routine_run` | `id`→id, `routine`→link, `started_at`/`ended_at`→datetimes, `result`→`result`, `exit_code`→`exit_code`, `output`→`output` |
 | `pots_gw_messages`/`events` | `entry` and `conversation` (the only source of entries) | read from the export: a row carries `address`, `place`, `channel`, `person`, `at` (epoch ms), `from_me` (0/1), `id`, `mentions_me`, `components_public`. `place` is the conversation key — the one place a real address exists — so the conversation's `key` should come from here, not from the numeric `pi_conversations` id; `at` → datetime; `from_me` → `role` (`assistant` when 1, `user` when 0); the message `id` keeps its pots string as the entry's `message_id` so redelivery still dedupes |
 | `pi_conversations` | `conversation` | Every row becomes a `conversation` keyed **`pots:<rid>`** (`rid` is a number; `conversation.key` is required and unique, and the source has no address), counted as synthesized; `kind` keeps its default. `record.parent.conversationId`, when that row is in the export, becomes `parent` pointing at **that row's `pots:<rid>`** — never a log conversation, since there is no cross-space id to join on; a parent outside the export is counted lost. `owner_conversation_id` is the owner, not the parent, and is unused; `parent_at` has no column and is reported lost |
-| `pi_entries` | **nothing** | `record.model[]` is the model's context — user turns, assistant tool calls, tool results — and there is no id or address field on it. Counted over the export (`scripts/count-pi-joins.py`): 71,403 records, 71,386 parsed, **17 unparseable**; 4,384 user turns, of which 2,253 are `[wake]` prompts. 1,122 of those carry a `Place:` line and **1,119 name a conversation the log also has** (3 name one it does not). It is a text header, and it creates no rows: the log is the only source of entries, so these counts are a diagnostic in the report, not a mapping |
+| `pi_entries` | **nothing** | `record.model[]` is the model's context — user turns, assistant tool calls, tool results — and there is no id or address field on it. Counted over the export (`scripts/count-pi-joins.py`): **184,540 rows, every one of them a string `record`, every one parsed, 0 unparseable**; 11,174 user turns, of which 5,157 are `[wake]` prompts. 2,111 of those carry a `Place:` line and **2,107 name a conversation the log also has** (4 name one it does not). It is a text header, and it creates no rows: the log is the only source of entries, so these counts are a diagnostic in the report, not a mapping |
 | `pi_tasks` | — | `abort_requested` and `background` are the numeric-flag case; they have no target column today |
 | `pi_submissions`, `pi_documents`, `pi_document_revisions`, `pi_record_ids`, `pi_meta:*` | — | pi-durable's own bookkeeping: id minting, drafts, documents. Not a transcript; counted in the report |
 
@@ -72,7 +72,7 @@ Two paths can create a conversation row, and they must not both own the same one
    context id (`discord:#123`).
 2. **`pi_*` supplies lineage, and nothing else.** `pi_entries.record.model` is the model's own
    context; there is no id or address field on it. A `[wake]` prompt's header names a place
-   (`Place: Test guild #general (discord:#1435971910830915708, channel)`) and 1,119 of them
+   (`Place: Test guild #general (discord:#1435971910830915708, channel)`) and 2,107 of them
    name one the log has — but it is parsed text, it creates no rows, and it is counted for the
    report rather than used as a join.
 
@@ -113,44 +113,96 @@ index, `cited` needs the entry index, and both need the runtime id map first.
 ## How those counts were taken
 
 The numbers above come from the export itself, not from a sample of conversations: the file is
-the data. Each `pi_entries` row's `record` was parsed as JSON and its `model[]` items classified
-by role and by `content` part type, with a `Place:` line matched on the user turns:
+the data. Three properties of the export decide whether a reader sees the table or part of it,
+and the counter knows all three:
+
+* A `record` is a **SurrealQL string in either quote style**. On one 1,000-row line 418 rows are
+  single-quoted and 582 are double-quoted — the exporter picks whichever needs fewer escapes.
+  A reader that knows one style reads 41% of the table and calls the rest absent.
+* One backslash escapes **one** character, so `\'` is an apostrophe inside the JSON text. A pattern
+  that requires two backslashes drops every row containing a contraction.
+* A row begins at its `id` field, and the marker for it can occur **inside** a record's text (a
+  tool result listing ids). Row starts are therefore found outside string literals only, in a
+  delimiter-aware scan, not by splitting the line on the marker.
+
+The counter's extraction, in full:
 
 ```python
-# for every record: '...' in the pi_entries TABLE DATA block
-doc = json.loads(unescaped_record)
-for item in doc.get("model") or []:
-    role = item.get("role")
-    text = item.get("content") if isinstance(item.get("content"), str) else joined_parts(item)
-    if role == "user" and "[wake]" in text:
-        m = re.search(r"^Place: .*?\((\S+), (\w+)\)", text, re.M)
+ROW = re.compile(r", id: pi_entries:([A-Za-z0-9_]+)")
+TOKEN = re.compile(r"""'|"|, id: pi_entries:""")
+STRING = {
+    "'": re.compile(r"'(?:[^'\\]|\\.)*'"),
+    '"': re.compile(r'"(?:[^"\\]|\\.)*"'),
+}
+
+def row_starts(line: str) -> list[re.Match[str]]:
+    """The `id` field of every row on an INSERT line, skipping string contents."""
+    found = []
+    position = 0
+    while True:
+        token = TOKEN.search(line, position)
+        if token is None:
+            return found
+        if token.group(0) in STRING:
+            string = STRING[token.group(0)].match(line, token.start())
+            position = string.end() if string else token.start() + 1
+            continue
+        found.append(ROW.match(line, token.start()))
+        position = token.end()
 ```
+
+each row's `record` is then parsed as JSON and its `model[]` items classified by role and by
+`content` part type, with a `Place:` line matched on the user turns.
 
 Run against the export, the counter prints:
 
 ```
 log places seen:                     19
-pi_entries records seen:             71403
-  parsed:                            71386
-  unparseable (JSON):                17
-user turns:                          4384
-  [wake] prompts:                    2253
-    with a Place: line:              1122
-      address in the log:            1119
-      address not in the log:        3
-    [wake] with no Place: line:      1131
-  not a wake prompt:                 2131
-non-attaching user turns:            3265 = 1131 + 2131
+pi_entries rows seen:                184540
+  duplicate ids:                     0
+  with a record field:               184540
+    parsed:                          184540
+    unparseable (JSON):              0
+  without a record field:            0
+model items:                         {'assistant': 83944, 'toolResult': 86436, 'system': 2986, 'user': 11174}
+user turns:                          11174
+  [wake] prompts:                    5157
+    with a Place: line:              2111
+      address in the log:            2107
+      address not in the log:        4
+    [wake] with no Place: line:      3046
+  not a wake prompt:                 6017
+Place: kinds:                        {'channel': 777, 'DM': 1334}
+non-attaching user turns:            9067 = 3046 (wake, no Place) + 6017 (not a wake) + 4 (wake, address absent from log)
+non-wake openings (first 5):
+    4342  '[new events] new events '
+     540  '[message from the main a'
+     365  '[brief from the main age'
+     145  '[brief from routine news'
+     114  'The conversation history'
 ```
 
-Two numbers matter beyond the headline: the **17 unparseable records** are rows no converter
-will see, and the **1,131 `[wake]` prompts with no `Place:` line** are model context that names
-no conversation at all. Both belong in the import report by count, so a change in pots' prompt
-format shows up as a number rather than a quietly smaller history.
+The row count is checked, not asserted: the same `INSERT` statements were imported into a
+scratch database (`tsukuyomi_typetest/pots_restore`, `OPTION IMPORT;` first) and the table counts
+**184,540** there too, every row with a string `record` and no `id` twice. Before that check the
+counter had reported 184,562 rows with 22 duplicates; the excess was the marker text appearing
+inside record content, which is what the delimiter-aware scan removed.
 
-The counter needed two passes to be right, and that is worth knowing: the export writes
-`pi_entries` before `pots_gw_messages`, so a single pass resolves every address against an empty
-set — it reported 0 of 1,122 and looked like a finding.
+**These replace the earlier readings in this document** (71,403 records, 4,384 user turns, 2,253
+`[wake]` prompts, 17 unparseable). Those came from a reader that knew only single-quoted records
+and mis-handled `\'`; it saw 41% of the table (75,655 of 184,540), and its "17 unparseable" were
+rows it could not reach rather than rows that were broken. With the whole table read, **no record
+fails to parse**.
+
+Two numbers matter beyond the headline: the **3,046 `[wake]` prompts with no `Place:` line** are
+model context that names no conversation at all, and the **4 whose `Place:` line names a
+conversation the log does not have** are the only ones where text and log disagree. Both belong
+in the import report by count, so a change in pots' prompt format shows up as a number rather
+than a quietly smaller history.
+
+The counter needs two passes: the export writes `pi_entries` before `pots_gw_messages`, so a
+single pass resolves every address against an empty set — it reported 0 of 2,111 and looked like
+a finding.
 
 ## `run`, `step` and `tool_call` have no source
 
