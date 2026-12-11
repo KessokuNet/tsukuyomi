@@ -296,8 +296,22 @@ pub enum ApiType {
     OpenaiCompletions,
     /// Anthropic's `/messages`.
     AnthropicMessages,
+    /// TypeSafe's System One, `POST /systemone`: a decision model (Jev, or Kev on llama.cpp,
+    /// or OpenRouter's route) that answers yes-or-no questions with probabilities. A judge,
+    /// not a model that can hold a conversation.
+    TypesafeSystemOne,
+    /// OpenAI's Decisions API, `POST /decisions`: the same kind of judge, from OpenAI.
+    OpenaiDecisions,
     /// No network at all: the offline stub, for a checkout with no endpoint to point at.
     Dummy,
+}
+
+impl ApiType {
+    /// Whether this wire is a classifier: it answers questions about a state, and cannot be
+    /// the bot's own model.
+    pub fn classifies(self) -> bool {
+        matches!(self, Self::TypesafeSystemOne | Self::OpenaiDecisions)
+    }
 }
 
 /// `[judge]`: the model asked whether a message that was not addressed to the bot is one it

@@ -56,6 +56,7 @@ pub mod channels;
 pub mod children;
 pub mod config;
 pub mod embed;
+pub mod decisions;
 pub mod judge;
 pub mod env;
 pub mod memory;

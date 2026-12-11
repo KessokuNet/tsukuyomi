@@ -26,8 +26,10 @@
 //! What a task does with the arrivals is [`Turns`], not this module: the gate, the store write
 //! and the loop belong to the implementor. The hub owns only that the turns of one context
 //! happen one at a time and that nothing handed to it is dropped. Arrivals that queue up
-//! while a turn runs are handed over as one batch — the unread delta a turn carries — rather
-//! than replayed as one turn each.
+//! while a turn runs are offered to it first ([`Steer`]), as a person reads a correction that
+//! came in while they were typing; what it does not take is handed over as one batch — the
+//! unread delta a turn carries — rather than replayed as one turn each. A batch nobody
+//! addressed can wait for people to stop ([`Debounce`]), so a burst is judged once.
 //!
 //! # Who is owed the answer
 //!
@@ -63,6 +65,7 @@ use std::fmt;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use std::collections::VecDeque;
 
@@ -245,11 +248,15 @@ pub trait Turns: Send + Sync + 'static {
     /// An error ends nothing: it is logged, the context stays open, and the next arrival gets
     /// its own turn. A turn that cannot recover says so in what it returns rather than taking
     /// the channel down with it.
+    ///
+    /// `steer` holds what arrives while the turn runs; a turn that can read it mid-way takes
+    /// it ([`Steer::take`]), and what it leaves is the next batch.
     fn turn(
         &self,
         context: &ContextId,
         arrivals: &[Arrival],
         watchers: &Watchers,
+        steer: &Steer,
     ) -> impl Future<Output = Result<String, TurnError>> + Send;
 }
 
@@ -301,6 +308,7 @@ pub enum Error {
 pub struct Hub<T: Turns> {
     turns: Arc<T>,
     capacity: usize,
+    debounce: Option<Debounce>,
     contexts: Mutex<HashMap<ContextId, Running>>,
     closed: AtomicBool,
 }
@@ -329,9 +337,16 @@ impl<T: Turns> Hub<T> {
         Self {
             turns: Arc::new(turns),
             capacity: capacity.max(1),
+            debounce: None,
             contexts: Mutex::new(HashMap::new()),
             closed: AtomicBool::new(false),
         }
+    }
+
+    /// The same hub, letting a batch nobody addressed wait as `debounce` says before its turn.
+    pub fn with_debounce(mut self, debounce: Debounce) -> Self {
+        self.debounce = Some(debounce);
+        self
     }
 
     /// How many contexts have a task now.
@@ -466,7 +481,12 @@ impl<T: Turns> Hub<T> {
             });
         }
         let (arrivals, queue) = mpsc::channel(self.capacity);
-        let task = tokio::spawn(serve(self.turns.clone(), context.clone(), queue));
+        let task = tokio::spawn(serve(
+            self.turns.clone(),
+            context.clone(),
+            queue,
+            self.debounce,
+        ));
         contexts.insert(
             context.clone(),
             Running {
@@ -496,13 +516,115 @@ impl<T: Turns> Hub<T> {
     }
 }
 
+/// How long a context waits for people to stop before it hands a batch over, as pots' waker.
+///
+/// A batch with nothing addressed to the bot waits until `quiet` has passed with no new
+/// arrival, and never longer than `most` after its first. An addressed arrival ends the wait
+/// at once: a mention or a DM is answered now, with whatever came before it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Debounce {
+    /// The quiet after the last arrival that ends the wait.
+    pub quiet: Duration,
+    /// The longest a batch waits after its first arrival.
+    pub most: Duration,
+}
+
+impl Debounce {
+    /// pots' `debounceMs` and `debounceMaxMs`: 3s after the last, 20s after the first.
+    pub const POTS: Self = Self {
+        quiet: Duration::from_secs(3),
+        most: Duration::from_secs(20),
+    };
+}
+
+/// What arrived in a context while its turn ran, for that turn to take.
+///
+/// A turn takes it when it can read it — between two model calls, with a tool batch's
+/// results — and those arrivals are then part of the turn: their waiters get its answer. What
+/// the turn did not take is the next batch, as before. An arrival somebody is watching waits
+/// for a turn of its own, whose fragments it can see from the start.
+#[derive(Default)]
+pub struct Steer(Mutex<Steering>);
+
+#[derive(Default)]
+struct Steering {
+    waiting: Vec<Pending>,
+    taken: Vec<Pending>,
+}
+
+impl Steer {
+    /// Nothing to take: for a turn run outside a hub.
+    pub fn none() -> Self {
+        Self::default()
+    }
+
+    /// The arrivals waiting now, which join the running turn.
+    pub fn take(&self) -> Vec<Arrival> {
+        let mut steering = self.lock();
+        let (taken, watched): (Vec<Pending>, Vec<Pending>) = std::mem::take(&mut steering.waiting)
+            .into_iter()
+            .partition(|pending| pending.watcher.is_none());
+        steering.waiting = watched;
+        let arrivals = taken
+            .iter()
+            .map(|pending| pending.arrival.clone())
+            .collect();
+        steering.taken.extend(taken);
+        arrivals
+    }
+
+    fn push(&self, pending: Pending) {
+        self.lock().waiting.push(pending);
+    }
+
+    fn into_parts(self) -> (Vec<Pending>, Vec<Pending>) {
+        let steering = self
+            .0
+            .into_inner()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (steering.taken, steering.waiting)
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Steering> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
 /// One context's task: take arrivals in order, run one turn at a time, answer the waiters.
-async fn serve<T: Turns>(turns: Arc<T>, context: ContextId, mut queue: mpsc::Receiver<Pending>) {
+async fn serve<T: Turns>(
+    turns: Arc<T>,
+    context: ContextId,
+    mut queue: mpsc::Receiver<Pending>,
+    debounce: Option<Debounce>,
+) {
     let mut answered: VecDeque<(String, Arc<Answer>)> = VecDeque::new();
-    while let Some(first) = queue.recv().await {
-        let mut batch = vec![first];
+    // What arrived during the last turn and was not taken by it: the next batch's start.
+    let mut carried: Vec<Pending> = Vec::new();
+    let mut open = true;
+    loop {
+        let mut batch = std::mem::take(&mut carried);
+        if batch.is_empty() {
+            match queue.recv().await {
+                Some(first) => batch.push(first),
+                None => break,
+            }
+        }
         while let Ok(next) = queue.try_recv() {
             batch.push(next);
+        }
+        if let Some(debounce) = debounce {
+            let started = tokio::time::Instant::now();
+            let latest = started + debounce.most;
+            while open && !batch.iter().any(|pending| pending.arrival.addressed) {
+                let until = (tokio::time::Instant::now() + debounce.quiet).min(latest);
+                match tokio::time::timeout_at(until, queue.recv()).await {
+                    Ok(Some(next)) => batch.push(next),
+                    Ok(None) => open = false,
+                    Err(_) => break,
+                }
+            }
         }
 
         let mut arrivals = Vec::with_capacity(batch.len());
@@ -537,13 +659,36 @@ async fn serve<T: Turns>(turns: Arc<T>, context: ContextId, mut queue: mpsc::Rec
             arrivals.push(arrival);
         }
         if arrivals.is_empty() {
-            continue;
+            if open {
+                continue;
+            }
+            break;
         }
 
-        let turn = turns.turn(&context, &arrivals, &watchers).await;
+        // While the turn runs, what arrives is offered to it rather than left in the queue.
+        let steer = Steer::default();
+        let turn = {
+            let running = turns.turn(&context, &arrivals, &watchers, &steer);
+            tokio::pin!(running);
+            loop {
+                tokio::select! {
+                    turn = &mut running => break turn,
+                    next = queue.recv(), if open => match next {
+                        Some(next) => steer.push(next),
+                        None => open = false,
+                    },
+                }
+            }
+        };
         // The fragments end before the answer is sent, so a watcher that drains them and then
         // awaits its reply never waits on a stream nobody will close.
         drop(watchers);
+        let (taken, left) = steer.into_parts();
+        carried = left;
+        for Pending { arrival, reply, .. } in taken {
+            waiters.extend(reply);
+            ids.extend(arrival.message_id);
+        }
         let reply: Reply = match turn {
             Ok(text) => Ok(Arc::new(Answer {
                 message_id: crate::id().to_string(),
@@ -570,6 +715,9 @@ async fn serve<T: Turns>(turns: Arc<T>, context: ContextId, mut queue: mpsc::Rec
                     answered.pop_front();
                 }
             }
+        }
+        if !open && carried.is_empty() {
+            break;
         }
     }
     tracing::debug!(context = %context, "a context's task ended");
@@ -628,6 +776,7 @@ mod tests {
             context: &ContextId,
             arrivals: &[Arrival],
             watchers: &Watchers,
+            _steer: &Steer,
         ) -> Result<String, TurnError> {
             let texts: Vec<String> = arrivals.iter().map(|it| it.text.clone()).collect();
             let answer = format!("{context} heard {}", texts.join(" + "));
@@ -713,6 +862,103 @@ mod tests {
         hub.shutdown().await;
         assert_eq!(hub.running(), 0);
         assert!(hub.deliver("slow", Arrival::say("three")).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn overheard_arrivals_wait_for_quiet_and_a_mention_ends_the_wait() {
+        let (notes, mut saw) = mpsc::unbounded_channel();
+        let hub = Hub::new(Scripted::new(notes)).with_debounce(Debounce {
+            quiet: Duration::from_millis(200),
+            most: Duration::from_secs(4),
+        });
+        hub.deliver("room", Arrival::say("one").overheard())
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        hub.deliver("room", Arrival::say("two").overheard())
+            .await
+            .unwrap();
+        assert_eq!(
+            next(&mut saw).await,
+            Saw::Turn {
+                context: "room".into(),
+                texts: vec!["one".into(), "two".into()],
+            }
+        );
+        assert_eq!(next(&mut saw).await, Saw::Done("room".into()));
+
+        // A mention does not wait out the quiet: it goes now, with what came before it.
+        let long = Hub::new(Scripted::new({
+            let (notes, rest) = mpsc::unbounded_channel();
+            saw = rest;
+            notes
+        }))
+        .with_debounce(Debounce {
+            quiet: Duration::from_secs(30),
+            most: Duration::from_secs(60),
+        });
+        long.deliver("room", Arrival::say("chatter").overheard())
+            .await
+            .unwrap();
+        long.deliver("room", Arrival::say("@bot hi")).await.unwrap();
+        assert_eq!(
+            next(&mut saw).await,
+            Saw::Turn {
+                context: "room".into(),
+                texts: vec!["chatter".into(), "@bot hi".into()],
+            }
+        );
+        hub.shutdown().await;
+    }
+
+    /// Takes what arrived meanwhile once its gate opens, and answers with all of it.
+    struct Steered {
+        gate: Arc<Semaphore>,
+    }
+
+    impl Turns for Steered {
+        async fn turn(
+            &self,
+            _: &ContextId,
+            arrivals: &[Arrival],
+            _: &Watchers,
+            steer: &Steer,
+        ) -> Result<String, TurnError> {
+            self.gate.acquire().await.expect("never closed").forget();
+            let mut texts: Vec<String> = arrivals.iter().map(|it| it.text.clone()).collect();
+            texts.extend(steer.take().into_iter().map(|it| it.text));
+            Ok(texts.join(" + "))
+        }
+    }
+
+    #[tokio::test]
+    async fn what_arrives_during_a_turn_can_join_it_and_shares_its_answer() {
+        let gate = Arc::new(Semaphore::new(0));
+        let hub = Hub::new(Steered { gate: gate.clone() });
+        let first = hub
+            .ask("room", Arrival::say("deploy it").identified("m1"))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let second = hub
+            .ask("room", Arrival::say("the staging one").identified("m2"))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        gate.add_permits(1);
+        let first = timeout(Duration::from_secs(5), first)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let second = timeout(Duration::from_secs(5), second)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.text, "deploy it + the staging one");
+        assert_eq!(first.message_id, second.message_id);
+        hub.shutdown().await;
     }
 
     #[tokio::test]

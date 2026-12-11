@@ -74,6 +74,11 @@ impl Provider {
                 "profile `{}` names the dummy, which is the offline model, not a provider",
                 resolved.profile
             ),
+            ApiType::TypesafeSystemOne | ApiType::OpenaiDecisions => bail!(
+                "profile `{}` names a classifier, which answers a judge's questions and cannot \
+                 hold a conversation; name it as `[judge] model`",
+                resolved.profile
+            ),
         };
         Ok(Self {
             model,

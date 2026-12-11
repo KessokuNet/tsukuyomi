@@ -1,0 +1,14 @@
+when:
+  path: /v1/decisions
+  method: POST
+  query_param: []
+  header:
+  - name: content-type
+    value: application/json
+  body: '{"input":"{\"team_member\": \"Kaguya\", \"what_this_team_member_is_responsible_for\": \"the deploys\", \"now\": \"2026-12-11T00:00:00Z\", \"place\": {\"address\": \"discord:#1\"}, \"conversation\": [{\"author\": \"discord:@3\", \"id\": \"discord:#1/2\", \"new\": true, \"text\": \"is the deploy done?\", \"time\": \"2026-12-11T00:00:00Z\"}], \"new_events\": [{\"author\": \"discord:@3\", \"id\": \"discord:#1/2\", \"text\": \"is the deploy done?\"}]}","model":"gpt-decisions","questions":[{"instructions":"x","name":"related","type":"predicate"},{"instructions":"x","name":"respond","type":"predicate"}]}'
+then:
+  status: 200
+  header:
+  - name: content-type
+    value: application/json
+  body: '{"answers":[{"name":"related","probability":0.2,"type":"predicate"},{"name":"respond","probability":0.1,"type":"predicate"}],"usage":{"input_tokens":312,"output_tokens":4}}'

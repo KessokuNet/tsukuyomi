@@ -17,6 +17,9 @@
 //! channel's last messages around it. A batch the judge declines runs no turn; its messages
 //! wait as unread and go to the next turn that does run, as a person catching up reads what
 //! they did not answer. A judge that fails wakes the bot rather than swallowing the message.
+//! What arrives while a turn works skips the gate and joins that turn at its next tool batch.
+//! What the judge answered is kept per message in the store when there is one, so a message
+//! judged before — delivered again, or still unread after a restart — is not paid for twice.
 //!
 //! Concurrency is inherited, not managed here: one `Agent` is shared by every context's task.
 //! The run and the transcript are keyed by the context id in the store, which is why two chats
@@ -33,9 +36,11 @@ use rig_agent::run::RunSpec;
 use tsukuyomi_core::{
     ContextBudget, Driver, Fragment, Model, RunConfig, RunStore, Stop, ToolDef, ToolHost,
 };
+use tsukuyomi_store::Memories;
+use tsukuyomi_store::verdict::Kept;
 
-use crate::channels::{Arrival, ContextId, TurnError, Turns, Watchers};
-use crate::judge::{Judge, Line};
+use crate::channels::{Arrival, ContextId, Steer, TurnError, Turns, Watchers};
+use crate::judge::{Judge, Line, Verdict};
 use crate::prompt::Prompt;
 
 /// How many of a channel's last messages the judge is shown, as pots' `judgeContextMessages`.
@@ -61,6 +66,8 @@ pub struct Agent {
     /// Who decides an overheard batch. `None`: every message wakes the bot, which decides
     /// for itself whether to say anything (pots' `off`).
     judge: Option<Judge>,
+    /// Where the judge's verdicts are kept, one per message. `None` keeps none.
+    verdicts: Option<Memories>,
     /// Each channel's last messages, its own answers among them, as the judge is shown them.
     recent: Mutex<HashMap<ContextId, VecDeque<Line>>>,
     /// Each channel's messages the judge declined, for its next turn.
@@ -85,6 +92,7 @@ impl Agent {
             budget: None,
             tools,
             judge: None,
+            verdicts: None,
             recent: Mutex::new(HashMap::new()),
             unread: Mutex::new(HashMap::new()),
         })
@@ -94,6 +102,50 @@ impl Agent {
     pub fn with_judge(mut self, judge: Judge) -> Self {
         self.judge = Some(judge);
         self
+    }
+
+    /// The same bot, keeping the judge's verdicts in `store`.
+    pub fn with_verdicts(mut self, store: Memories) -> Self {
+        self.verdicts = Some(store);
+        self
+    }
+
+    /// The verdict already kept for every one of `messages`, as one: each answer the lowest
+    /// of theirs, as pots takes a batch's. `None` when any has none, or the store cannot say.
+    async fn kept(&self, context: &ContextId, messages: &[String]) -> Option<Verdict> {
+        let store = self.verdicts.as_ref()?;
+        let kept = match store.verdicts(context.as_str(), messages).await {
+            Ok(kept) => kept,
+            Err(error) => {
+                tracing::warn!(%context, %error, "the kept verdicts could not be read");
+                return None;
+            }
+        };
+        let kept: Vec<Kept> = kept.into_iter().collect::<Option<_>>()?;
+        kept.iter()
+            .map(|kept| Verdict {
+                related: kept.related,
+                respond: kept.respond,
+            })
+            .reduce(|a, b| Verdict {
+                related: a.related.min(b.related),
+                respond: a.respond.min(b.respond),
+            })
+    }
+
+    /// Keep `verdict` for `messages`, so they are not judged again.
+    async fn keep(&self, context: &ContextId, messages: &[String], verdict: Verdict, model: &str) {
+        let Some(store) = &self.verdicts else {
+            return;
+        };
+        let kept = Kept {
+            related: verdict.related,
+            respond: verdict.respond,
+            model: model.to_string(),
+        };
+        if let Err(error) = store.keep_verdicts(context.as_str(), messages, &kept).await {
+            tracing::warn!(%context, %error, "the verdict was not kept; a redelivery asks again");
+        }
     }
 
     /// What the bot is called, for the judge.
@@ -113,6 +165,25 @@ impl Agent {
         };
         if arrivals.iter().any(|arrival| arrival.addressed) {
             return true;
+        }
+        let messages: Vec<String> = arrivals
+            .iter()
+            .filter_map(|arrival| arrival.message_id.clone())
+            .collect();
+        if messages.len() == arrivals.len()
+            && let Some(verdict) = self.kept(context, &messages).await
+        {
+            let woke = verdict.wakes(judge.threshold());
+            tracing::info!(
+                %context,
+                events = arrivals.len(),
+                related = verdict.related,
+                respond = verdict.respond,
+                threshold = judge.threshold(),
+                decision = if woke { "woke" } else { "declined" },
+                "judge (kept verdict)"
+            );
+            return woke;
         }
         let now = Utc::now();
         let mut conversation: Vec<Line> = lock(&self.recent)
@@ -141,6 +212,7 @@ impl Agent {
             .await
         {
             Ok(verdict) => {
+                self.keep(context, &messages, verdict, judge.name()).await;
                 let woke = verdict.wakes(judge.threshold());
                 tracing::info!(
                     %context,
@@ -231,6 +303,7 @@ impl Turns for Agent {
         context: &ContextId,
         arrivals: &[Arrival],
         watchers: &Watchers,
+        steer: &Steer,
     ) -> Result<String, TurnError> {
         let woke = self.wakes(context, arrivals).await;
         self.heard(context, arrivals);
@@ -267,6 +340,17 @@ impl Turns for Agent {
         if watchers.any() {
             driver = driver.with_events(&emit);
         }
+        // What arrives while the bot works joins this turn, unjudged, as in pots: the bot is
+        // already in the conversation.
+        let steered = || {
+            let arrived = steer.take();
+            if arrived.is_empty() {
+                return None;
+            }
+            self.heard(context, &arrived);
+            Some(Self::prompt(&arrived))
+        };
+        driver = driver.with_steer(&steered);
         let outcome = match driver
             .drive(
                 context.as_str(),

@@ -35,6 +35,7 @@ pub mod runs;
 pub mod transaction;
 pub mod transcript;
 pub mod typed;
+pub mod verdict;
 
 use std::fmt;
 

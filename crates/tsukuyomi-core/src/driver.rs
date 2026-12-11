@@ -12,6 +12,12 @@
 //! 3. on [`Step::Done`], clear the checkpoint, append the turn to the conversation, and
 //!    hand back rig's final response.
 //!
+//! What arrives while a run works can join it ([`Driver::with_steer`]): after a tool batch
+//! has run, and before it is settled, the driver asks for anything new and hands it to the
+//! model with the batch's last result, so the next model call reads it. That is the one place
+//! a run in flight takes input: rig's run has no user message between two model calls, and a
+//! tool result is what the model reads next.
+//!
 //! A run that stops anywhere else resumes from the last saved boundary. rig re-issues the
 //! model call (safe: it costs tokens), never the tool (not safe: it is a side effect).
 //!
@@ -91,6 +97,9 @@ pub struct Fragment {
 /// Where a drive's fragments go.
 pub type Events<'a> = &'a (dyn Fn(Fragment) + Send + Sync);
 
+/// What arrived while the run worked, as the model is to read it; `None` when nothing did.
+pub type Steer<'a> = &'a (dyn Fn() -> Option<String> + Send + Sync);
+
 /// The loop, with the three things it reaches out to.
 pub struct Driver<'a> {
     /// Answers prepared requests.
@@ -102,6 +111,8 @@ pub struct Driver<'a> {
     /// Who watches the turn's fragments. `None` asks for complete replies, as a drive always
     /// did; with a watcher the model is asked to stream, and the reply it settles is the same.
     pub events: Option<Events<'a>>,
+    /// Where messages that arrived during the run come from, read at each tool batch.
+    pub steer: Option<Steer<'a>>,
 }
 
 impl<'a> Driver<'a> {
@@ -112,7 +123,17 @@ impl<'a> Driver<'a> {
             host,
             store,
             events: None,
+            steer: None,
         }
+    }
+
+    /// The same driver, asking `steer` after every tool batch for what arrived meanwhile.
+    ///
+    /// What it gives is added to the batch's last result, so it is saved with the batch at the
+    /// boundary and read by the next model call; a resumed run has it as any result.
+    pub fn with_steer(mut self, steer: Steer<'a>) -> Self {
+        self.steer = Some(steer);
+        self
     }
 
     /// The same driver, streaming each model call's fragments to `events`.
@@ -192,16 +213,36 @@ impl<'a> Driver<'a> {
                 }
                 Step::Tools(mut batch) => {
                     tool_batches += 1;
+                    let mut results = Vec::new();
                     for call in batch.open() {
                         if call.malformed {
                             batch.skip_malformed(call.index)?;
                             continue;
                         }
-                        match self.host.execute(&call.name, &call.arguments).await {
-                            Ok(result) => batch.answer(call.index, result)?,
-                            // A tool that fails is a fact the model should see, not a dead
-                            // run: the failure becomes the call's result.
-                            Err(error) => batch.fail(call.index, error.to_string())?,
+                        // A tool that fails is a fact the model should see, not a dead run:
+                        // the failure becomes the call's result.
+                        let result = self.host.execute(&call.name, &call.arguments).await;
+                        results.push((call.index, result.map_err(|error| error.to_string())));
+                    }
+                    // What arrived while the tools ran rides on the last result.
+                    let arrived = match (results.is_empty(), self.steer) {
+                        (false, Some(steer)) => steer(),
+                        _ => None,
+                    };
+                    let last = results.len().saturating_sub(1);
+                    for (position, (index, result)) in results.into_iter().enumerate() {
+                        let arrived = arrived.as_deref().filter(|_| position == last);
+                        match (result, arrived) {
+                            (Ok(result), None) => batch.answer(index, result)?,
+                            (Err(error), None) => batch.fail(index, error)?,
+                            (Ok(result), Some(arrived)) => batch.answer_text(
+                                index,
+                                format!("{result}\n\n[arrived while you worked]\n{arrived}"),
+                            )?,
+                            (Err(error), Some(arrived)) => batch.fail(
+                                index,
+                                format!("{error}\n\n[arrived while you worked]\n{arrived}"),
+                            )?,
                         }
                     }
                     let checkpoint = batch.settle(run)?;

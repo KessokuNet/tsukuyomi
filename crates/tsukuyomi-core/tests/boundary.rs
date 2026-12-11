@@ -125,3 +125,45 @@ async fn a_checkpoint_survives_being_written_and_read() {
     assert_eq!(read.turn(), 0);
     assert!(!read.is_done());
 }
+
+/// Answers with what the last tool result said, once it has one.
+struct Echoes;
+
+#[async_trait]
+impl Model for Echoes {
+    async fn complete(&self, request: CompletionRequest) -> tsukuyomi_core::Result<ModelReply> {
+        if has_tool_result(&request) {
+            let said = format!("{:?}", request.chat_history);
+            return Ok(ModelReply::text(said));
+        }
+        ModelReply::tool_calls(vec![("call-a", "say", serde_json::json!({ "text": "x" }))])
+    }
+}
+
+#[tokio::test]
+async fn what_arrives_during_a_run_is_read_with_the_next_tool_result_and_kept() {
+    let scratch = tempfile::tempdir().expect("a scratch directory");
+    let store = FileRunStore::new(scratch.path().join("store"));
+    let asked = std::sync::atomic::AtomicUsize::new(0);
+    let steer = || {
+        (asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0)
+            .then(|| "[m2 alice] the staging one".to_string())
+    };
+    let outcome = Driver::new(&Echoes, &Say, &store)
+        .with_steer(&steer)
+        .drive(CONVERSATION, &config(), "deploy it", Stop::AtDone)
+        .await
+        .expect("the turn");
+    let answer = outcome.response.expect("done").output();
+    assert!(
+        answer.contains("the staging one"),
+        "the model read it: {answer}"
+    );
+    let kept = store.load(CONVERSATION).await.expect("a read").messages;
+    assert!(
+        serde_json::to_string(&kept)
+            .unwrap()
+            .contains("arrived while you worked"),
+        "the transcript keeps it"
+    );
+}

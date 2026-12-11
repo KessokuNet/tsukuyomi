@@ -1,0 +1,14 @@
+when:
+  path: /v1/systemone
+  method: POST
+  query_param: []
+  header:
+  - name: content-type
+    value: application/json
+  body: '{"model":"jev-latest","questions":{"related":{"criteria":{"false":"x","true":"x"},"instructions":"x","type":"noul"},"respond":{"criteria":{"false":"x","true":"x"},"instructions":"x","type":"noul"}},"state":{"team_member":"Kaguya","what_this_team_member_is_responsible_for":"the deploys","now":"2026-12-11T00:00:00Z","place":{"address":"discord:#1"},"conversation":[{"author":"discord:@3","id":"discord:#1/2","new":true,"text":"is the deploy done?","time":"2026-12-11T00:00:00Z"}],"new_events":[{"author":"discord:@3","id":"discord:#1/2","text":"is the deploy done?"}]}}'
+then:
+  status: 200
+  header:
+  - name: content-type
+    value: application/json
+  body: '{"answers":{"related":{"noul":0.93,"type":"noul"},"respond":{"noul":0.81,"type":"noul"}},"model":"jev-latest","usage":{"input_tokens":312,"output_tokens":20}}'

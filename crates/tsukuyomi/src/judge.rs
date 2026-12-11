@@ -1,22 +1,37 @@
 //! The judge: whether messages that were not addressed to the bot are ones it should wake for
 //! (docs/parity.md, decision 10).
 //!
-//! pots' chat judge, as it is: a configured model is shown the conversation as people see it
-//! (its last messages, the new ones marked), who the bot is and what it is responsible for,
-//! and asked two yes-or-no questions — is this about the bot, and does the bot need to
-//! respond — answering each as a probability. The gate wakes the bot when both reach the
-//! threshold. A message addressed to the bot never comes here: a DM, a mention and a click on
-//! its own component wake it at once.
+//! pots' judge, as it is: a configured model is shown the conversation as people see it (its
+//! last messages, the new ones marked), who the bot is and what it is responsible for, and
+//! asked two yes-or-no questions — is this about the bot, and does the bot need to respond —
+//! answering each as a probability. The gate wakes the bot when both reach the threshold. A
+//! message addressed to the bot never comes here: a DM, a mention and a click on its own
+//! component wake it at once.
+//!
+//! The judge is a chat model asked for the two numbers as JSON, or a classifier asked the two
+//! questions directly, which is the cheaper call: TypeSafe's System One (`/systemone`: Jev, or
+//! Kev on llama.cpp, or OpenRouter's route) through `rig-typesafeai`, or OpenAI's Decisions
+//! API (`/decisions`, [`crate::decisions`]). A judgment that fails is asked again after 2s and
+//! after 8s, as pots does; one that still fails is the caller's to decide on.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use rig_core::completion::{AssistantContent, CompletionRequest};
+use rig_core::error::ProviderError;
+use rig_typesafeai::{Evaluate, JevConfig, Noul, Query};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tsukuyomi_core::{Error, Model, Result};
 
+use crate::decisions::{self, DecisionsConfig, Predicate};
+
 /// pots' `CHAT_JUDGE_PROMPT`.
 const SYSTEM: &str = "You judge events in a team chat for one team member. The user message is JSON: \"state\" has the team member, what they are responsible for, the time now, the place, its conversation as people see it (messages in time order, the new ones marked) and the new events; \"questions\" has two yes-or-no questions about the new events.\nFor each question, give the probability from 0 to 1 that the answer is yes. Answer with only this JSON: {\"related\": <probability>, \"respond\": <probability>}";
+
+/// pots' `JUDGE_RETRY_MS`: a failed judgment is asked again after each of these.
+const RETRIES: [Duration; 2] = [Duration::from_secs(2), Duration::from_secs(8)];
 
 /// One message of the conversation, as the judge is shown it.
 #[derive(Debug, Clone, PartialEq)]
@@ -49,22 +64,79 @@ impl Verdict {
     }
 }
 
+/// What answers the questions.
+enum Asker {
+    /// A chat model, asked for the two numbers as JSON.
+    Chat(Arc<dyn Model>),
+    /// A System One classifier.
+    SystemOne(Box<rig_core::driver::Model<JevConfig>>),
+    /// OpenAI's Decisions API.
+    Decisions(Box<rig_core::driver::Model<DecisionsConfig>>),
+}
+
 /// A model asked the two questions, and the threshold its answers are held to.
 pub struct Judge {
-    model: Arc<dyn Model>,
-    /// `<profile>/<model>` or `main`, for the log.
+    asker: Asker,
+    /// `<profile>/<model>` or `main`, for the log and the saved verdict.
     name: String,
     threshold: f64,
+    /// How long to wait before each retry.
+    retries: Vec<Duration>,
 }
 
 impl Judge {
-    /// `model` as judge, waking the bot when both answers reach `threshold`.
+    /// The chat `model` as judge, waking the bot when both answers reach `threshold`.
     pub fn new(model: Arc<dyn Model>, name: impl Into<String>, threshold: f64) -> Self {
+        Self::asking(Asker::Chat(model), name, threshold)
+    }
+
+    /// A System One classifier as judge: `model` at `base` (TypeSafe's API when `None`).
+    pub fn system_one(
+        token: String,
+        model: &str,
+        base: Option<&str>,
+        name: impl Into<String>,
+        threshold: f64,
+    ) -> Self {
+        let mut config = JevConfig::new(token).model(model);
+        if let Some(base) = base {
+            config = config.with_endpoint(format!("{}/systemone", base.trim_end_matches('/')));
+        }
+        Self::asking(
+            Asker::SystemOne(Box::new(config.client().evaluation())),
+            name,
+            threshold,
+        )
+    }
+
+    /// OpenAI's Decisions API as judge: `model` at `base` (OpenAI's API when `None`).
+    pub fn decisions(
+        token: String,
+        model: &str,
+        base: Option<&str>,
+        name: impl Into<String>,
+        threshold: f64,
+    ) -> Self {
+        Self::asking(
+            Asker::Decisions(Box::new(DecisionsConfig::new(token, model, base).client())),
+            name,
+            threshold,
+        )
+    }
+
+    fn asking(asker: Asker, name: impl Into<String>, threshold: f64) -> Self {
         Self {
-            model,
+            asker,
             name: name.into(),
             threshold,
+            retries: RETRIES.to_vec(),
         }
+    }
+
+    /// The same judge, waiting `retries` before each further try.
+    pub fn with_retries(mut self, retries: Vec<Duration>) -> Self {
+        self.retries = retries;
+        self
     }
 
     /// The probability both answers must reach.
@@ -78,12 +150,12 @@ impl Judge {
     }
 
     /// Ask about the `new` lines of `conversation` in `place`, for the bot called `bot` that
-    /// is responsible for `responsibilities`.
+    /// is responsible for `responsibilities`, trying again after each of the retry waits.
     #[tracing::instrument(
         name = "judge",
         level = "debug",
         skip_all,
-        fields(place, model = %self.name, related, respond)
+        fields(place, model = %self.name, related, respond, attempts)
     )]
     pub async fn judge(
         &self,
@@ -92,28 +164,158 @@ impl Judge {
         place: &str,
         conversation: &[Line],
     ) -> Result<Verdict> {
-        tracing::Span::current().record("place", place);
-        let request = CompletionRequest::new(input(bot, responsibilities, place, conversation))
-            .preamble(SYSTEM);
-        let reply = self.model.complete(request).await?;
-        let text: String = reply
-            .content
-            .iter()
-            .filter_map(|content| match content {
-                AssistantContent::Text(text) => Some(text.text.as_str()),
-                _ => None,
-            })
-            .collect();
-        let verdict = verdict(&text)?;
         let span = tracing::Span::current();
+        span.record("place", place);
+        let state = state(bot, responsibilities, place, conversation);
+        let mut waits = self.retries.iter();
+        let mut attempts = 0;
+        let verdict = loop {
+            attempts += 1;
+            match self.ask(bot, &state).await {
+                Ok(verdict) => break verdict,
+                Err(error) => match waits.next() {
+                    Some(wait) => {
+                        tracing::debug!(%error, attempts, "the judge failed; asking again");
+                        tokio::time::sleep(*wait).await;
+                    }
+                    None => {
+                        span.record("attempts", attempts);
+                        return Err(error);
+                    }
+                },
+            }
+        };
+        span.record("attempts", attempts);
         span.record("related", verdict.related);
         span.record("respond", verdict.respond);
         Ok(verdict)
     }
+
+    /// One try.
+    async fn ask(&self, bot: &str, state: &Value) -> Result<Verdict> {
+        let asked = asked(bot);
+        match &self.asker {
+            Asker::Chat(model) => {
+                let request = CompletionRequest::new(input(state, &asked)).preamble(SYSTEM);
+                let reply = model.complete(request).await?;
+                let text: String = reply
+                    .content
+                    .iter()
+                    .filter_map(|content| match content {
+                        AssistantContent::Text(text) => Some(text.text.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                verdict(&text)
+            }
+            Asker::SystemOne(model) => {
+                let questions = Questions {
+                    related: noul(&asked[0])?,
+                    respond: noul(&asked[1])?,
+                };
+                let answers = model
+                    .evaluate(state, questions)
+                    .await
+                    .map_err(classifier)?
+                    .answers;
+                probabilities(answers.related.noul, answers.respond.noul)
+            }
+            Asker::Decisions(model) => {
+                let request = decisions::Request {
+                    state: state.clone(),
+                    questions: asked
+                        .iter()
+                        .map(|q| Predicate::new(q.id, &q.instructions, &q.yes, &q.no))
+                        .collect(),
+                };
+                let response = model.call(request).await.map_err(classifier)?;
+                let answer = |name| response.probability(name).map_err(Error::Tool);
+                probabilities(answer("related")?, answer("respond")?)
+            }
+        }
+    }
 }
 
-/// The user message: pots' `{state, questions}`.
-fn input(bot: &str, responsibilities: &str, place: &str, conversation: &[Line]) -> String {
+/// The two questions, keyed as both classifiers and the chat judge answer them.
+#[derive(Serialize, Deserialize)]
+struct Questions<R, S> {
+    related: R,
+    respond: S,
+}
+
+impl<R: Query, S: Query> Query for Questions<R, S> {
+    type Response = Questions<R::Response, S::Response>;
+    type Output = Questions<R::Output, S::Output>;
+
+    fn decode(&self, response: Self::Response) -> Result<Self::Output, ProviderError> {
+        Ok(Questions {
+            related: self.related.decode(response.related)?,
+            respond: self.respond.decode(response.respond)?,
+        })
+    }
+}
+
+/// One of pots' questions: what is asked, and what a yes and a no mean.
+struct Asked {
+    id: &'static str,
+    instructions: String,
+    yes: String,
+    no: String,
+}
+
+/// pots' `judgeQuestions`.
+fn asked(bot: &str) -> [Asked; 2] {
+    [
+        Asked {
+            id: "related",
+            instructions: format!(
+                "Are the new events about something {bot} is responsible for, or addressed to {bot}?"
+            ),
+            yes: format!("About {bot}'s responsibilities, or addressed to {bot}"),
+            no: format!("Not about {bot}"),
+        },
+        Asked {
+            id: "respond",
+            instructions: format!(
+                "Does {bot} need to respond to the new events? A message that replies to another team member is for that team member to answer, unless it also asks {bot}."
+            ),
+            yes: format!(
+                "{bot} should respond: the events are addressed to {bot} or reply to {bot}, or no one else is the one to answer"
+            ),
+            no: format!(
+                "{bot} does not need to respond: the events reply to someone else, or need no answer"
+            ),
+        },
+    ]
+}
+
+/// One question as System One takes it: a `noul`, with what yes and no mean.
+fn noul(question: &Asked) -> Result<Noul> {
+    Noul::new(&question.instructions)
+        .map_err(classifier)?
+        .criteria(&question.yes, &question.no)
+        .map_err(classifier)
+}
+
+/// A classifier's failure, as the loop's error.
+fn classifier(error: ProviderError) -> Error {
+    Error::Tool(format!("the judge's classifier failed: {error}"))
+}
+
+/// Two classifier answers, each held to be a probability.
+fn probabilities(related: f64, respond: f64) -> Result<Verdict> {
+    let unit = |p: f64| (0.0..=1.0).contains(&p);
+    if unit(related) && unit(respond) {
+        Ok(Verdict { related, respond })
+    } else {
+        Err(Error::Tool(format!(
+            "the judge's classifier answered {related} and {respond}, which are not probabilities"
+        )))
+    }
+}
+
+/// pots' `judgeState`: who the bot is, what it is responsible for, and the conversation.
+fn state(bot: &str, responsibilities: &str, place: &str, conversation: &[Line]) -> Value {
     let at = |time: &DateTime<Utc>| time.to_rfc3339_opts(SecondsFormat::Secs, true);
     let lines: Vec<Value> = conversation
         .iter()
@@ -136,32 +338,31 @@ fn input(bot: &str, responsibilities: &str, place: &str, conversation: &[Line]) 
         .filter(|line| line.new)
         .map(|line| json!({ "id": line.id, "author": line.author, "text": line.text }))
         .collect();
-    let questions = json!({
-        "related": {
-            "type": "bool",
-            "instructions": format!("Are the new events about something {bot} is responsible for, or addressed to {bot}?"),
-            "criteria": {
-                "true": format!("About {bot}'s responsibilities, or addressed to {bot}"),
-                "false": format!("Not about {bot}"),
-            },
-        },
-        "respond": {
-            "type": "bool",
-            "instructions": format!("Does {bot} need to respond to the new events? A message that replies to another team member is for that team member to answer, unless it also asks {bot}."),
-            "criteria": {
-                "true": format!("{bot} should respond: the events are addressed to {bot} or reply to {bot}, or no one else is the one to answer"),
-                "false": format!("{bot} does not need to respond: the events reply to someone else, or need no answer"),
-            },
-        },
-    });
-    let state = json!({
+    json!({
         "team_member": bot,
         "what_this_team_member_is_responsible_for": responsibilities,
         "now": at(&Utc::now()),
         "place": { "address": place },
         "conversation": lines,
         "new_events": new_events,
-    });
+    })
+}
+
+/// The chat judge's user message: pots' `{state, questions}`.
+fn input(state: &Value, asked: &[Asked; 2]) -> String {
+    let questions: serde_json::Map<String, Value> = asked
+        .iter()
+        .map(|question| {
+            (
+                question.id.to_string(),
+                json!({
+                    "type": "bool",
+                    "instructions": question.instructions,
+                    "criteria": { "true": question.yes, "false": question.no },
+                }),
+            )
+        })
+        .collect();
     serde_json::to_string_pretty(&json!({ "state": state, "questions": questions }))
         .unwrap_or_default()
 }
@@ -244,7 +445,7 @@ mod tests {
     #[test]
     fn the_judge_is_shown_the_conversation_with_the_new_lines_marked() {
         let at = Utc::now();
-        let shown = input(
+        let shown = state(
             "Kaguya",
             "the deploys",
             "discord:#1",
@@ -265,6 +466,7 @@ mod tests {
                 },
             ],
         );
+        let shown = input(&shown, &asked("Kaguya"));
         let value: Value = serde_json::from_str(&shown).unwrap();
         assert_eq!(value["state"]["team_member"], "Kaguya");
         assert_eq!(value["state"]["conversation"][1]["new"], true);

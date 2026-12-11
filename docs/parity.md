@@ -97,8 +97,12 @@ Eight, and each one changes what counts as "needed".
     against one threshold and a verdict with an error wakes the bot rather than
     swallowing the message. `off`, and no `[judge]` at all, is pots' default:
     every message wakes the bot, and the bot decides whether to say anything.
-    What runs today is the chat form over the bot's own model (`main`) or a
-    profile; the classifier form and the persisted verdict are not built yet.
+    All of it runs: a chat profile or `main`, or a classifier profile —
+    `api_type = "typesafe_system_one"` (Jev, Kev, OpenRouter's `/systemone`,
+    through `rig-typesafeai`) or `"openai_decisions"` (a rig wire of tsukuyomi's
+    own, `decisions.rs`); verdicts are rows keyed `verdict:[conversation,
+    message_id]` (0009). Only answers are kept: a failure woke the bot, and a
+    redelivery may ask again.
 11. **The runtime is stateless; the state is around it.** A tsukuyomi process
     holds nothing it cannot lose: the run and the transcript are rows in
     SurrealDB, arrivals and wakes are on the bus, and any process may pick up
@@ -146,8 +150,9 @@ And one working rule, in `AGENTS.md`: one cargo job at a time, through pueue.
 | pots | tsukuyomi | status |
 | --- | --- | --- |
 | Every message is recorded whether or not it wakes the bot | nothing is written on arrival; the batch lives in the hub | Absent |
-| Cheap adapter rules: a DM, a mention, the bot's own components or commands, steer while working | Discord: a DM, a mention of the bot, a click or a form wake without the judge; everything else is marked `addressed: false` | Partial — no role mentions, no steer |
-| Judge: "is this about me, should I answer", over the bot's responsibilities | `[judge] model = "main" \| "<profile>" \| "off"`, `threshold` (0.5): pots' chat prompt and JSON input (the bot's name, `responsibilities.md` else `AGENTS.md`, the last 20 lines with the new ones marked), wakes when `related` and `respond` both reach the threshold; an error wakes | Partial — no debounce (3s/20s), no persisted verdicts, no retries, no classifier form |
+| Cheap adapter rules: a DM, a mention, the bot's own components or commands, steer while working | Discord: a DM, a mention of the bot or of a role it has (its roles asked of Discord when a message mentions a role, kept 10 minutes), a click or a form wake without the judge; everything else is marked `addressed: false`. While a turn works, what arrives is offered to it (`Steer`): the driver hands it to the model with the next tool batch's last result, unjudged, and its waiters share the turn's answer; what the turn does not take, or a watched arrival, is the next batch | Runs — steer lands only at a tool batch: a turn that calls no tool reads it as the next batch, as rig's run has no user message between model calls |
+| Debounce: an unaddressed group waits 3s after its last message, never 20s after its first; a mention ends the wait | `Debounce::POTS` in the hub, per context | Runs |
+| Judge: "is this about me, should I answer", over the bot's responsibilities | `[judge] model = "main" \| "<profile>" \| "off"`, `threshold` (0.5): pots' prompt, questions and JSON state (the bot's name, `responsibilities.md` else `AGENTS.md`, the last 20 lines with the new ones marked), wakes when `related` and `respond` both reach the threshold. A chat model, or a classifier: System One (`rig-typesafeai`) or OpenAI Decisions. Retried after 2s and 8s; an error after that wakes. Each message's verdict is kept (`verdict`, 0009) and a batch whose every message has one is not judged again | Runs — classifier wires tested against hand-written cassettes (`tests/cassettes`, rig-cassette), not yet against a recording |
 | Being woken is not speaking | every batch is a turn, and its answer is whatever the model wrote | Absent |
 | Unread delta: messages that did not wake the bot become context for the next turn | arrivals the judge declined are held in memory per context (up to 50) and lead the next woken batch; `conversation.read_seq` advances with each finished turn's save | Partial — cursor kept, arrivals not yet rows, a restart loses the held ones |
 | `messageId` dedupe, so a redelivery is not a second turn | in memory, per context, last 256 ids; the durable key exists (`entry_message` unique on conversation and `message_id`, 0007) but nothing writes arrivals yet | Partial — not durable until the gate writes entries |

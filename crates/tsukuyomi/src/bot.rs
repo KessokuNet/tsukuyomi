@@ -36,7 +36,7 @@ use tsukuyomi_store::{Memories, SurrealRunStore, TypedRunStore, typed};
 use tsukuyomi_toolhost::{Hello, SocketToolHost};
 
 use crate::agent::Agent;
-use crate::channels::{Hub, Inbox};
+use crate::channels::{Debounce, Hub, Inbox};
 use crate::config::{ApiType, Config, JudgeSetting};
 use crate::embed::{Embed, Embedder, sweep};
 use crate::judge::Judge;
@@ -91,9 +91,9 @@ pub async fn run(config: &Config) -> Result<()> {
         agent = agent.with_budget(budget);
     }
     if let Some(judge) = judge(config, &model)? {
-        agent = agent.with_judge(judge);
+        agent = agent.with_judge(judge).with_verdicts(memories.clone());
     }
-    let hub = Arc::new(Hub::new(agent));
+    let hub = Arc::new(Hub::new(agent).with_debounce(Debounce::POTS));
 
     let (stop, stopping) = tokio::sync::watch::channel(false);
     let sweeping =
@@ -270,9 +270,16 @@ fn judge(config: &Config, main: &Arc<dyn tsukuyomi_core::Model>) -> Result<Optio
         JudgeSetting::Main { threshold } => Judge::new(Arc::clone(main), "main", threshold),
         JudgeSetting::Profile { profile, threshold } => {
             let token = config.provider_token(profile.provider)?;
-            let provider = Provider::new(&profile, token)?;
-            let name = provider.name().to_owned();
-            Judge::new(Arc::new(provider), name, threshold)
+            let name = format!("{}/{}", profile.profile, profile.model);
+            match profile.api_type {
+                ApiType::TypesafeSystemOne => {
+                    Judge::system_one(token, profile.model, profile.endpoint, name, threshold)
+                }
+                ApiType::OpenaiDecisions => {
+                    Judge::decisions(token, profile.model, profile.endpoint, name, threshold)
+                }
+                _ => Judge::new(Arc::new(Provider::new(&profile, token)?), name, threshold),
+            }
         }
     };
     tracing::info!(

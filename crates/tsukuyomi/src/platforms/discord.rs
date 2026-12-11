@@ -8,10 +8,10 @@
 //! # What wakes the bot
 //!
 //! This platform applies the cheap rules `docs/a2a-native.md` gives an adapter: a **direct
-//! message**, a **mention** and a click on the bot's own component are addressed to it, and
-//! wake it. Every other person's message in a channel the bot can see is sent too, marked
-//! overheard, and the agent's gate decides it ([`crate::judge`]). A bot's own messages, and
-//! every other bot's, are never read.
+//! message**, a **mention** (of the bot, or of a role it has) and a click on the bot's own
+//! component are addressed to it, and wake it. Every other person's message in a channel the
+//! bot can see is sent too, marked overheard, and the agent's gate decides it
+//! ([`crate::judge`]). A bot's own messages, and every other bot's, are never read.
 //!
 //! # What an answer looks like
 //!
@@ -74,7 +74,9 @@ use twilight_model::application::interaction::{Interaction, InteractionData, Int
 use twilight_model::channel::Message as DiscordMessage;
 use twilight_model::channel::message::AllowedMentions;
 use twilight_model::id::Id;
-use twilight_model::id::marker::{ChannelMarker, MessageMarker, UserMarker};
+use twilight_model::id::marker::{
+    ChannelMarker, GuildMarker, MessageMarker, RoleMarker, UserMarker,
+};
 
 use super::{Error, Platform, Seen, Stop, request, stopped};
 use crate::wire::{ADDRESSED, Wire};
@@ -174,6 +176,7 @@ impl Platform for Discord {
 
         let seen = Arc::new(Mutex::new(Seen::default()));
         let typing = Arc::new(Typing::default());
+        let roles = Arc::new(Roles::default());
         let mut sends = JoinSet::new();
         let mut me: Option<Id<UserMarker>> = None;
         loop {
@@ -205,15 +208,19 @@ impl Platform for Discord {
                     let Some((text, addressed)) = heard(&created.message, me) else {
                         continue;
                     };
-                    sends.spawn(answer(
+                    let (wire, http, seen, typing, roles) = (
                         Arc::clone(&wire),
                         Arc::clone(http),
                         Arc::clone(&seen),
                         Arc::clone(&typing),
-                        &created.message,
-                        text,
-                        addressed,
-                    ));
+                        Arc::clone(&roles),
+                    );
+                    let message = created.message;
+                    sends.spawn(async move {
+                        // A mention of a role the bot has is a mention of the bot.
+                        let addressed = addressed || roles.mentioned(&http, &message, me).await;
+                        answer(wire, http, seen, typing, &message, text, addressed).await;
+                    });
                 }
                 Event::InteractionCreate(created) => {
                     sends.spawn(interaction(
@@ -796,6 +803,59 @@ fn collect(components: &Value, into: &mut Vec<(String, String)>) {
         }
         Value::Array(items) => items.iter().for_each(|item| collect(item, into)),
         _ => {}
+    }
+}
+
+/// How long the bot's roles in a guild are taken as known before they are asked again.
+const ROLES_KEPT: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// The bot's roles, per guild, as Discord last said them.
+#[derive(Default)]
+struct Roles(Mutex<HashMap<Id<GuildMarker>, Known>>);
+
+/// When the bot's roles in a guild were read, and what they were.
+type Known = (std::time::Instant, Vec<Id<RoleMarker>>);
+
+impl Roles {
+    /// Whether `message` mentions a role the bot `me` has in its guild. Asked of Discord only
+    /// for a message that mentions a role, and kept for [`ROLES_KEPT`].
+    async fn mentioned(&self, http: &Client, message: &DiscordMessage, me: Id<UserMarker>) -> bool {
+        let Some(guild) = message.guild_id else {
+            return false;
+        };
+        if message.mention_roles.is_empty() {
+            return false;
+        }
+        let known = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&guild)
+            .filter(|(at, _)| at.elapsed() < ROLES_KEPT)
+            .map(|(_, roles)| roles.clone());
+        let mine = match known {
+            Some(mine) => mine,
+            None => match http.guild_member(guild, me).await {
+                Ok(response) => match response.model().await {
+                    Ok(member) => {
+                        self.0
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .insert(guild, (std::time::Instant::now(), member.roles.clone()));
+                        member.roles
+                    }
+                    Err(error) => {
+                        tracing::warn!(%guild, %error, "the bot's roles could not be read");
+                        return false;
+                    }
+                },
+                Err(error) => {
+                    tracing::warn!(%guild, %error, "the bot's roles could not be asked for");
+                    return false;
+                }
+            },
+        };
+        message.mention_roles.iter().any(|role| mine.contains(role))
     }
 }
 

@@ -330,3 +330,50 @@ async fn recall_finds_by_meaning_what_shares_no_word_with_the_question() {
     assert!(!gone.contains("note:naps"), "{gone}");
     assert_eq!(memories.prune_vectors().await.expect("the prune"), 1);
 }
+
+#[tokio::test]
+async fn a_verdict_is_kept_per_message_and_read_back() {
+    const VERDICTS: &str = "verdicts";
+    let Some(mut config) = address() else {
+        println!("verdicts: SKIPPED — no SURREALDB_AUTH/SURREAL_AUTH in the environment");
+        return;
+    };
+    config.database = VERDICTS.to_string();
+    println!("verdicts: {} on {NAMESPACE}/{VERDICTS}", config.url);
+
+    let db = typed::connect(&config).await.expect("a connection");
+    db.query(format!("REMOVE DATABASE IF EXISTS {VERDICTS};"))
+        .await
+        .and_then(|response| response.check())
+        .expect("removing the scratch database");
+    schema::bootstrap(&db, VERDICTS).await.expect("a database");
+    schema::sync(&db).await.expect("applying the schema");
+
+    let memories = Memories::new(SurrealRunStore::new(config), Duration::from_secs(10));
+    let messages = vec!["discord:#1/2".to_string(), "discord:#1/3".to_string()];
+    assert_eq!(
+        memories.verdicts("discord:#1", &messages).await.unwrap(),
+        vec![None, None]
+    );
+    let kept = tsukuyomi_store::verdict::Kept {
+        related: 0.25,
+        respond: 0.75,
+        model: "main".into(),
+    };
+    memories
+        .keep_verdicts("discord:#1", &messages[..1], &kept)
+        .await
+        .unwrap();
+    assert_eq!(
+        memories.verdicts("discord:#1", &messages).await.unwrap(),
+        vec![Some(kept.clone()), None]
+    );
+    // Another conversation's message of the same id is its own.
+    assert_eq!(
+        memories
+            .verdicts("discord:#9", &messages[..1])
+            .await
+            .unwrap(),
+        vec![None]
+    );
+}

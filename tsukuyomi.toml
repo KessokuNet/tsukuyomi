@@ -32,6 +32,8 @@ url = "nats://127.0.0.1:4222"
 # [provider.bifrost]
 # endpoint = "https://bifrost.chi1.cappuchino.xyz/v1"
 # api_type = "openai_chat"          # openai_chat | anthropic_messages | dummy (openai_completions: no client yet)
+#                                   # A judge may also be a classifier: typesafe_system_one
+#                                   # (Jev, Kev on llama.cpp, OpenRouter) or openai_decisions.
 # env = "PROVIDER_BIFROST_TOKEN"    # or: file = "/run/secrets/bifrost.token"
 #
 # [profiles.coder]
@@ -61,6 +63,8 @@ url = "nats://127.0.0.1:4222"
 # model = "main"                    # section every message does. "main" is the bot's own
 # threshold = 0.5                   # model, or name a [profiles.*]; "off" is the same as none.
 #                                   # A DM, a mention, a click or a form always wakes.
+#                                   # A [profiles.*] on a classifier provider judges with
+#                                   # System One or OpenAI Decisions, the cheaper call.
 
 # --- recall by meaning -------------------------------------------------------------
 #

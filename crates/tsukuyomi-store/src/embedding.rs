@@ -43,6 +43,7 @@ const UNEMBEDDED: &[&str] = &[
     "timer",
     "tool_call",
     "trace",
+    "verdict",
     "wake",
 ];
 

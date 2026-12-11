@@ -41,6 +41,9 @@ clap.workspace = true
 dotenvy.workspace = true
 rig-agent.workspace = true
 rig-core.workspace = true
+rig-typesafeai.workspace = true
+rig-reqwest.workspace = true
+http.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -51,6 +54,8 @@ tokio = { workspace = true, features = ["io-std", "signal", "process"] }
 ulid.workspace = true
 
 [dev-dependencies]
+# Replays recorded classifier traffic, so the judge's wires are tested without a key.
+rig-cassette.workspace = true
 reqwest.workspace = true
 # rig's scripted model, so the provider's stream is tested through rig's own erasure.
 rig-core = { workspace = true, features = ["test-utils"] }
