@@ -85,6 +85,15 @@ Eight, and each one changes what counts as "needed".
    makes "sent" true. A slow turn therefore holds its inbox ack and the stream
    redelivers it; the written entry and the `messageId` dedupe make that
    redelivery harmless.
+10. **The judge is a configured model, not the bot's own turn.** As in pots, a
+    judge setting names either a classifier (Jev-shaped: one `classify` call
+    answering two probabilities, the cheaper path) or a chat model asked for the
+    same two numbers as JSON (`{related, respond}`), and `main` means the bot's own
+    model so no second account is needed. The verdict is two probabilities plus
+    the model that gave them, persisted per `channel:eventId` before the decision,
+    so a replay does not pay for the same judgment twice; the gate compares both
+    against one threshold and a verdict with an error wakes the bot rather than
+    swallowing the message. `off` is "every message that is not addressed wakes".
 
 And one working rule, in `AGENTS.md`: one cargo job at a time, through pueue.
 
@@ -235,12 +244,18 @@ what make it kaguya; 9 is what makes it live on a server.
 
 ## Open decisions
 
-* **Where does the unread cursor live, and when does it advance?** The schema has
-  no cursor and `entry.run` is optional. The row that says "this much has been
-  read" is the one that decides whether a crash drops or repeats input.
-* **Is the judge a model call on the bot's own profile, a separate one, or both?**
-  The judge is cheap by design; a fast classifier and the bot's own model are the
-  two pots uses.
+* **Where does the unread cursor live?** Evaluated, and the answer is the store,
+  not the queue. Three shapes were plausible: a NATS consumer's position, a
+  per-conversation column, or both. The consumer's position cannot be it: the
+  delta is defined over `entry` rows since the last admitted turn, and a message
+  that the gate leaves alone never becomes a wake, so it never touches the wake
+  stream at all — a consumer that only sees wakes cannot say how much of a
+  conversation has been read. Per-subject delivery state is also the wrong
+  granularity (one consumer per bot, many conversations) and a stream rebuild
+  loses it. The cursor is therefore a store fact, advanced in the same transaction
+  that saves the turn, so a crash re-reads rather than skips. What the queue keeps
+  is the other half — which wakes are still pending — and decision 9 is what makes
+  that safe.
 
 ## Where pots is the reference
 
