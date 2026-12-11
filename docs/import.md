@@ -58,7 +58,7 @@ Per table:
 | `pots_bot_routine_runs` | `routine_run` | `id`→id, `routine`→link, `started_at`/`ended_at`→datetimes, `result`→`result`, `exit_code`→`exit_code`, `output`→`output` |
 | `pots_gw_messages`/`events` | `entry` (and `conversation`) | read from the export: a row carries `address`, `place`, `channel`, `person`, `at` (epoch ms), `from_me` (0/1), `id`, `mentions_me`, `components_public`. `place` is the conversation key — the one place a real address exists — so the conversation's `key` should come from here, not from the numeric `pi_conversations` id; `at` → datetime; `from_me` → `role` (`assistant` when 1, `user` when 0); the message `id` keeps its pots string as the entry's `message_id` so redelivery still dedupes |
 | `pi_conversations` | `conversation` | `rid` (number) → the record id's key; `kind` keeps its default. **No `key` exists in the source**, so it is synthesized as `pots:<rid>` and counted. `record.parent.conversationId` is a *number in pi-durable's id space* (`record` is `{"id":…,"owner":{"conversationId":…,"taskId":…}}`), so it reaches `parent` (`option<record<conversation>>`) only through the `rid → conversation` map built by this same import: an edge is written when the parent's conversation is in the export, and counted as **lost** when it is not. `owner_conversation_id` is the owner, not the parent, and is not used. `parent_at` has no column and is reported as lost |
-| `pi_entries` | `entry` | `rid` → record key, `conversation_id` → conversation link (through the id map), `record` (JSON text) → `role`, `text`, `content`, `at`. `commit_seq` is **not** `seq`: it is pi-durable's own sequence and this runtime's `seq` is assigned per conversation (below) |
+| `pi_entries` | **nothing** | it is the *model's* context, not the chat: `record.model[]` holds user turns (often a compaction summary), assistant tool calls and tool results. Sampled from the export, a user turn's text is the message body with no id and no address, and the only address found in a record was incidental text inside a tool result (`"sent: discord:#…/…"`). There is no field to join it to `pots_gw_messages`, so it is not a source of `entry` rows and is counted, not converted |
 | `pi_tasks` | — | `abort_requested` and `background` are the numeric-flag case; they have no target column today |
 | `pi_submissions`, `pi_documents`, `pi_document_revisions`, `pi_record_ids`, `pi_meta:*` | — | pi-durable's own bookkeeping: id minting, drafts, documents. Not a transcript; counted in the report |
 
@@ -70,14 +70,17 @@ Two paths can create a conversation row, and they must not both own the same one
    so a conversation that the log names gets its `key` from that place and its `existence` from
    there. This is the path live traffic will join, because the runtime keys conversations by
    context id (`discord:#123`).
-2. **`pi_*` supplies history only where it can be attached.** An `pi_entries` row has a numeric
-   `conversation_id` and its `record` does not name a place. When an entry's record carries a
-   message id or address that the log also has, it attaches to that log conversation; when it
-   does not, it goes to a conversation of its own keyed `pots:<conversation rid>`. The report
-   counts both, per conversation, so a split history is a number rather than a surprise.
+2. **`pi_*` supplies lineage, not entries.** Measured on the export rather than assumed:
+   `pi_entries.record.model` is the model's own context — a compaction summary as a user turn, a
+   `toolCall`, a `toolResult` whose text happens to mention an address. There is no message id
+   or address field, so there is nothing to join on and **`pi_*` never attaches to a log
+   conversation**. A `pi_conversations` row that the log does not name keeps a synthesized
+   `pots:<rid>` key and carries its `parent` lineage; its `pi_entries` are not migrated.
 
-The precedence is therefore: log first, `pi_*` second, synthesized only for what neither names.
-Nothing merges on a guessed join.
+The precedence is therefore: the log owns conversations *and* entries; `pi_*` contributes a
+conversation row only for lineage, and nothing merges on a guessed join. A `pi_entries` row that
+looks like a chat message is still not one: it is what the model was shown, and the log has the
+message it came from.
 
 `entry.seq` has no source in either table — `pi_entries.commit_seq` is pi-durable's own sequence,
 not this runtime's — so it is assigned by the converter in `at` order within each conversation,

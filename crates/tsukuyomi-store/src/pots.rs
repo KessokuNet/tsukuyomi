@@ -13,7 +13,7 @@
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
-use tsukuyomi_core::Result;
+use tsukuyomi_core::{Error, Result};
 
 use crate::SurrealRunStore;
 
@@ -55,10 +55,21 @@ impl Kept {
                  ORDER BY id LIMIT {limit};"
             ))
             .await?;
-        Ok(answer
-            .as_array()
-            .map(|rows| rows.iter().filter_map(edge).collect())
-            .unwrap_or_default())
+        let rows = answer.as_array().cloned().unwrap_or_default();
+        let mut edges = Vec::with_capacity(rows.len());
+        for row in &rows {
+            // Not `filter_map`: a row that does not say where it goes is a row nobody can
+            // check survived, and dropping it would make `journal_edge_count` disagree with
+            // what this answered.
+            let edge = edge(row).ok_or_else(|| {
+                Error::Store(format!(
+                    "a kept pots edge is not readable: {}",
+                    row.get("id").and_then(Value::as_str).unwrap_or("(no id)")
+                ))
+            })?;
+            edges.push(edge);
+        }
+        Ok(edges)
     }
 
     /// How many edges were kept.
