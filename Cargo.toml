@@ -32,6 +32,10 @@ surrealdb = { version = "4.0.2", features = ["protocol-http"] }
 # has to move the whole `surrealdb-*` family together.
 surrealkit = { version = "=1.0.0-rc.2", default-features = false }
 rig-core = { version = "0.47.2", features = ["reqwest"] }
+# rig re-exports its `schemars`, but `#[derive(JsonSchema)]` expands to a path of that
+# name, so the crate is named directly where the extraction pass derives one. Same 1.x as
+# rig's, so `output_schema` takes it as its own.
+schemars = { version = "1", features = ["derive"] }
 # The official A2A SDK (a2aproject/a2a-rs): the wire types, imported as `a2a`, and the server
 # half, imported as `a2a_server` — its JSON-RPC and REST bindings and the agent card route.
 # The server's TLS feature is off: tsukuyomi serves plain HTTP behind whatever terminates TLS,

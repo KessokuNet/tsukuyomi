@@ -20,6 +20,9 @@
 //! What arrives while a turn works skips the gate and joins that turn at its next tool batch.
 //! What the judge answered is kept per message in the store when there is one, so a message
 //! judged before — delivered again, or still unread after a restart — is not paid for twice.
+//! What the store says bears on a batch is put into its prompt before the run ([`Recall`]),
+//! and what the bot answered is read back after it when `[memory].extract` names a model
+//! ([`Extractor`]).
 //!
 //! Concurrency is inherited, not managed here: one `Agent` is shared by every context's task.
 //! The run and the transcript are keyed by the context id in the store, which is why two chats
@@ -33,6 +36,7 @@ use std::sync::{Arc, Mutex};
 use chrono::Utc;
 
 use rig_agent::run::RunSpec;
+use rig_core::completion::Document;
 use tsukuyomi_core::{
     ContextBudget, Driver, Fragment, Model, RunConfig, RunStore, Stop, ToolDef, ToolHost,
 };
@@ -40,8 +44,10 @@ use tsukuyomi_store::Memories;
 use tsukuyomi_store::verdict::Kept;
 
 use crate::channels::{Arrival, ContextId, Steer, TurnError, Turns, Watchers};
+use crate::extract::Extractor;
 use crate::judge::{Judge, Line, Verdict};
 use crate::prompt::Prompt;
+use crate::recall::Recall;
 
 /// How many of a channel's last messages the judge is shown, as pots' `judgeContextMessages`.
 const RECENT: usize = 20;
@@ -68,6 +74,11 @@ pub struct Agent {
     judge: Option<Judge>,
     /// Where the judge's verdicts are kept, one per message. `None` keeps none.
     verdicts: Option<Memories>,
+    /// What the store says bears on a turn, put into its prompt. `None` asks nothing.
+    recall: Option<Recall>,
+    /// What reads an answered turn back for the facts the bot did not save. `None` never
+    /// asks.
+    extractor: Option<Arc<Extractor>>,
     /// Each channel's last messages, its own answers among them, as the judge is shown them.
     recent: Mutex<HashMap<ContextId, VecDeque<Line>>>,
     /// Each channel's messages the judge declined, for its next turn.
@@ -93,6 +104,8 @@ impl Agent {
             tools,
             judge: None,
             verdicts: None,
+            recall: None,
+            extractor: None,
             recent: Mutex::new(HashMap::new()),
             unread: Mutex::new(HashMap::new()),
         })
@@ -107,6 +120,18 @@ impl Agent {
     /// The same bot, keeping the judge's verdicts in `store`.
     pub fn with_verdicts(mut self, store: Memories) -> Self {
         self.verdicts = Some(store);
+        self
+    }
+
+    /// The same bot, given what `recall` says bears on each turn.
+    pub fn with_recall(mut self, recall: Recall) -> Self {
+        self.recall = Some(recall);
+        self
+    }
+
+    /// The same bot, reading each answered turn back with `extractor`.
+    pub fn with_extractor(mut self, extractor: Extractor) -> Self {
+        self.extractor = Some(Arc::new(extractor));
         self
     }
 
@@ -259,6 +284,29 @@ impl Agent {
         );
     }
 
+    /// Hand the turn to the extractor in the background, so the answer is not held for it.
+    /// What it reads is the batch that opened the turn, anything that joined it, and the
+    /// reply.
+    fn read_back(
+        &self,
+        context: &ContextId,
+        batch: &[Arrival],
+        steered: &Mutex<Vec<Arrival>>,
+        answer: &str,
+    ) {
+        let Some(extractor) = &self.extractor else {
+            return;
+        };
+        let mut seen = batch.to_vec();
+        seen.extend(lock(steered).drain(..));
+        let exchange = format!("{}\n\n[{}] {answer}", Self::prompt(&seen), self.name());
+        let extractor = Arc::clone(extractor);
+        let context = context.clone();
+        tokio::spawn(async move {
+            extractor.run(context.as_str(), &exchange).await;
+        });
+    }
+
     /// The same bot, its system prompt built by `prompt` for every turn.
     pub fn with_prompt(mut self, prompt: Prompt) -> Self {
         self.prompt = Some(prompt);
@@ -329,6 +377,18 @@ impl Turns for Agent {
             // one a new run starts from.
             spec.preamble = Some(prompt.conversation(context.as_str())?);
         }
+        // What the store says bears on this batch goes into the prompt as a document, which
+        // rig places after the system preamble; a resumed run keeps the prompt it was
+        // checkpointed with, so this is the new run's.
+        if let Some(recall) = &self.recall
+            && let Some(section) = recall.section(&batch).await
+        {
+            spec.static_context.push(Document {
+                id: "memory".to_string(),
+                text: section,
+                additional_props: HashMap::new(),
+            });
+        }
         let config = RunConfig::new(spec).with_tools(&self.tools)?;
         let config = match self.budget {
             Some(budget) => config.with_budget(budget),
@@ -341,16 +401,19 @@ impl Turns for Agent {
             driver = driver.with_events(&emit);
         }
         // What arrives while the bot works joins this turn, unjudged, as in pots: the bot is
-        // already in the conversation.
-        let steered = || {
+        // already in the conversation. They are kept for the extraction pass as well, which
+        // reads what the turn answered.
+        let steered = Mutex::new(Vec::new());
+        let steer_hook = || {
             let arrived = steer.take();
             if arrived.is_empty() {
                 return None;
             }
             self.heard(context, &arrived);
+            lock(&steered).extend(arrived.iter().cloned());
             Some(Self::prompt(&arrived))
         };
-        driver = driver.with_steer(&steered);
+        driver = driver.with_steer(&steer_hook);
         let outcome = match driver
             .drive(
                 context.as_str(),
@@ -390,6 +453,7 @@ impl Turns for Agent {
                     new: false,
                 }],
             );
+            self.read_back(context, &batch, &steered, &answer);
         }
         Ok(answer)
     }

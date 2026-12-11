@@ -66,6 +66,9 @@ pub struct Config {
     embedding: Option<Embedding>,
     /// Who decides whether a message not addressed to the bot wakes it.
     judge: Option<Judge>,
+    /// What the bot does with its memory beyond the tools.
+    #[serde(default)]
+    memory: Memory,
     /// The folder the file was read from: what a relative path in it is relative to.
     #[serde(skip)]
     home: Option<PathBuf>,
@@ -330,6 +333,53 @@ fn half() -> f64 {
     0.5
 }
 
+/// `[memory]`: what the bot does with its store beyond the `recall` and `remember` tools.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Memory {
+    /// Whether what the store says bears on a turn goes into its prompt, as pots' auto-recall
+    /// does. On unless turned off.
+    #[serde(default = "yes")]
+    auto_recall: bool,
+    /// `main`, a `[profiles.<name>]`, or `off`: the model that reads each answered turn back
+    /// for facts the bot did not save itself. Off unless named; it costs one call per
+    /// answered turn.
+    extract: Option<String>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl Default for Memory {
+    fn default() -> Self {
+        Self {
+            auto_recall: true,
+            extract: None,
+        }
+    }
+}
+
+/// `[memory]`, resolved.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MemorySetting<'a> {
+    /// Whether a turn is given what the store says bears on it.
+    pub auto_recall: bool,
+    /// What reads an answered turn back.
+    pub extract: ExtractSetting<'a>,
+}
+
+/// `[memory].extract`, resolved.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ExtractSetting<'a> {
+    /// No pass: the bot's own `remember` is the only way into its memory.
+    Off,
+    /// The bot's own model reads each answered turn back.
+    Main,
+    /// A profile reads them back.
+    Profile(Resolved<'a>),
+}
+
 /// `[judge]`, resolved.
 #[derive(Debug, Clone, PartialEq)]
 pub enum JudgeSetting<'a> {
@@ -534,6 +584,19 @@ impl Config {
                 profile: self.profile_named(profile)?,
                 threshold: judge.threshold,
             },
+        })
+    }
+
+    /// What the bot does with its memory beyond the tools.
+    pub fn memory(&self) -> Result<MemorySetting<'_>> {
+        let extract = match self.memory.extract.as_deref() {
+            None | Some("off" | "") => ExtractSetting::Off,
+            Some("main") => ExtractSetting::Main,
+            Some(profile) => ExtractSetting::Profile(self.profile_named(profile)?),
+        };
+        Ok(MemorySetting {
+            auto_recall: self.memory.auto_recall,
+            extract,
         })
     }
 
@@ -1147,6 +1210,48 @@ mod tests {
         assert!(
             config(&file("[judge]\nmodel = \"main\"\nthreshold = 1.5\n"))
                 .judge()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn memory_recalls_by_default_and_extracts_only_when_named() {
+        let file = |memory: &str| {
+            format!(
+                "[provider.p]\napi_type = \"openai_chat\"\nenv = \"T\"\n\
+                 [profiles.main]\nprovider = \"p\"\nmodel = \"m\"\n\
+                 [profiles.small]\nprovider = \"p\"\nmodel = \"s\"\n{memory}"
+            )
+        };
+        // With no section at all the bot still reads its memory into each turn.
+        let bare = config(&file(""));
+        let default = bare.memory().unwrap();
+        assert!(default.auto_recall);
+        assert_eq!(default.extract, ExtractSetting::Off);
+
+        let plain = config(&file("[memory]\nauto_recall = false\nextract = \"off\"\n"));
+        let off = plain.memory().unwrap();
+        assert!(!off.auto_recall);
+        assert_eq!(off.extract, ExtractSetting::Off);
+
+        assert_eq!(
+            config(&file("[memory]\nextract = \"main\"\n"))
+                .memory()
+                .unwrap()
+                .extract,
+            ExtractSetting::Main
+        );
+        match config(&file("[memory]\nextract = \"small\"\n"))
+            .memory()
+            .unwrap()
+            .extract
+        {
+            ExtractSetting::Profile(profile) => assert_eq!(profile.model, "s"),
+            other => panic!("expected the small profile, got {other:?}"),
+        }
+        assert!(
+            config(&file("[memory]\nextract = \"nobody\"\n"))
+                .memory()
                 .is_err()
         );
     }

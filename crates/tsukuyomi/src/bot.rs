@@ -29,7 +29,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use rig_agent::run::RunSpec;
 use serde_json::Value;
-use stable_eyre::eyre::{Context, Result, eyre};
+use stable_eyre::eyre::{Context, Result, bail, eyre};
 use tokio::task::JoinSet;
 use tsukuyomi_core::{Error, ToolDef, ToolHost};
 use tsukuyomi_store::{Memories, SurrealRunStore, TypedRunStore, typed};
@@ -37,8 +37,9 @@ use tsukuyomi_toolhost::{Hello, SocketToolHost};
 
 use crate::agent::Agent;
 use crate::channels::{Debounce, Hub, Inbox};
-use crate::config::{ApiType, Config, JudgeSetting};
+use crate::config::{ApiType, Config, ExtractSetting, JudgeSetting};
 use crate::embed::{Embed, Embedder, sweep};
+use crate::extract::Extractor;
 use crate::judge::Judge;
 use crate::memory::MemoryTools;
 use crate::offline::OfflineModel;
@@ -48,6 +49,7 @@ use crate::platforms::discord::Discord;
 use crate::platforms::terminal::Terminal;
 use crate::platforms::{Actions, Platform};
 use crate::provider::Provider;
+use crate::recall::Recall;
 use crate::wire::Wire;
 
 /// The longest one memory tool waits on the database: a slow query must not hold a turn.
@@ -92,6 +94,16 @@ pub async fn run(config: &Config) -> Result<()> {
     }
     if let Some(judge) = judge(config, &model)? {
         agent = agent.with_judge(judge).with_verdicts(memories.clone());
+    }
+    if config.memory()?.auto_recall {
+        tracing::info!(
+            meaning = embedder.is_some(),
+            "each turn is given what the store says bears on it"
+        );
+        agent = agent.with_recall(Recall::new(memories.clone(), embedder.clone()));
+    }
+    if let Some(extractor) = extractor(config, &model, &memories, &written)? {
+        agent = agent.with_extractor(extractor);
     }
     let hub = Arc::new(Hub::new(agent).with_debounce(Debounce::POTS));
 
@@ -288,6 +300,48 @@ fn judge(config: &Config, main: &Arc<dyn tsukuyomi_core::Model>) -> Result<Optio
         "a judge decides which unaddressed messages wake the bot"
     );
     Ok(Some(judge))
+}
+
+/// The pass that reads each answered turn back, when `[memory].extract` names a model.
+///
+/// `main` is the bot's own; a profile may be a cheaper one, which is what the pass is for.
+/// The offline dummy is refused: it cannot answer a schema, so every turn would pay a call
+/// to fail one.
+fn extractor(
+    config: &Config,
+    main: &Arc<dyn tsukuyomi_core::Model>,
+    memories: &Memories,
+    written: &Arc<tokio::sync::Notify>,
+) -> Result<Option<Extractor>> {
+    let (model, name) = match config.memory()?.extract {
+        ExtractSetting::Off => return Ok(None),
+        ExtractSetting::Main => {
+            if config.profile()?.is_none() {
+                bail!(
+                    "`[memory].extract = \"main\"` reads each turn back with the bot's own \
+                     model, and this bot has none: configure a `[profiles.<name>]`, or name \
+                     one here"
+                );
+            }
+            (Arc::clone(main), "main".to_string())
+        }
+        ExtractSetting::Profile(profile) => {
+            let token = config.provider_token(profile.provider)?;
+            let name = format!("{}/{}", profile.profile, profile.model);
+            let model: Arc<dyn tsukuyomi_core::Model> = Arc::new(Provider::new(&profile, token)?);
+            (model, name)
+        }
+    };
+    tracing::info!(
+        model = %name,
+        "each answered turn is read back for what the bot did not save"
+    );
+    Ok(Some(Extractor::new(
+        model,
+        memories.clone(),
+        Some(Arc::clone(written)),
+        name,
+    )))
 }
 
 /// How much room the configured model has, when its profile says.

@@ -41,6 +41,7 @@ clap.workspace = true
 dotenvy.workspace = true
 rig-agent.workspace = true
 rig-core.workspace = true
+schemars.workspace = true
 rig-typesafeai.workspace = true
 rig-reqwest.workspace = true
 http.workspace = true

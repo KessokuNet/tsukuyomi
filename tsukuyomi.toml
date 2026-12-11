@@ -66,6 +66,25 @@ url = "nats://127.0.0.1:4222"
 #                                   # A [profiles.*] on a classifier provider judges with
 #                                   # System One or OpenAI Decisions, the cheaper call.
 
+# --- memory -------------------------------------------------------------------
+#
+# The bot's memory is its database: `remember`, `recall`, `forget` and `memory_sql`, beside
+# whatever tables it makes. This section is what it does with that beyond the tools.
+#
+# auto_recall puts the memories a message brings up into the turn's prompt, as background
+# with their scores, so the bot starts out knowing what it already knew. On unless set to
+# false. A store that is slow costs a turn 2.5 s at most, and one that fails costs a line in
+# the log.
+#
+# extract names a model — "main", a [profiles.*], or "off" (the default) — that reads each
+# answered turn back and files the facts the bot did not save itself. It is a backstop for
+# what the bot overlooked, and it costs one call per answered turn, so a cheap profile is the
+# point.
+#
+# [memory]
+# auto_recall = true
+# extract = "off"                   # or "main", or a [profiles.<name>]
+
 # --- recall by meaning -------------------------------------------------------------
 #
 # An OpenAI-compatible `/embeddings` model (TEI, llama.cpp, vLLM, Ollama, a hosted one) on one

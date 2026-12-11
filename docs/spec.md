@@ -348,6 +348,17 @@ our provenance fields. So recall queries the index itself: `recall` runs a KNN p
 (`embedding <|k,64|> $vector`) beside its BM25 passes and fuses them by reciprocal rank
 (`tsukuyomi-store/src/embedding.rs`, `memory.rs`).
 
+Recall is also what a turn starts with, as pots' auto-recall card is: before a run,
+`recall.rs` asks the store about the batch — the last few things said, not who said them
+— and the best few memories go into the prompt as a document rig places after the
+preamble. The turn waits 2.5 s at most for it; a store that is slow or down costs that
+wait and a line, not the turn, and never another turn's answer. It is on unless
+`[memory].auto_recall` turns it off. The backstop on the other side is
+`[memory].extract`: a model named there reads each answered turn back and files the
+facts the bot did not save itself, one schema-constrained call (`extract.rs`), off by
+default because it is a call per turn. Neither replaces `remember`: the bot's own choice
+is the path, and these make the prompt know what the bot knows.
+
 ## The wires
 
 All native entry points meet the inbox and the same conversation/run ownership rule. They

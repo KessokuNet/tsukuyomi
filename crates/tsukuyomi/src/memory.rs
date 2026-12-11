@@ -16,11 +16,12 @@ use tsukuyomi_core::{Error, Result, ToolDef, ToolHost};
 use tsukuyomi_store::{Memories, StatementResult};
 
 use crate::embed::Embed;
+use crate::text::cut;
 
 /// The most characters of a `memory_sql` answer the model is handed.
 const SQL_CHARS: usize = 8_000;
 /// The longest a fact `remember` keeps.
-const FACT_CHARS: usize = 1_000;
+pub const FACT_CHARS: usize = 1_000;
 /// How many hits `recall` gives unless asked, and at most.
 const HITS: usize = 8;
 const MAX_HITS: usize = 25;
@@ -29,7 +30,7 @@ const HIT_CHARS: usize = 400;
 /// How long a question's embedding may take before recall goes on with words alone.
 const EMBED_WAIT: Duration = Duration::from_secs(10);
 /// What `remember`'s `kind` may be: the `memory.kind` the schema allows.
-const KINDS: &[&str] = &[
+pub const KINDS: &[&str] = &[
     "identity",
     "preference",
     "goal",
@@ -363,16 +364,6 @@ fn variable(name: &str) -> bool {
         .next()
         .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-}
-
-/// `text`, at most `chars` characters, with an ellipsis when cut.
-fn cut(text: &str, chars: usize) -> String {
-    if text.chars().count() <= chars {
-        return text.to_string();
-    }
-    let mut kept: String = text.chars().take(chars.saturating_sub(1)).collect();
-    kept.push('…');
-    kept
 }
 
 #[cfg(test)]

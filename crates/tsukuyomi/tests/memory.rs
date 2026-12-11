@@ -3,16 +3,22 @@
 //!
 //! Prints `memory: SKIPPED` without `SURREALDB_AUTH`; a skip is not a pass.
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use rig_core::completion::CompletionRequest;
 use serde_json::{Value, json};
 use tokio::sync::Notify;
+use tsukuyomi::agent::Agent;
+use tsukuyomi::channels::{Arrival, Hub};
 use tsukuyomi::embed::{Embed, catch_up};
+use tsukuyomi::extract::Extractor;
 use tsukuyomi::memory::MemoryTools;
+use tsukuyomi::recall::Recall;
 use tsukuyomi::schema;
-use tsukuyomi_core::{ToolDef, ToolHost};
+use tsukuyomi_core::{FileRunStore, ToolDef, ToolHost};
 use tsukuyomi_store::{DIMENSIONS, Memories, SurrealConfig, SurrealRunStore, typed};
 
 const NAMESPACE: &str = "tsukuyomi_typetest";
@@ -375,5 +381,166 @@ async fn a_verdict_is_kept_per_message_and_read_back() {
             .await
             .unwrap(),
         vec![None]
+    );
+}
+
+/// The live store, its scratch database made and on the schema. `None` when there is no
+/// `SURREALDB_AUTH`, with the reason printed: a skip is not a pass.
+async fn live(database: &str, note: &str) -> Option<Memories> {
+    let Some(mut config) = address() else {
+        println!("{note}: SKIPPED — no SURREALDB_AUTH/SURREAL_AUTH in the environment");
+        return None;
+    };
+    config.database = database.to_string();
+    println!("{note}: {} on {NAMESPACE}/{database}", config.url);
+    let db = typed::connect(&config).await.expect("a connection");
+    db.query(format!("REMOVE DATABASE IF EXISTS {database};"))
+        .await
+        .and_then(|response| response.check())
+        .expect("removing the scratch database");
+    schema::bootstrap(&db, database).await.expect("a database");
+    schema::sync(&db).await.expect("applying the schema");
+    Some(Memories::new(
+        SurrealRunStore::new(config),
+        Duration::from_secs(10),
+    ))
+}
+
+/// Answers with `answer`, and remembers what it was asked: whether the answer was
+/// constrained by a schema, and the documents the request carried.
+struct Scripted {
+    answer: String,
+    schema: AtomicBool,
+    documents: Mutex<Vec<String>>,
+}
+
+impl Scripted {
+    fn new(answer: &str) -> Self {
+        Self {
+            answer: answer.to_string(),
+            schema: AtomicBool::new(false),
+            documents: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+#[async_trait]
+impl tsukuyomi_core::Model for Scripted {
+    async fn complete(
+        &self,
+        request: CompletionRequest,
+    ) -> tsukuyomi_core::Result<tsukuyomi_core::ModelReply> {
+        self.schema
+            .store(request.output_schema.is_some(), Ordering::Relaxed);
+        self.documents
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .extend(
+                request
+                    .documents
+                    .iter()
+                    .map(|document| document.text.clone()),
+            );
+        Ok(tsukuyomi_core::ModelReply::text(self.answer.clone()))
+    }
+}
+
+#[tokio::test]
+async fn a_turn_is_given_what_bears_on_its_batch() {
+    const AUTO: &str = "auto_recall";
+    let Some(memories) = live(AUTO, "auto recall").await else {
+        return;
+    };
+    memories
+        .remember(
+            "Cappy deploys from the release branch, never from main.",
+            "preference",
+            false,
+            None,
+        )
+        .await
+        .expect("a fact");
+
+    let recall = Recall::new(memories.clone(), None);
+    let section = recall
+        .section(&[Arrival::say(
+            "can we ship the deploy from the release branch?",
+        )])
+        .await
+        .expect("a section");
+    assert!(section.contains("[memory]"), "{section}");
+    assert!(section.contains("release branch"), "{section}");
+    // A batch with nothing to be about asks nothing.
+    assert_eq!(recall.section(&[Arrival::say("ok")]).await, None);
+
+    // And the turn's prompt carries it: the section is a document rig places after the
+    // preamble.
+    let scratch = tempfile::tempdir().expect("a scratch directory");
+    let model = Arc::new(Scripted::new("on it"));
+    let agent = Agent::new(
+        Arc::clone(&model) as Arc<dyn tsukuyomi_core::Model>,
+        Arc::new(Nothing),
+        Arc::new(FileRunStore::new(scratch.path().join("store"))),
+        rig_agent::run::RunSpec::default(),
+    )
+    .await
+    .expect("the host answers with its catalogue")
+    .with_recall(Recall::new(memories.clone(), None));
+    let hub = Hub::new(agent);
+    let asked = hub
+        .ask(
+            "discord:#1",
+            Arrival::say("can we ship the deploy from the release branch?"),
+        )
+        .await
+        .expect("a fresh hub accepts");
+    tokio::time::timeout(Duration::from_secs(10), asked)
+        .await
+        .expect("a turn should have finished")
+        .expect("the context is still there")
+        .expect("the turn succeeded");
+    let documents = model
+        .documents
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    assert_eq!(documents.len(), 1, "{documents:?}");
+    assert!(documents[0].contains("release branch"), "{documents:?}");
+    hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_extraction_pass_files_what_the_turn_said() {
+    const EXTRACT: &str = "extraction";
+    let Some(memories) = live(EXTRACT, "extraction").await else {
+        return;
+    };
+    let model = Arc::new(Scripted::new(
+        r#"{"facts":[{"text":"Cappy deploys from the release branch, never from main.","kind":"preference","about":null,"quoted":false}]}"#,
+    ));
+    let extractor = Extractor::new(
+        Arc::clone(&model) as Arc<dyn tsukuyomi_core::Model>,
+        memories.clone(),
+        None,
+        "test/scripted".into(),
+    );
+    let kept = extractor
+        .run(
+            "discord:#1",
+            "[discord:@3] we only ever deploy from the release branch\n\n[Kaguya] noted.",
+        )
+        .await;
+    assert_eq!(kept, 1, "the fact the reply did not save");
+    assert!(
+        model.schema.load(Ordering::Relaxed),
+        "the answer is constrained by the schema"
+    );
+    let hits = memories
+        .recall("What do we deploy from?", None, 5, None)
+        .await
+        .expect("a search");
+    assert!(
+        hits.iter().any(|hit| hit.text.contains("release branch")),
+        "{hits:?}"
     );
 }
