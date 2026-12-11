@@ -19,6 +19,8 @@ serde_json.workspace = true
 surrealdb.workspace = true
 # Only to choose a TLS provider: see `typed::connect`. Both are compiled into this tree.
 rustls = "0.23"
+# A run's key, minted before the save that creates it, since its entries name it.
+ulid.workspace = true
 
 [dev-dependencies]
 tokio.workspace = true

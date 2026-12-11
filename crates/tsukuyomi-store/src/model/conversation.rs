@@ -1,6 +1,6 @@
 //! The loop, as types: what a conversation is made of, and what a run costs.
 //!
-//! Mirrors `schema/migrations/0002_conversation.surql`.
+//! Mirrors `database/schema/0002_conversation.surql` and `0007_arrival.surql`.
 
 use surrealdb::types::{Datetime, Object, RecordId, SurrealValue};
 
@@ -65,6 +65,8 @@ pub struct Conversation {
     /// Kept by the write path, so listing does not count rows.
     pub entry_count: i64,
     pub last_entry_at: Option<Datetime>,
+    /// The unread cursor: entries with `seq` below it have been read by a turn.
+    pub read_seq: i64,
     pub created_at: Datetime,
     pub updated_at: Datetime,
 }
@@ -152,6 +154,11 @@ pub struct Entry {
     /// reason here. The schema names neither field on purpose: this is the library's payload,
     /// and `crate::transcript` is the only code that reads it.
     pub extra: Option<Object>,
+    /// The platform's id for an arrival; with the conversation, the dedupe key. `None` for
+    /// what the loop wrote.
+    pub message_id: Option<String>,
+    /// Who sent an arrival, when the platform vouches for it.
+    pub sender: Option<RecordId>,
     pub at: Datetime,
 }
 

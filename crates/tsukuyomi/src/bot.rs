@@ -32,7 +32,7 @@ use serde_json::Value;
 use stable_eyre::eyre::{Context, Result, eyre};
 use tokio::task::JoinSet;
 use tsukuyomi_core::{Error, ToolDef, ToolHost};
-use tsukuyomi_store::SurrealRunStore;
+use tsukuyomi_store::{SurrealRunStore, TypedRunStore, typed};
 use tsukuyomi_toolhost::{Hello, SocketToolHost};
 
 use crate::agent::Agent;
@@ -52,16 +52,23 @@ use crate::wire::Wire;
 /// A platform that ends — the terminal when stdin closes, one that failed — leaves the others
 /// running; Ctrl-C stops them all, and each renders what it was owed before it returns.
 pub async fn run(config: &Config) -> Result<()> {
-    let store = Arc::new(SurrealRunStore::new(
-        config.store().context("the store's address")?,
-    ));
+    let address = config.store().context("the store's address")?;
+    // The loop's runs and transcript go to the schema's `conversation`/`run`/`entry` rows, one
+    // transaction per save. The older `/sql` store is still what reads and writes `place`, which
+    // Delta's invitations live in, until those move onto the typed client too.
+    let runs = TypedRunStore::new(
+        typed::connect(&address)
+            .await
+            .map_err(|error| eyre!("the store: {error}"))?,
+    );
+    let store = Arc::new(SurrealRunStore::new(address));
     let platforms = platforms(config, Arc::clone(&store)).await?;
     let spec = RunSpec {
         preamble: Some(config.preamble()),
         ..RunSpec::default()
     };
     let tools = Arc::new(Actions::new(&platforms, tools(config).await?));
-    let mut agent = Agent::new(model(config)?, tools, store, spec)
+    let mut agent = Agent::new(model(config)?, tools, Arc::new(runs), spec)
         .await
         .map_err(|error| eyre!("the agent cannot start: {error}"))?;
     if let Some(budget) = budget(config)? {

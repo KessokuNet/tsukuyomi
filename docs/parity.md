@@ -94,6 +94,30 @@ Eight, and each one changes what counts as "needed".
     so a replay does not pay for the same judgment twice; the gate compares both
     against one threshold and a verdict with an error wakes the bot rather than
     swallowing the message. `off` is "every message that is not addressed wakes".
+11. **The runtime is stateless; the state is around it.** A tsukuyomi process
+    holds nothing it cannot lose: the run and the transcript are rows in
+    SurrealDB, arrivals and wakes are on the bus, and any process may pick up
+    any conversation. What that adds is a **claim** — the `run.open` index stops
+    two runs being created for one conversation, but not two processes driving
+    the same one — so a process leases the run it drives (owner and expiry,
+    taken by a conditional update, as pots claims its wake rows) and a lapsed
+    lease is how a crashed process's run is taken over. The hub's in-memory
+    queues and its 256-id dedupe are the last state in the process, and they
+    move to the bus and the `entry_message` index with the gate.
+12. **The transcript is rows; rig-memory is used for what it computes, not
+    where it keeps.** `rig-agent` already depends on `rig-memory`, whose store
+    is a byte log per conversation (`rig-session/4` JSON-lines, written by
+    compare-and-append). There is no SurrealDB backend for it (`rig-surrealdb`
+    has no memory feature; `rig-sqlite` and `rig-postgres` do), and keeping one
+    would put the conversation in two places: opaque bytes in rig's format, and
+    the `entry` rows that dedupe, the unread cursor, the gate, BM25 and recall
+    all read. So `TypedRunStore` keeps rig-memory's contract — a save appends
+    only to the history it read, and a rewrite is refused — over rows, and the
+    pure-data parts of rig-memory (`recent`, `prepare_compaction`,
+    `apply_summary`) are what summary compaction is built from. Recall is a
+    separate thing: rig's `VectorStoreIndex` implemented over the 4.x client on
+    the `embedding` table, since `rig-surrealdb` still pins the 3.3.5 SDK that
+    refuses a 4.x server.
 
 And one working rule, in `AGENTS.md`: one cargo job at a time, through pueue.
 
@@ -119,8 +143,8 @@ And one working rule, in `AGENTS.md`: one cargo job at a time, through pueue.
 | Cheap adapter rules | Discord: a DM or a mention | Partial — the only rule |
 | Judge: "is this about me, should I answer", over the bot's responsibilities | none | Absent |
 | Being woken is not speaking | every batch is a turn, and its answer is whatever the model wrote | Absent |
-| Unread delta: messages that did not wake the bot become context for the next turn | the batch of arrivals, in memory only | Partial — lost on restart, no cursor |
-| `messageId` dedupe, so a redelivery is not a second turn | in memory, per context, last 256 ids | Partial — not durable |
+| Unread delta: messages that did not wake the bot become context for the next turn | the batch of arrivals, in memory; `conversation.read_seq` advances with each finished turn's save | Partial — cursor kept, arrivals not yet rows |
+| `messageId` dedupe, so a redelivery is not a second turn | in memory, per context, last 256 ids; the durable key exists (`entry_message` unique on conversation and `message_id`, 0007) but nothing writes arrivals yet | Partial — not durable until the gate writes entries |
 | One turn per conversation | one task per context in the hub | Runs |
 
 ### The turn
@@ -139,8 +163,8 @@ And one working rule, in `AGENTS.md`: one cargo job at a time, through pueue.
 
 | pots | tsukuyomi | status |
 | --- | --- | --- |
-| Transcript and checkpoint saved as one atomic step | two statements in one body, with `TODO(transact)` | Absent |
-| The typed `conversation`/`run`/`entry` store behind the loop | the loop still writes the older `tsukuyomi_run`/`tsukuyomi_conversation` pair; `TypedStore` is used by the roundtrip test only | Absent |
+| Transcript and checkpoint saved as one atomic step | `TypedRunStore::save`: one `BEGIN … COMMIT` request for the run, the new entries, the count and the cursor, guarded by a compare that what was read is unchanged (`transaction.rs`, `tests/typed_runs.rs`) | Runs |
+| The typed `conversation`/`run`/`entry` store behind the loop | `bot::run` drives the loop on `TypedRunStore`; append-only, a rewrite is refused; the old pair store remains only for `place` | Runs |
 | Outbox: every send has an id, so a crash does not send twice | none | Absent |
 | Recovery by scanning for pending work | none | Absent |
 | Bus | configured, nothing publishes or reads | Absent |
@@ -213,7 +237,8 @@ And one working rule, in `AGENTS.md`: one cargo job at a time, through pueue.
 Each step is the smallest thing that changes a row above, in the order the rows
 depend on each other.
 
-1. **Cut the loop onto the typed store, and make the save atomic.**
+1. **Cut the loop onto the typed store, and make the save atomic.** Done:
+   `crates/tsukuyomi-store/src/runs.rs`. Left: `tool_call`/`step` rows and the run lease (decision 11).
    `conversation`/`run`/`entry`/`tool_call` behind `RunStore`; one transaction for
    the checkpoint and the turn's messages. Nothing below can be honest without a
    row to point at: dedupe, the unread cursor and the outbox all key off it.

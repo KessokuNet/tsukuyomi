@@ -100,6 +100,10 @@ pub fn entry_of(
         text,
         content,
         extra,
+        // Which arrival this was, and from whom, is the gate's to say; a rig message knows
+        // neither.
+        message_id: None,
+        sender: None,
         at: Datetime::now(),
     })
 }

@@ -29,6 +29,8 @@
 //! writes one shape both ways.
 
 pub mod model;
+pub mod runs;
+pub mod transaction;
 pub mod transcript;
 pub mod typed;
 
@@ -39,6 +41,8 @@ use rig_core::completion::Message;
 use serde_json::Value;
 use tsukuyomi_core::{Checkpoint, Error, Result, RunStore, Stored, TurnState};
 
+pub use runs::TypedRunStore;
+pub use transaction::{Committed, Slot, Transaction, transaction};
 pub use typed::TypedStore;
 
 /// Where a store is when nothing says otherwise: the deployment's server. A checkout
@@ -335,10 +339,9 @@ impl RunStore for SurrealRunStore {
         // and a `THROW` anywhere inside aborts the whole of it — but an aborted explicit
         // transaction reports `Cannot COMMIT: the transaction was aborted due to a prior
         // error`, and the HTTP endpoint gives no way to tell that apart from a plain
-        // failure, nor a session to retry on. The SurrealDB SDK (4.0.2) has the real thing
-        // — `Surreal::begin()`, `Transaction::query/commit/cancel`, with drop as an async
-        // rollback — so the fix is a `transact` helper over it, in this crate, and this
-        // pair of writes inside it. Until then: the writes are ordered run-then-messages,
+        // failure, nor a session to retry on. `TypedRunStore` does not use this pair: its
+        // save goes through `transaction::transaction`, which reports the cause of an abort.
+        // This store keeps only `place`, and here the writes are ordered run-then-messages,
         // so a failure in between leaves the run in flight and the turn replayable rather
         // than lost.
         self.query(&format!("{run}\n{messages}")).await?;

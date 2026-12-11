@@ -315,12 +315,17 @@ overridden with `TSUKUYOMI_MIGRATE_ALLOW_ANY=1`. Do not infer that every store h
 `SurrealConfig::from_env`, used by the **older** `SurrealRunStore`, still defaults to
 `kaguya`/`kaguya`. The migration guard is specific to the migration path.
 
-There are currently two distinct storage implementations. The typed 4.x SDK path knows the
-schema's tables. The driver-facing `SurrealRunStore` uses HTTP `/sql` and the older
-`tsukuyomi_run`/`tsukuyomi_conversation` pair, which the schema does not define. It has
-not been replaced by a `RunStore` over `conversation`/`run`/`entry`. Its `load` also makes two
-reads, and its `save` has a transaction TODO: two statements in one HTTP body are **not** an
-atomic pair. The trait requires atomicity; that implementation does not yet meet it. The
+The loop runs on `TypedRunStore` (`crates/tsukuyomi-store/src/runs.rs`), a `RunStore` over
+`conversation`/`run`/`entry` through the 4.x SDK. `load` reads the run in flight and the
+transcript in one transaction. `save` reads what is stored, decides in Rust what to append, and
+sends the writes — the run's checkpoint (or its end), the entries past what is stored, the
+conversation's count and, when a turn ends, its unread cursor — as one `BEGIN … COMMIT` request
+(`transaction.rs`) that first checks the entry count and the run in flight are what it read, and
+writes nothing if they are not. The HTTP client has no server session, so the SDK's
+`Surreal::begin` is not available to it. The transcript is append-only:
+a save whose history is shorter than what is stored, or whose last stored message differs, is
+refused. The older `SurrealRunStore` (HTTP `/sql`, the `tsukuyomi_run`/`tsukuyomi_conversation`
+pair, not atomic) remains only because `place` is still read and written through it. The
 reference file store replaces one file by rename, which proves the pair shape for the
 boundary tests, not database concurrency or power-loss durability.
 

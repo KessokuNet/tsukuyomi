@@ -153,6 +153,7 @@ async fn every_table_round_trips_through_its_type() {
                 title: None,
                 entry_count: 0,
                 last_entry_at: None,
+                read_seq: 0,
                 created_at: now(),
                 updated_at: now(),
             },
@@ -278,6 +279,8 @@ async fn every_table_round_trips_through_its_type() {
                 text: Some("please check the laundry for tomorrow".to_string()),
                 content: vec![object(&[("type", Value::from_t("text".to_string()))])],
                 extra: None,
+                message_id: Some("1472633405316268999".to_string()),
+                sender: person.id.clone(),
                 at: now(),
             },
         )
@@ -302,6 +305,8 @@ async fn every_table_round_trips_through_its_type() {
                     ("name", Value::from_t("laundry_forecast".to_string())),
                 ])],
                 extra: Some(object(&[("stop", Value::from_t("tool_use".to_string()))])),
+                message_id: None,
+                sender: None,
                 at: now(),
             },
         )
@@ -313,6 +318,16 @@ async fn every_table_round_trips_through_its_type() {
         assistant_row,
     )
     .await;
+
+    // The same arrival twice is one row: `(conversation, message_id)` is the dedupe key, and
+    // NONE — what the loop writes — never collides with itself.
+    let mut redelivered = entry.clone();
+    redelivered.id = None;
+    redelivered.seq = 7;
+    assert!(
+        store.create(Entry::TABLE, redelivered).await.is_err(),
+        "a second entry with the same message_id in one conversation was accepted"
+    );
 
     let call = store
         .create(

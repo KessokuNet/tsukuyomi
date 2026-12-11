@@ -1,0 +1,280 @@
+//! The loop's [`RunStore`] over the schema: `conversation`, `run` and `entry`.
+//!
+//! What the pair store kept as two blobs, this keeps as rows. The run in flight is a `run` row
+//! whose `open` is its conversation (the schema's unique index makes that "one run in flight
+//! per conversation"), its checkpoint still rig's opaque text. The conversation's history is its
+//! `entry` rows in `seq` order, each one a message translated by [`crate::transcript`].
+//!
+//! # One save is one transaction
+//!
+//! [`RunStore::save`] reads what is stored, decides in Rust what to append, and then sends every
+//! write as one [`transaction`]: the run's checkpoint or its end, the new entries, the count and
+//! the unread cursor, committed together or not at all. The transaction first checks that what
+//! was read is still so — the entry count and the run in flight — and throws if it is not, which
+//! writes nothing. That is compare-and-append, the contract rig-memory's stores keep, and it needs
+//! no session on the server, which the HTTP client does not have.
+//!
+//! # Append-only
+//!
+//! The trait hands over the whole conversation, not a delta. The store appends what is past
+//! the rows it has, and **refuses** a list that is shorter than what is stored or whose last
+//! stored message differs from the row at the same place: either one is a rewrite of the
+//! transcript, and the transcript is append-only. That check is what keeps two writers from
+//! quietly overwriting each other once there are two.
+
+use rig_core::completion::Message;
+use surrealdb::types::RecordId;
+use surrealdb::{Connection, Surreal};
+use tsukuyomi_core::{Checkpoint, Error, Result, RunStore, Stored, TurnState};
+
+use crate::model::Entry;
+use crate::transaction::transaction;
+use crate::transcript::{entry_of, message_of};
+
+/// A [`RunStore`] over `conversation`, `run` and `entry`.
+#[derive(Debug, Clone)]
+pub struct TypedRunStore<C: Connection> {
+    db: Surreal<C>,
+}
+
+impl<C: Connection> TypedRunStore<C> {
+    /// A store over an open client, already signed in and pointed at its database.
+    pub fn new(db: Surreal<C>) -> Self {
+        Self { db }
+    }
+
+    /// The conversation row for `key`, created when there is none.
+    ///
+    /// Outside the save's transaction on purpose: an empty conversation is harmless to keep,
+    /// and the unique index on `key` settles two processes creating it at once — the loser's
+    /// create fails and it reads the winner's row. Its id is a ULID the store mints
+    /// (docs/parity.md, decision 7), since nothing needs it before the write.
+    async fn conversation(&self, key: &str) -> Result<RecordId> {
+        if let Some(id) = self.find(key).await? {
+            return Ok(id);
+        }
+        let created: Result<Option<RecordId>> = self
+            .db
+            .query("(CREATE ONLY type::record('conversation', rand::ulid()) SET key = $key RETURN VALUE id)")
+            .bind(("key", key.to_string()))
+            .await
+            .and_then(|mut response| response.take(0))
+            .map_err(|error| store("creating the conversation", error));
+        match created {
+            Ok(Some(id)) => Ok(id),
+            // Someone else made it between the look and the create.
+            _ => self
+                .find(key)
+                .await?
+                .ok_or_else(|| Error::Store(format!("conversation `{key}` could not be created"))),
+        }
+    }
+
+    async fn find(&self, key: &str) -> Result<Option<RecordId>> {
+        self.db
+            .query("SELECT VALUE id FROM conversation WHERE key = $key LIMIT 1")
+            .bind(("key", key.to_string()))
+            .await
+            .and_then(|mut response| response.take::<Option<RecordId>>(0))
+            .map_err(|error| store("finding the conversation", error))
+    }
+}
+
+#[async_trait::async_trait]
+impl<C: Connection> RunStore for TypedRunStore<C> {
+    async fn load(&self, key: &str) -> Result<Stored> {
+        let Some(conversation) = self.find(key).await? else {
+            return Ok(Stored::default());
+        };
+        // One read-consistent look, so a process resumes from one save and not half of two.
+        let (mut read, (checkpoint, entries)) = transaction(&self.db, |tx| {
+            tx.bind("c", conversation);
+            Ok((
+                tx.run("SELECT VALUE checkpoint FROM run WHERE open = $c LIMIT 1"),
+                tx.run("SELECT * FROM entry WHERE conversation = $c ORDER BY seq"),
+            ))
+        })
+        .await?;
+        let checkpoint: Option<Option<String>> = read.take(checkpoint)?;
+        let entries: Vec<Entry> = read.take(entries)?;
+
+        let run = checkpoint
+            .flatten()
+            .map(|json| Checkpoint::from_json(&json))
+            .transpose()?;
+        let messages = entries.iter().map(message_of).collect::<Result<Vec<_>>>()?;
+        Ok(Stored { run, messages })
+    }
+
+    async fn save(&self, key: &str, state: TurnState<'_>) -> Result<()> {
+        let conversation = self.conversation(key).await?;
+
+        let mut response = self
+            .db
+            .query("SELECT VALUE entry_count FROM ONLY $c")
+            .query("SELECT * FROM entry WHERE conversation = $c ORDER BY seq DESC LIMIT 1")
+            .query("SELECT VALUE id FROM run WHERE open = $c LIMIT 1")
+            .bind(("c", conversation.clone()))
+            .await
+            .map_err(|error| store("reading what is stored", error))?;
+        let count: Option<i64> = response
+            .take(0)
+            .map_err(|error| store("reading the entry count", error))?;
+        let last: Option<Entry> = response
+            .take(1)
+            .map_err(|error| store("reading the last entry", error))?;
+        let open: Option<RecordId> = response
+            .take(2)
+            .map_err(|error| store("reading the run in flight", error))?;
+
+        let stored = usize::try_from(count.unwrap_or(0)).unwrap_or(0);
+        check_prefix(key, stored, last.as_ref(), state.messages)?;
+
+        // The run the new entries belong to. A new run's key is minted here rather than by the
+        // store, because the entries written in the same transaction have to name it.
+        let run = match (&state.run, &open) {
+            (_, Some(run)) => Some(run.clone()),
+            (Some(_), None) => Some(RecordId::new("run", ulid::Ulid::new().to_string())),
+            (None, None) => None,
+        };
+        let total = state.messages.len();
+        let entries = state
+            .messages
+            .iter()
+            .enumerate()
+            .skip(stored)
+            .map(|(seq, message)| entry_of(message, seq as i64, conversation.clone(), run.clone()))
+            .collect::<Result<Vec<Entry>>>()?;
+        let finished = state.run.is_none();
+        let checkpoint = state.run.map(|checkpoint| checkpoint.to_json()).transpose()?;
+
+        transaction(&self.db, |tx| {
+            tx.bind("c", conversation)
+                .bind("stored", count.unwrap_or(0))
+                .bind("open", open.clone())
+                .bind("r", run.clone());
+            // Compare: what this save was decided on is still what is stored.
+            let changed = format!(
+                "conversation `{key}` changed while it was being saved, so this save would \
+                 rewrite what another wrote; refused"
+            );
+            tx.ensure("(SELECT VALUE entry_count FROM ONLY $c) = $stored", &changed)
+                .ensure("(SELECT VALUE id FROM run WHERE open = $c LIMIT 1)[0] = $open", &changed);
+
+            // Then append.
+            match (checkpoint, open.is_some()) {
+                (Some(checkpoint), true) => {
+                    tx.bind("checkpoint", checkpoint);
+                    tx.run("UPDATE $r SET checkpoint = $checkpoint, updated_at = time::now()");
+                }
+                (Some(checkpoint), false) => {
+                    tx.bind("checkpoint", checkpoint);
+                    tx.run("CREATE $r SET conversation = $c, checkpoint = $checkpoint");
+                }
+                // The end of a turn: the run is done, which clears `open` and so frees the
+                // conversation for the next one. Its checkpoint is not needed any more.
+                (None, true) => {
+                    tx.run(
+                        "UPDATE $r SET state = 'done', checkpoint = NONE, \
+                         ended_at = time::now(), updated_at = time::now()",
+                    );
+                }
+                (None, false) => {}
+            }
+            if !entries.is_empty() {
+                tx.bind("entries", entries);
+                tx.run("INSERT INTO entry $entries");
+            }
+            // The count moves with the entries, and the unread cursor moves when a turn ends:
+            // the turn has read everything it was saved with.
+            if total > stored || finished {
+                tx.bind("total", total as i64)
+                    .bind("appended", total > stored)
+                    .bind("finished", finished);
+                tx.run(
+                    "UPDATE $c SET entry_count = $total, updated_at = time::now(), \
+                     last_entry_at = IF $appended THEN time::now() ELSE last_entry_at END, \
+                     read_seq = IF $finished THEN $total ELSE read_seq END",
+                );
+            }
+            Ok(())
+        })
+        .await
+        .map(|_| ())
+        .map_err(|error| match error {
+            Error::Store(message) => Error::Store(format!("saving `{key}`: {message}")),
+            other => other,
+        })
+    }
+}
+
+/// Refuse a save that would rewrite the transcript rather than append to it.
+fn check_prefix(key: &str, stored: usize, last: Option<&Entry>, messages: &[Message]) -> Result<()> {
+    if messages.len() < stored {
+        return Err(Error::Store(format!(
+            "conversation `{key}` has {stored} entries and the save holds {}: the transcript \
+             is append-only, so a shorter history is a rewrite and is refused",
+            messages.len()
+        )));
+    }
+    if let Some(last) = last {
+        let at = usize::try_from(last.seq).unwrap_or(usize::MAX);
+        let same = at + 1 == stored && messages.get(at).is_some_and(|message| {
+            message_of(last).is_ok_and(|kept| &kept == message)
+        });
+        if !same {
+            return Err(Error::Store(format!(
+                "conversation `{key}`: the save's message {at} is not the stored entry {at}, so \
+                 it would rewrite the transcript; refused"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn store(what: &str, error: impl std::fmt::Display) -> Error {
+    Error::Store(format!("{what}: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use surrealdb::types::Datetime;
+
+    use crate::model::EntryRole;
+
+    fn row(seq: i64, text: &str) -> Entry {
+        entry_of(
+            &Message::user(text),
+            seq,
+            RecordId::new("conversation", "c"),
+            None,
+        )
+        .map(|mut entry| {
+            entry.at = Datetime::now();
+            entry
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn appending_past_what_is_stored_is_allowed() {
+        let messages = [Message::user("a"), Message::user("b")];
+        assert!(check_prefix("k", 1, Some(&row(0, "a")), &messages).is_ok());
+        assert!(check_prefix("k", 0, None, &messages).is_ok());
+    }
+
+    #[test]
+    fn a_shorter_history_is_a_rewrite() {
+        let messages = [Message::user("a")];
+        assert!(check_prefix("k", 2, Some(&row(1, "b")), &messages).is_err());
+    }
+
+    #[test]
+    fn a_changed_message_is_a_rewrite() {
+        let messages = [Message::user("a"), Message::user("changed")];
+        let error = check_prefix("k", 2, Some(&row(1, "b")), &messages).unwrap_err();
+        assert!(error.to_string().contains("rewrite"), "{error}");
+        assert_eq!(row(1, "b").role, EntryRole::User);
+    }
+}
