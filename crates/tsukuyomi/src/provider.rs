@@ -33,12 +33,15 @@ use stable_eyre::eyre::{Result, bail};
 use tsukuyomi_core::{Delta, Model, ModelReply, Sink};
 
 use crate::config::{ApiType, Resolved};
+use rig_core::completion::Reasoning;
 
 /// A model served by a provider rig has a client for.
 pub struct Provider {
     model: DynModel<Completion>,
     /// `<profile>/<model>`, for log lines.
     name: String,
+    /// The profile's reasoning effort, set on every request that does not carry its own.
+    reasoning: Option<Reasoning>,
 }
 
 impl Provider {
@@ -75,6 +78,7 @@ impl Provider {
         Ok(Self {
             model,
             name: format!("{}/{}", resolved.profile, resolved.model),
+            reasoning: resolved.reasoning_effort.map(|effort| effort.reasoning()),
         })
     }
 
@@ -87,7 +91,11 @@ impl Provider {
 #[async_trait]
 impl Model for Provider {
     async fn complete(&self, request: CompletionRequest) -> tsukuyomi_core::Result<ModelReply> {
-        let response = self.model.call(request).await.map_err(failed)?;
+        let response = self
+            .model
+            .call(self.options(request))
+            .await
+            .map_err(failed)?;
         Ok(reply(response))
     }
 
@@ -98,7 +106,7 @@ impl Model for Provider {
         request: CompletionRequest,
         deltas: Sink<'_>,
     ) -> tsukuyomi_core::Result<ModelReply> {
-        let mut stream = self.model.stream(request).map_err(failed)?;
+        let mut stream = self.model.stream(self.options(request)).map_err(failed)?;
         while let Some(item) = stream.next().await {
             if let Some(delta) = delta(item.map_err(failed)?) {
                 deltas(delta);
@@ -148,6 +156,16 @@ fn delta(item: Item<StreamEvent>) -> Option<Delta> {
     })
 }
 
+impl Provider {
+    /// `request` with the profile's options where it says nothing of its own.
+    fn options(&self, mut request: CompletionRequest) -> CompletionRequest {
+        if request.options.reasoning.is_none() {
+            request.options.reasoning = self.reasoning;
+        }
+        request
+    }
+}
+
 /// rig's response as the loop's reply: its head (origin and stop), what it said and called,
 /// what it cost, and the provider's own document.
 fn reply(response: CompletionResponse) -> ModelReply {
@@ -171,6 +189,7 @@ mod tests {
             endpoint,
             model: "some-model",
             context_window: None,
+            reasoning_effort: None,
         }
     }
 
@@ -210,6 +229,7 @@ mod tests {
         let provider = Provider {
             model: scripted.erase(),
             name: "mock/mock".to_string(),
+            reasoning: None,
         };
         let seen = Mutex::new(Vec::new());
         let sink = |delta: Delta| seen.lock().expect("not poisoned").push(delta);
@@ -264,6 +284,24 @@ mod tests {
         assert!(
             matches!(failed, tsukuyomi_core::Error::Model(_)),
             "{failed}"
+        );
+    }
+
+    #[test]
+    fn the_profiles_reasoning_fills_a_request_that_says_nothing_and_yields_to_one_that_does() {
+        let mut resolved = resolved(ApiType::OpenaiChat, Some("http://127.0.0.1:1/v1"));
+        resolved.reasoning_effort = Some(crate::config::ReasoningEffort::High);
+        let provider = Provider::new(&resolved, "t".into()).expect("a client");
+        let filled = provider.options(CompletionRequest::new("hi"));
+        assert_eq!(
+            filled.options.reasoning,
+            Some(rig_core::completion::Effort::High.into())
+        );
+        let mut own = CompletionRequest::new("hi");
+        own.options.reasoning = Some(Reasoning::Off);
+        assert_eq!(
+            provider.options(own).options.reasoning,
+            Some(Reasoning::Off)
         );
     }
 }

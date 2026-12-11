@@ -39,6 +39,9 @@ url = "nats://127.0.0.1:4222"
 # model = "foo/bar"
 # context_window = 200000           # what the model holds; a profile without it is not
 #                                   # compacted, so a long conversation is sent whole
+# reasoning_effort = "high"         # off | minimal | low | medium | high | xhigh | max; unset is
+#                                   # the endpoint's default, and a model that cannot take it
+#                                   # refuses the request and says why
 #
 # A profile that names `context_window` gets its conversation compacted to fit: the transcript
 # keeps everything, and the request carries a projection of it with the oldest tool results

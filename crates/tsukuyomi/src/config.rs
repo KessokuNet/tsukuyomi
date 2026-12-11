@@ -222,6 +222,46 @@ struct Profile {
     /// Nothing can be derived from a model's name — a window is a number the endpoint's
     /// owner states, like the endpoint itself.
     context_window: Option<u64>,
+    /// How hard the model reasons before it answers, on a wire that lets the caller say:
+    /// `off`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`. Unset, the endpoint's
+    /// default. A wire or model that cannot honour it refuses the request and says why.
+    reasoning_effort: Option<ReasoningEffort>,
+}
+
+/// `[profiles.<name>].reasoning_effort`: rig's portable levels, and `off`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReasoningEffort {
+    /// No reasoning.
+    Off,
+    /// The least the model offers.
+    Minimal,
+    /// Low.
+    Low,
+    /// Medium.
+    Medium,
+    /// High.
+    High,
+    /// Extra high.
+    Xhigh,
+    /// The most the model offers.
+    Max,
+}
+
+impl ReasoningEffort {
+    /// The option as rig's requests carry it.
+    pub fn reasoning(self) -> rig_core::completion::Reasoning {
+        use rig_core::completion::{Effort, Reasoning};
+        match self {
+            Self::Off => Reasoning::Off,
+            Self::Minimal => Effort::Minimal.into(),
+            Self::Low => Effort::Low.into(),
+            Self::Medium => Effort::Medium.into(),
+            Self::High => Effort::High.into(),
+            Self::Xhigh => Effort::XHigh.into(),
+            Self::Max => Effort::Max.into(),
+        }
+    }
 }
 
 /// The profile a bot runs on, with the endpoint it names resolved: what `run` needs to
@@ -240,6 +280,8 @@ pub struct Resolved<'a> {
     pub model: &'a str,
     /// What that model can hold, in tokens, when the profile says.
     pub context_window: Option<u64>,
+    /// How hard it reasons, when the profile says.
+    pub reasoning_effort: Option<ReasoningEffort>,
 }
 
 /// What a provider's wire is.
@@ -411,6 +453,7 @@ impl Config {
             endpoint: provider.endpoint.as_deref(),
             model: profile.model.as_str(),
             context_window: profile.context_window,
+            reasoning_effort: profile.reasoning_effort,
         }))
     }
 
@@ -958,5 +1001,33 @@ mod tests {
                 .to_string()
                 .contains("openai_chat")
         );
+    }
+
+    #[test]
+    fn a_profile_names_its_reasoning_effort_or_leaves_the_endpoint_to_choose() {
+        let file = |effort: &str| {
+            format!(
+                "[provider.p]\napi_type = \"openai_chat\"\nenv = \"T\"\n\
+                 [profiles.main]\nprovider = \"p\"\nmodel = \"m\"\n{effort}"
+            )
+        };
+        let high = config(&file("reasoning_effort = \"high\"\n"));
+        assert_eq!(
+            high.profile().unwrap().unwrap().reasoning_effort,
+            Some(ReasoningEffort::High)
+        );
+        assert_eq!(
+            ReasoningEffort::Off.reasoning(),
+            rig_core::completion::Reasoning::Off
+        );
+        assert_eq!(
+            config(&file(""))
+                .profile()
+                .unwrap()
+                .unwrap()
+                .reasoning_effort,
+            None
+        );
+        assert!(toml::from_str::<Config>(&file("reasoning_effort = \"loud\"\n")).is_err());
     }
 }
