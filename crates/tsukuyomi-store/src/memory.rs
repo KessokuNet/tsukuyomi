@@ -198,6 +198,12 @@ impl Memories {
     /// What the memory and the bot's indexed tables hold that bears on `question`, best first,
     /// at most `limit`. `about` narrows the memory to one person's or place's. `vector` is the
     /// question's embedding, when there is one: it adds the texts nearest in meaning.
+    #[tracing::instrument(
+        name = "memory.recall",
+        level = "debug",
+        skip(self, vector),
+        fields(vector = vector.is_some(), terms, passes, hits)
+    )]
     pub async fn recall(
         &self,
         question: &str,
@@ -212,6 +218,8 @@ impl Memories {
             self.passes(about.is_some()).await?
         };
         let words = passes.len();
+        let span = tracing::Span::current();
+        span.record("terms", terms.join(" "));
         if vector.is_some() {
             passes.push(("embedding".to_string(), String::new()));
         }
@@ -233,6 +241,7 @@ impl Memories {
         if let Some(vector) = vector {
             query.push(Self::nearest_query(vector, about.is_some(), limit));
         }
+        span.record("passes", passes.len());
         let answers = self.sql(&query.join("\n"), &vars).await?;
 
         // Reciprocal rank fusion: each pass ranks its own rows, and a row found by several
@@ -258,6 +267,7 @@ impl Memories {
             } else {
                 Self::nearest_hits(answer)
             };
+            tracing::debug!(table, column, rows = ranked.len(), "recall pass");
             for (rank, hit) in ranked.into_iter().enumerate() {
                 let gain = 1.0 / (RRF_K + rank as f64 + 1.0);
                 fused
@@ -269,6 +279,7 @@ impl Memories {
         let mut hits: Vec<Hit> = fused.into_values().collect();
         hits.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
         hits.truncate(limit);
+        span.record("hits", hits.len());
         Ok(hits)
     }
 

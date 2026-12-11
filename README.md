@@ -32,7 +32,12 @@ House rules, and what each one buys:
   on them (the SDK's JSON-RPC and REST bindings), and so will the web page.
 * **tracing** — every binary installs a subscriber that writes to stderr, at `RUST_LOG` or
   `info`. A binary's stdout is its wire or its output (the ACP frames, `migrate`'s list), so
-  nothing a person reads for diagnostics goes there.
+  nothing a person reads for diagnostics goes there. The bot logs each span as it closes, with
+  its time: `RUST_LOG=info,tsukuyomi=debug,tsukuyomi_store=debug` shows every memory tool
+  call (`tool.recall`, …), the recall passes and the embedding sweep under it, each
+  embedding request (`embedding.call`, with rig's `gen_ai` span inside), and every query to
+  `/sql` (`surrealdb.sql`, the statement count, the failures and why). There is no OTLP
+  export yet.
 * **stable-eyre** (the crate is `stable-eyre`, the module `stable_eyre`) — the edge. A
   binary's `main` returns `stable_eyre::Result` after `stable_eyre::install()`, so what a
   person sees carries the context chain rather than one line of it, and the report format

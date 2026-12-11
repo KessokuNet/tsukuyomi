@@ -144,6 +144,12 @@ impl MemoryTools {
         ]
     }
 
+    #[tracing::instrument(
+        name = "tool.recall",
+        level = "debug",
+        skip_all,
+        fields(query, about, words_only)
+    )]
     async fn recall(&self, arguments: &Value) -> Result<Value> {
         let query = text(arguments, "query")?;
         let about = optional(arguments, "about");
@@ -162,6 +168,12 @@ impl MemoryTools {
                 ),
             },
         };
+        let span = tracing::Span::current();
+        span.record("query", query);
+        if let Some(about) = about {
+            span.record("about", about);
+        }
+        span.record("words_only", words_only.is_some());
         if let Some(why) = &words_only {
             tracing::warn!(why, "recall by words alone");
         }
@@ -195,6 +207,7 @@ impl MemoryTools {
         Ok(Value::String(format!("{}{note}", lines.join("\n"))))
     }
 
+    #[tracing::instrument(name = "tool.remember", level = "debug", skip_all)]
     async fn remember(&self, arguments: &Value) -> Result<Value> {
         let said = text(arguments, "text")?;
         let length = said.chars().count();
@@ -226,6 +239,7 @@ impl MemoryTools {
         }))
     }
 
+    #[tracing::instrument(name = "tool.forget", level = "debug", skip_all)]
     async fn forget(&self, arguments: &Value) -> Result<Value> {
         let id = text(arguments, "id")?;
         let was = self.memories.forget(id).await.map_err(unanswered)?;
@@ -236,6 +250,7 @@ impl MemoryTools {
         }))
     }
 
+    #[tracing::instrument(name = "tool.memory_sql", level = "debug", skip_all)]
     async fn sql(&self, arguments: &Value) -> Result<Value> {
         let query = text(arguments, "query")?;
         let mut vars = Vec::new();
@@ -275,13 +290,17 @@ impl ToolHost for MemoryTools {
     }
 
     async fn execute(&self, name: &str, arguments: &Value) -> Result<Value> {
-        match name {
+        let answer = match name {
             "recall" => self.recall(arguments).await,
             "remember" => self.remember(arguments).await,
             "forget" => self.forget(arguments).await,
             "memory_sql" => self.sql(arguments).await,
-            _ => self.tools.execute(name, arguments).await,
+            _ => return self.tools.execute(name, arguments).await,
+        };
+        if let Err(error) = &answer {
+            tracing::debug!(tool = name, %error, "a memory tool refused or failed");
         }
+        answer
     }
 }
 

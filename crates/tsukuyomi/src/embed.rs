@@ -80,8 +80,19 @@ impl Embed for Embedder {
         &self.name
     }
 
+    #[tracing::instrument(
+        name = "embedding.call",
+        level = "debug",
+        skip(self, texts),
+        fields(model = %self.name, texts = texts.len(), chars, dimensions)
+    )]
     async fn documents(&self, texts: Vec<String>) -> Result<Vec<Vec<f32>>> {
         let wanted = texts.len();
+        let span = tracing::Span::current();
+        span.record(
+            "chars",
+            texts.iter().map(|text| text.chars().count()).sum::<usize>(),
+        );
         let response = self
             .model
             .call(texts)
@@ -92,6 +103,9 @@ impl Embed for Embedder {
                 "the embedding endpoint answered {} vectors for {wanted} texts",
                 response.embeddings.len()
             )));
+        }
+        if let Some(first) = response.embeddings.first() {
+            span.record("dimensions", first.vec.len());
         }
         Ok(response
             .embeddings
@@ -147,13 +161,21 @@ pub async fn sweep(
 
 /// One sweep: every table's stale texts, batch by batch, and the entries written at or after
 /// `since`. Answers how many were embedded and the newest entry's time.
+#[tracing::instrument(
+    name = "embedding.sweep",
+    level = "debug",
+    skip(memories, embedder),
+    fields(tables, embedded)
+)]
 pub async fn catch_up(
     memories: &Memories,
     embedder: &dyn Embed,
     since: Option<DateTime<Utc>>,
 ) -> Result<(usize, Option<DateTime<Utc>>)> {
     let mut embedded = 0;
-    for table in memories.embedded_tables().await? {
+    let tables = memories.embedded_tables().await?;
+    tracing::Span::current().record("tables", tables.join(" "));
+    for table in tables {
         loop {
             let batch = memories.pending(&table, BATCH).await?;
             embedded += keep(memories, embedder, &batch).await?;
@@ -173,6 +195,7 @@ pub async fn catch_up(
             break;
         }
     }
+    tracing::Span::current().record("embedded", embedded);
     Ok((embedded, latest))
 }
 

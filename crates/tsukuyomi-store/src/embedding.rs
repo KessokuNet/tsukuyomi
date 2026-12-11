@@ -79,6 +79,7 @@ impl Memories {
     }
 
     /// Up to `limit` texts of `table` without a current vector.
+    #[tracing::instrument(name = "embedding.pending", level = "debug", skip(self), fields(found))]
     pub async fn pending(&self, table: &str, limit: usize) -> Result<Vec<Pending>> {
         if !identifier(table) {
             return Err(Error::Store(format!("`{table}` is not a table name")));
@@ -88,11 +89,19 @@ impl Memories {
              WHERE {} LIMIT {limit};",
             stale("text")
         );
-        self.rows(&query, &[]).await
+        let rows = self.rows(&query, &[]).await?;
+        tracing::Span::current().record("found", rows.len());
+        Ok(rows)
     }
 
     /// Up to `limit` of the user's and the assistant's entries written at or after `since`
     /// without a current vector, oldest first.
+    #[tracing::instrument(
+        name = "embedding.pending",
+        level = "debug",
+        skip(self),
+        fields(table = "entry", found)
+    )]
     pub async fn pending_entries(
         &self,
         since: Option<DateTime<Utc>>,
@@ -111,10 +120,18 @@ impl Memories {
              ORDER BY at LIMIT {limit};",
             stale("text")
         );
-        self.rows(&query, &vars).await
+        let rows = self.rows(&query, &vars).await?;
+        tracing::Span::current().record("found", rows.len());
+        Ok(rows)
     }
 
     /// Keep `vectors[i]` as the vector of `texts[i]`, made by `model`.
+    #[tracing::instrument(
+        name = "embedding.put",
+        level = "debug",
+        skip(self, texts, vectors),
+        fields(rows = texts.len())
+    )]
     pub async fn put_vectors(
         &self,
         texts: &[Pending],
@@ -177,6 +194,7 @@ impl Memories {
     }
 
     /// Drop the vectors of records that are gone. Answers how many went.
+    #[tracing::instrument(name = "embedding.prune", level = "debug", skip(self))]
     pub async fn prune_vectors(&self) -> Result<usize> {
         let answers = self
             .sql(

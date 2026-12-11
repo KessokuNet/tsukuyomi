@@ -331,6 +331,21 @@ impl SurrealRunStore {
     /// the server parses, so a string stays a string), waiting at most `wait`. Every
     /// statement's answer comes back, the failed ones too; only a request that got no
     /// statement list at all is an error.
+    ///
+    /// Traced as `surrealdb.sql` at debug: the query's opening (vectors and long text cut),
+    /// how many statements answered and how many failed, and each failure's reason.
+    #[tracing::instrument(
+        name = "surrealdb.sql",
+        level = "debug",
+        skip_all,
+        fields(
+            db.namespace = %self.config.namespace,
+            db.name = %self.config.database,
+            db.query.text = %summary(query),
+            db.statements = tracing::field::Empty,
+            db.failed = tracing::field::Empty,
+        )
+    )]
     pub(crate) async fn request(
         &self,
         query: &str,
@@ -370,9 +385,33 @@ impl SurrealRunStore {
                 body.trim()
             )));
         }
-        serde_json::from_str(&body)
-            .map_err(|error| Error::Store(format!("the answer is not a statement list: {error}")))
+        let answers: Vec<StatementResult> = serde_json::from_str(&body).map_err(|error| {
+            Error::Store(format!("the answer is not a statement list: {error}"))
+        })?;
+        let span = tracing::Span::current();
+        span.record("db.statements", answers.len());
+        let mut failed = 0;
+        for (index, answer) in answers.iter().enumerate() {
+            if !answer.ok() {
+                failed += 1;
+                tracing::debug!(statement = index + 1, why = %answer.result, "a statement failed");
+            }
+        }
+        span.record("db.failed", failed);
+        Ok(answers)
     }
+}
+
+/// The opening of `query` for a trace: one line, at most 300 characters, so a batch of
+/// vectors or a long text does not drown the log.
+fn summary(query: &str) -> String {
+    let line: String = query.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.chars().count() <= 300 {
+        return line;
+    }
+    let mut cut: String = line.chars().take(299).collect();
+    cut.push('…');
+    cut
 }
 
 /// One statement's answer from `/sql`.

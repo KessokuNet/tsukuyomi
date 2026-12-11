@@ -112,9 +112,13 @@ async fn main() -> stable_eyre::Result<()> {
     }
 }
 
-/// Log to stderr, at `RUST_LOG`, or `info` when it says nothing.
+/// Log to stderr, at `RUST_LOG`, or `info` when it says nothing. A span that the filter lets
+/// through logs a line when it closes, with how long it was busy and idle, so
+/// `RUST_LOG=info,tsukuyomi=debug,tsukuyomi_store=debug` shows every memory call, every
+/// query under it and every embedding request, timed.
 fn log() {
     tracing_subscriber::fmt()
+        .with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
