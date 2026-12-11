@@ -9,11 +9,24 @@
 #   what depends on it; the cache survives between builds on the host, so the rest is a hit.
 # * **the target directory** is bound from the host. A release build of this workspace is
 #   several gigabytes, and keeping it on the host means a container-size quota cannot kill the
-#   build partway through (which is exactly what happened once).
+#   build partway through (which is exactly what happened once). sccache's directory lives
+#   inside it, so one bind carries both.
 # * **the layer cache** (`--cache-from`/`--cache-to`) keeps the stages themselves: the rust
 #   toolchain, the tools, the sccache install. With `TSUKUYOMI_BUILD_CACHE_REF` set it is a
 #   registry cache, shared with CI and other machines; without it the local layer store is
 #   used, which already survives between builds on this host.
+#
+# The S3 cache is opt-in and needs both a bucket and a credentials file:
+#
+#   SCCACHE_BUCKET=sccache \
+#   SCCACHE_ENDPOINT=http://garage.garage.svc.cluster.local:3900 \
+#   SCCACHE_REGION=garage \
+#   SCCACHE_ENV_FILE=~/.config/sccache/garage.env \
+#     scripts/build-image.sh
+#
+# `SCCACHE_ENV_FILE` is a `.env`-style file holding `AWS_ACCESS_KEY_ID` and
+# `AWS_SECRET_ACCESS_KEY`. It is passed as a build secret, never as a build arg or an ENV, so
+# nothing of it lands in a layer.
 #
 # Environment:
 #   TSUKUYOMI_BUILD_CACHE_REF   registry ref for the layer cache, e.g.
@@ -21,7 +34,12 @@
 #   TSUKUYOMI_TARGET_DIR        where the target directory lives
 #                               (default $XDG_CACHE_HOME/tsukuyomi-image-target, outside this
 #                               checkout — it is several gigabytes)
-#   TSUKUYOMI_SCCACHE_DIR       where sccache keeps its cache (default inside the target)
+#   SCCACHE_BUCKET              use an S3 cache instead of the disk one
+#   SCCACHE_ENDPOINT            its endpoint (Garage: http://host:3900)
+#   SCCACHE_REGION              its region (Garage: the region it was configured with)
+#   SCCACHE_S3_USE_SSL          true to speak HTTPS to that endpoint
+#   SCCACHE_S3_KEY_PREFIX       the prefix entries are stored under (default tsukuyomi)
+#   SCCACHE_ENV_FILE            the credentials file, passed as the `sccache_env` secret
 
 set -eu
 
@@ -30,16 +48,36 @@ image=${1:-tsukuyomi}
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 target=${TSUKUYOMI_TARGET_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/tsukuyomi-image-target}
-sccache=${TSUKUYOMI_SCCACHE_DIR:-$target/.sccache}
+mkdir -p "$target/.sccache"
 
-mkdir -p "$target" "$sccache"
+# The container sees the target at /src/target, so the cache directory is named by that path —
+# a host path would not be under any mount and would be written into the image layer instead.
+container_target=/src/target
 
 set -- \
     --layers \
-    --volume "$target:/src/target:Z" \
-    --build-arg "SCCACHE_DIR=$sccache" \
+    --volume "$target:$container_target:Z" \
+    --build-arg "SCCACHE_DIR=$container_target/.sccache" \
     --tag "$image" \
     "$@"
+
+if [ -n "${SCCACHE_BUCKET:-}" ]; then
+    if [ -z "${SCCACHE_ENV_FILE:-}" ]; then
+        echo "build-image: SCCACHE_BUCKET is set but SCCACHE_ENV_FILE is not; sccache will" >&2
+        echo "build-image: look for credentials in the environment and the instance, and fail" >&2
+        echo "build-image: the read check loudly if it finds none." >&2
+    fi
+    set -- \
+        --build-arg "SCCACHE_BUCKET=$SCCACHE_BUCKET" \
+        --build-arg "SCCACHE_ENDPOINT=${SCCACHE_ENDPOINT:-}" \
+        --build-arg "SCCACHE_REGION=${SCCACHE_REGION:-}" \
+        --build-arg "SCCACHE_S3_USE_SSL=${SCCACHE_S3_USE_SSL:-false}" \
+        --build-arg "SCCACHE_S3_KEY_PREFIX=${SCCACHE_S3_KEY_PREFIX:-tsukuyomi}" \
+        "$@"
+    if [ -n "${SCCACHE_ENV_FILE:-}" ]; then
+        set -- --secret "id=sccache_env,src=$SCCACHE_ENV_FILE" "$@"
+    fi
+fi
 
 if [ -n "${TSUKUYOMI_BUILD_CACHE_REF:-}" ]; then
     set -- \

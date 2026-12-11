@@ -34,12 +34,30 @@ and a slim runtime with the tools a coworker is expected to have. No configurati
 secret is in any layer; `tsukuyomi.toml` is mounted at `/etc/tsukuyomi/tsukuyomi.toml` and
 `/workspace` is where the bot folder goes.
 
-`scripts/build-image.sh` is the supported way to build it, because it wires up the three
-caches: sccache for compiled crates (the host-side directory survives between builds), the
-target directory bound from the host (a release build of this workspace is several gigabytes,
-and a container-size quota is otherwise enough to kill the build), and the layer cache through
-`--cache-from`/`--cache-to` — a registry cache when `TSUKUYOMI_BUILD_CACHE_REF` names one, so
-CI and other machines share it.
+`scripts/build-image.sh` is the supported way to build it, because it wires up the caches:
+sccache for compiled crates (its directory lives in the target bind, so it survives between
+builds), the target directory bound from the host (a release build of this workspace is several
+gigabytes, and a container-size quota is otherwise enough to kill the build), and the layer
+cache through `--cache-from`/`--cache-to` — a registry cache when `TSUKUYOMI_BUILD_CACHE_REF`
+names one, so CI and other machines share it.
+
+sccache caches to local disk by default, which needs no credentials and cannot fail because a
+remote is down. To share compiled crates through Garage instead, give it a bucket and a
+credentials file:
+
+```sh
+SCCACHE_BUCKET=sccache \
+SCCACHE_ENDPOINT=http://garage.garage.svc.cluster.local:3900 \
+SCCACHE_REGION=garage \
+SCCACHE_ENV_FILE=~/.config/sccache/garage.env \
+  scripts/build-image.sh
+```
+
+The endpoint is addressed path-style (`http://host:3900/bucket/key`), which is what Garage
+serves and what sccache does unless `SCCACHE_S3_ENABLE_VIRTUAL_HOST_STYLE` is set — do not set
+it. The region must be the one Garage signs with, or the signature fails rather than the
+lookup. On start-up sccache reads a probe key: a bucket it cannot read is a build failure that
+names the storage error, while a bucket it can read but not write is reported and tolerated.
 
 ## The stack
 

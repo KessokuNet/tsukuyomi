@@ -54,14 +54,17 @@ pub struct Routine {
 pub struct Arm {
     /// Its id, `timer:<ulid>`.
     pub id: String,
-    /// `armed`, `fired` or `cancelled`: for a fresh timer, `armed`.
+    /// `armed`, `fired` or `cancelled`.
     pub state: String,
+    /// Whether this call armed it. A re-found timer that is still `armed` is not fresh: the
+    /// state says what became of it, this says who made it.
+    pub fresh: bool,
 }
 
 impl Arm {
     /// Whether this call armed it, rather than finding an earlier one.
     pub fn is_fresh(&self) -> bool {
-        self.state == "armed"
+        self.fresh
     }
 }
 
@@ -158,7 +161,11 @@ impl Schedule {
         if let Some(request_id) = request_id
             && let Some((id, state)) = self.timer_with(request_id).await?
         {
-            return Ok(Arm { id, state });
+            return Ok(Arm {
+                id,
+                state,
+                fresh: false,
+            });
         }
         let conversation = self.conversation(place).await?;
         let answer = self
@@ -177,6 +184,7 @@ impl Schedule {
         Ok(Arm {
             id,
             state: "armed".to_string(),
+            fresh: true,
         })
     }
 
