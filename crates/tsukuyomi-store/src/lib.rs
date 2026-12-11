@@ -29,6 +29,7 @@
 //! writes one shape both ways.
 
 pub mod embedding;
+pub mod import;
 pub mod memory;
 pub mod pots;
 pub mod schedule;

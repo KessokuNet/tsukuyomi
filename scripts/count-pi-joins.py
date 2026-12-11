@@ -33,11 +33,14 @@ import sys
 # apostrophe inside a double-quoted record is literal — so the scan is delimiter-aware: it finds
 # the next quote or marker, and a quote swallows its whole string (escapes included) before
 # anything inside it is considered.
-ROW = re.compile(r", id: pi_entries:([A-Za-z0-9_]+)")
-TOKEN = re.compile(r"""'|"|, id: pi_entries:""")
+ROW = re.compile(r"(?:[{,]\s*)id: pi_entries:`?([A-Za-z0-9_]+)`?")
+TOKEN = re.compile(r"""'|"|`|(?:[{,]\s*id: pi_entries:)""")
 STRING = {
     "'": re.compile(r"'(?:[^'\\]|\\.)*'"),
     '"': re.compile(r'"(?:[^"\\]|\\.)*"'),
+    # A record id with punctuation in it is written between backticks, as
+    # `pots_gw_messages:x`a2a:emergency/…`` is in this export.
+    "`": re.compile(r"`(?:[^`\\]|\\.)*`"),
 }
 # A record value is a SurrealQL string in either quote style: this export writes 418 rows of a
 # 1,000-row line single-quoted and 582 double-quoted, choosing whichever needs fewer escapes.
@@ -62,9 +65,10 @@ def row_starts(line: str) -> list[re.Match[str]]:
             # than let one bad row hide every row after it.
             position = string.end() if string else token.start() + 1
             continue
-        found.append(ROW.match(line, token.start()))
+        field = ROW.match(line, token.start())
+        if field is not None:
+            found.append(field)
         position = token.end()
-
 
 def unescape(text: str, quote: str = "'") -> str:
     """SurrealQL escapes: the delimiter and a backslash."""

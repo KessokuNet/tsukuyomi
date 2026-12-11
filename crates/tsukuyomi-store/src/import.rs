@@ -1,0 +1,711 @@
+//! The first slice of the pots import: the log into `conversation` and `entry`.
+//!
+//! What it converts, and what it only counts:
+//!
+//! | in the export | here |
+//! | --- | --- |
+//! | `pots_gw_messages` | one `conversation` per `place`, one `entry` per message |
+//! | `pi_conversations` | one `conversation` keyed `pots:<rid>`; `parent` when the record names one |
+//! | `pi_entries` | nothing: counted, because the log is the only source of entries |
+//!
+//! Two things make this a reader of a SurrealQL export rather than of JSON. A row's id may
+//! carry punctuation and be written between backticks, and a record's own text can contain the
+//! text of another row's id — so rows are found by scanning outside string literals, the same
+//! rule `scripts/count-pi-joins.py` uses and for the same reason. Padding the difference: the
+//! script counts what a person can check, this writes what a turn can resume from.
+//!
+//! Resuming is a `sweep:import` row whose `mark` is the last conversation key committed (0013
+//! adds the column; 0014 makes `at` optional so a row can hold one or the other). Conversations
+//! are written in key order, so a run that stops picks up after the last whole conversation; one
+//! that is interrupted mid-conversation rewrites that conversation from its first entry, which is
+//! why each conversation's entries are deleted before they are written.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use chrono::{TimeZone, Utc};
+use serde_json::Value as Json;
+use surrealdb::types::{Datetime, RecordId};
+use tsukuyomi_core::{Error, Result};
+
+use crate::model::{Conversation, ConversationKind, Entry, EntryRole, Place, PlaceKind};
+use crate::typed::TypedStore;
+
+/// The sweep that walks ids rather than time.
+pub const PASS: &str = "import";
+
+/// How much of the export to take, and whether to write it.
+#[derive(Debug, Clone, Default)]
+pub struct Options {
+    /// At most this many conversations, in key order.
+    pub limit: Option<usize>,
+    /// Read and report, write nothing.
+    pub dry_run: bool,
+}
+
+/// What one run did, as numbers a person can check against the export.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Report {
+    /// Log conversations seen (one per `place`).
+    pub conversations: usize,
+    /// Conversations written this run.
+    pub conversations_written: usize,
+    /// `pi_conversations` rows seen.
+    pub pi_conversations: usize,
+    /// `pi_conversations` rows written as conversations.
+    pub pi_conversations_written: usize,
+    /// `pi_conversations` rows whose record named a parent.
+    pub parented: usize,
+    /// Parents named whose row is not in the export.
+    pub parent_lost: usize,
+    /// Log messages seen.
+    pub messages: usize,
+    /// Entries written.
+    pub entries: usize,
+    /// Messages with no text, which write no entry.
+    pub messages_empty: usize,
+    /// Rows this slice could not read at all (no `place`, no id). Counted so an unreadable row is
+    /// a number in the report, never a row that quietly vanished.
+    pub messages_unreadable: usize,
+    /// Messages that named a sender. The first slice writes no `person`/`sender`: the person
+    /// table is its own conversion, and an address written here without one would be a link to
+    /// nothing. Counted so the report says how much went without, not so it looks converted.
+    pub messages_with_person: usize,
+    /// `pi_entries` rows seen, none of them written.
+    pub pi_entries: usize,
+    /// The mark the run stopped at.
+    pub mark: Option<String>,
+    /// Conversations the mark already covered.
+    pub resumed_past: usize,
+}
+
+/// One message of the log, as the export writes it.
+#[derive(Debug, Clone)]
+struct LogRow {
+    place: String,
+    channel: String,
+    person: Option<String>,
+    text: Option<String>,
+    /// pots' own sequence number; the entry's position in its conversation.
+    seq: i64,
+    /// Epoch milliseconds, as pots wrote it.
+    at: Option<i64>,
+    from_me: bool,
+    /// The platform's id for the message, kept as the dedupe key.
+    message_id: String,
+}
+
+/// One `pi_conversations` row.
+#[derive(Debug, Clone)]
+struct PiRow {
+    rid: i64,
+    /// The conversation this row's record says it continues, when it names one.
+    parent: Option<i64>,
+}
+
+/// What one row's field holds, as the export spells it.
+enum Field {
+    Str(String),
+    Int(i64),
+    /// `NULL` or `NONE`: written and empty.
+    Null,
+    /// A record id, which may be backticked.
+    Id(String),
+    /// Anything else, unread by this slice.
+    Other,
+}
+
+/// Read `export` and write what the first slice converts.
+pub async fn run<C>(store: &TypedStore<C>, export: &Path, options: &Options) -> Result<Report>
+where
+    C: surrealdb::Connection,
+{
+    let text = std::fs::read_to_string(export)
+        .map_err(|error| Error::Store(format!("reading {}: {error}", export.display())))?;
+    let mut report = Report::default();
+    let mut logs: BTreeMap<String, Vec<LogRow>> = BTreeMap::new();
+    let mut pis: Vec<PiRow> = Vec::new();
+
+    let mut table = String::new();
+    for line in text.lines() {
+        if let Some(name) = line.strip_prefix("-- TABLE DATA: ") {
+            table = name.trim().to_string();
+            continue;
+        }
+        if !line.starts_with("INSERT [") {
+            continue;
+        }
+        match table.as_str() {
+            "pots_gw_messages" => {
+                for row in rows(line, "pots_gw_messages") {
+                    report.messages += 1;
+                    match log_row(row) {
+                        Some(row) => {
+                            if row.text.is_none() {
+                                report.messages_empty += 1;
+                            }
+                            if row.person.is_some() {
+                                report.messages_with_person += 1;
+                            }
+                            logs.entry(row.place.clone()).or_default().push(row)
+                        }
+                        None => report.messages_unreadable += 1,
+                    }
+                }
+            }
+            "pi_conversations" => {
+                for row in rows(line, "pi_conversations") {
+                    report.pi_conversations += 1;
+                    if let Some(row) = pi_row(row) {
+                        pis.push(row);
+                    }
+                }
+            }
+            "pi_entries" => {
+                report.pi_entries += rows(line, "pi_entries").len();
+            }
+            _ => {}
+        }
+    }
+
+    report.conversations = logs.len();
+    report.parented = pis.iter().filter(|row| row.parent.is_some()).count();
+    if options.dry_run {
+        report.entries = logs.values().flatten().filter(|row| row.text.is_some()).count();
+        return Ok(report);
+    }
+
+    // One ordered walk over both kinds of conversation, so the mark is a single place and a run
+    // that stops leaves a resume point that means something.
+    let mut keys: Vec<String> = logs.keys().cloned().collect();
+    keys.extend(pis.iter().map(|row| format!("pots:{}", row.rid)));
+    keys.sort();
+    keys.dedup();
+
+    let mark = read_mark(store).await?;
+    let mut done = mark.clone();
+    let mut written = 0usize;
+    let mut pi_written = 0usize;
+
+    for key in &keys {
+        if let Some(mark) = &mark
+            && key.as_str() <= mark.as_str()
+        {
+            report.resumed_past += 1;
+            continue;
+        }
+        if let Some(limit) = options.limit
+            && written + pi_written >= limit
+        {
+            break;
+        }
+
+        if let Some(messages) = logs.get(key) {
+            let conversation = ensure_conversation(store, key, ConversationKind::Channel, &messages[0]).await?;
+            let id = conversation.id.clone().ok_or_else(|| {
+                Error::Store(format!("the conversation `{key}` was written without an id"))
+            })?;
+            // Rewriting a conversation's entries is what makes an interrupted run idempotent: the
+            // mark only advances after the whole conversation is in.
+            store
+                .client()
+                .query("DELETE entry WHERE conversation = $c;")
+                .bind(("c", id.clone()))
+                .await
+                .map_err(|error| Error::Store(format!("clearing `{key}`'s entries: {error}")))?;
+            let mut count = 0i64;
+            let mut last: Option<Datetime> = None;
+            // The entry's position is its place in this conversation, from 0, in time order —
+            // not pots' global `seq`. `TypedRunStore::load` orders by `seq` and `save` accepts a
+            // turn only when the last stored entry is `entry_count - 1` and the save's message at
+            // that index is the same one (`check_prefix`, runs.rs): a conversation numbered
+            // 11152… can be read but never continued. pots' `seq` is kept as the tie-breaker
+            // because two messages can share a millisecond.
+            let mut ordered: Vec<&LogRow> = messages.iter().filter(|row| row.text.is_some()).collect();
+            ordered.sort_by_key(|row| (row.at.unwrap_or(i64::MAX), row.seq));
+            for (seq, message) in ordered.iter().enumerate() {
+                let Some(text) = &message.text else { continue };
+                let at = message
+                    .at
+                    .and_then(|ms| Utc.timestamp_millis_opt(ms).single())
+                    .map(Datetime::from)
+                    .unwrap_or_else(Datetime::now);
+                last = Some(at);
+                let entry = Entry {
+                    id: None,
+                    conversation: id.clone(),
+                    run: None,
+                    step: None,
+                    seq: seq as i64,
+                    role: if message.from_me { EntryRole::Assistant } else { EntryRole::User },
+                    text: Some(text.clone()),
+                    content: Vec::new(),
+                    extra: None,
+                    message_id: Some(message.message_id.clone()),
+                    sender: None,
+                    at,
+                };
+                store.create(Entry::TABLE, entry).await?;
+                report.entries += 1;
+                count += 1;
+            }
+            store
+                .client()
+                .query(
+                    "UPDATE $c SET entry_count = $n, last_entry_at = $at, updated_at = time::now();",
+                )
+                .bind(("c", id))
+                .bind(("n", count))
+                .bind(("at", last))
+                .await
+                .map_err(|error| Error::Store(format!("updating `{key}`: {error}")))?;
+            report.conversations_written += 1;
+            written += 1;
+        } else if let Some(row) = pis.iter().find(|row| format!("pots:{}", row.rid) == *key) {
+            ensure_pi_conversation(store, row).await?;
+            report.pi_conversations_written += 1;
+            pi_written += 1;
+        }
+        done = Some(key.clone());
+        write_mark(store, key).await?;
+    }
+
+    // Parents second: every `pots:<rid>` a row can point at exists by now, so a parent is a
+    // lookup rather than an ordering problem. A parent outside the export is counted, not made up.
+    if !options.dry_run {
+        for row in &pis {
+            let Some(parent) = row.parent else { continue };
+            if !pis.iter().any(|other| other.rid == parent) {
+                report.parent_lost += 1;
+                continue;
+            }
+            let child = conversation_by_key(store, &format!("pots:{}", row.rid)).await?;
+            let parent = conversation_by_key(store, &format!("pots:{parent}")).await?;
+            let (Some(child), Some(parent)) = (child.and_then(|row| row.id), parent.and_then(|row| row.id)) else {
+                report.parent_lost += 1;
+                continue;
+            };
+            store
+                .client()
+                .query("UPDATE $child SET parent = $parent;")
+                .bind(("child", child))
+                .bind(("parent", parent))
+                .await
+                .map_err(|error| Error::Store(format!("linking `pots:{}` to its parent: {error}", row.rid)))?;
+        }
+    }
+
+    report.mark = done;
+    Ok(report)
+}
+
+/// `true` when the row's text is worth an entry.
+fn log_row(row: &str) -> Option<LogRow> {
+    let place = string_field(row, "place")?;
+    let message_id = id_field(row, "pots_gw_messages")?;
+    Some(LogRow {
+        place,
+        channel: string_field(row, "channel").unwrap_or_default(),
+        person: string_field(row, "person"),
+        text: string_field(row, "text").filter(|text| !text.trim().is_empty()),
+        seq: int_field(row, "seq").unwrap_or(0),
+        at: int_field(row, "at"),
+        from_me: int_field(row, "from_me").unwrap_or(0) == 1,
+        message_id,
+    })
+}
+
+/// One `pi_conversations` row: its number, and the parent its record names.
+fn pi_row(row: &str) -> Option<PiRow> {
+    let rid = int_field(row, "rid")?;
+    let record = string_field(row, "record")?;
+    let record: Json = serde_json::from_str(&record).ok()?;
+    let parent = record
+        .get("parent")
+        .and_then(|parent| parent.get("conversationId"))
+        .and_then(Json::as_i64);
+    Some(PiRow { rid, parent })
+}
+
+/// Find `name:` at a field boundary and read its value.
+fn field(row: &str, name: &str) -> Option<Field> {
+    let bytes = row.as_bytes();
+    let mut i = 0;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        match quote {
+            Some(q) => {
+                if byte == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if byte == q {
+                    quote = None;
+                }
+                i += 1;
+            }
+            None => {
+                if byte == b'\'' || byte == b'"' || byte == b'`' {
+                    quote = Some(byte);
+                    i += 1;
+                    continue;
+                }
+                let boundary = i == 0 || matches!(bytes[i - 1], b',' | b'{' | b' ');
+                if boundary && row[i..].starts_with(name) {
+                    let rest = &row[i + name.len()..];
+                    if let Some(after) = rest.strip_prefix(':') {
+                        return Some(read_value(after.trim_start()));
+                    }
+                }
+                i += 1;
+            }
+        }
+    }
+    None
+}
+
+/// Read one value as the export spells it.
+fn read_value(text: &str) -> Field {
+    let bytes = text.as_bytes();
+    match bytes.first() {
+        Some(q @ (b'\'' | b'"')) => {
+            // Bytes, not chars: text pushes one byte at a time, and a message in any language has
+            // bytes above 0x7f that must not each become their own char.
+            let mut out: Vec<u8> = Vec::new();
+            let mut i = 1;
+            while i < bytes.len() {
+                match bytes[i] {
+                    b'\\' if i + 1 < bytes.len() => {
+                        // One backslash escapes one character, which is the rule the counter got
+                        // wrong once; `\'` is an apostrophe, `\\` a backslash.
+                        out.push(match bytes[i + 1] {
+                            b'n' => b'\n',
+                            b't' => b'\t',
+                            b'r' => b'\r',
+                            other => other,
+                        });
+                        i += 2;
+                    }
+                    b if b == *q => return Field::Str(String::from_utf8_lossy(&out).into_owned()),
+                    b => {
+                        out.push(b);
+                        i += 1;
+                    }
+                }
+            }
+            Field::Str(String::from_utf8_lossy(&out).into_owned())
+        }
+        Some(b'`') => {
+            let rest = &text[1..];
+            let end = rest.find('`').unwrap_or(rest.len());
+            Field::Id(rest[..end].to_string())
+        }
+        _ => {
+            let token: String = text
+                .chars()
+                .take_while(|c| !matches!(c, ',' | '}' | '\n'))
+                .collect();
+            let token = token.trim();
+            if token.eq_ignore_ascii_case("null") || token.eq_ignore_ascii_case("none") || token.is_empty() {
+                Field::Null
+            } else if let Ok(int) = token.parse::<i64>() {
+                Field::Int(int)
+            } else if token.starts_with("pots_") || token.contains(':') {
+                Field::Id(token.to_string())
+            } else {
+                Field::Other
+            }
+        }
+    }
+}
+
+/// `rows` is every row of `table` on an INSERT line.
+fn rows<'a>(line: &'a str, table: &str) -> Vec<&'a str> {
+    let marker = format!("id: {table}:");
+    let bytes = line.as_bytes();
+    let mut starts: Vec<usize> = Vec::new();
+    let mut i = 0;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        match quote {
+            Some(q) => {
+                if byte == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if byte == q {
+                    quote = None;
+                }
+                i += 1;
+            }
+            None => {
+                if byte == b'\'' || byte == b'"' || byte == b'`' {
+                    quote = Some(byte);
+                    i += 1;
+                    continue;
+                }
+                // The row begins at the `{` or `,` before the id field, with the spaces the
+                // export puts between them: `{ id: …,` and `, id: …` both occur.
+                let mut start = i;
+                while start > 0 && bytes[start - 1] == b' ' {
+                    start -= 1;
+                }
+                let boundary = start > 0 && matches!(bytes[start - 1], b'{' | b',');
+                if boundary && line[i..].starts_with(&marker) {
+                    starts.push(start - 1);
+                    i += marker.len();
+                    continue;
+                }
+                i += 1;
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(starts.len());
+    for (position, start) in starts.iter().enumerate() {
+        let end = starts.get(position + 1).copied().unwrap_or(line.len());
+        out.push(&line[*start..end]);
+    }
+    out
+}
+
+fn string_field(row: &str, name: &str) -> Option<String> {
+    match field(row, name)? {
+        Field::Str(text) => Some(text),
+        Field::Id(id) => Some(id),
+        _ => None,
+    }
+}
+
+fn id_field(row: &str, table: &str) -> Option<String> {
+    let marker = format!("id: {table}:");
+    let start = row.find(&marker)? + marker.len();
+    let rest = &row[start..];
+    // A backticked id may hold any punctuation (the log's hold `:` and `/`); an unquoted one runs
+    // to the first character an identifier cannot carry.
+    let value = match rest.strip_prefix('`') {
+        Some(quoted) => quoted.split('`').next().unwrap_or(""),
+        None => {
+            let end = rest
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+                .unwrap_or(rest.len());
+            &rest[..end]
+        }
+    };
+    Some(format!("{table}:{value}"))
+}
+
+fn int_field(row: &str, name: &str) -> Option<i64> {
+    match field(row, name)? {
+        Field::Int(value) => Some(value),
+        _ => None,
+    }
+}
+
+/// The row for `key`, created when it is not there yet.
+async fn ensure_conversation<C>(
+    store: &TypedStore<C>,
+    key: &str,
+    kind: ConversationKind,
+    first: &LogRow,
+) -> Result<Conversation>
+where
+    C: surrealdb::Connection,
+{
+    if let Some(found) = conversation_by_key(store, key).await? {
+        return Ok(found);
+    }
+    let place = ensure_place(store, &first.place, &first.channel).await?;
+    let now = Datetime::now();
+    let conversation = Conversation {
+        id: None,
+        key: key.to_string(),
+        kind,
+        place: place.id.clone(),
+        person: None,
+        parent: None,
+        title: None,
+        entry_count: 0,
+        last_entry_at: None,
+        read_seq: 0,
+        created_at: now,
+        updated_at: now,
+    };
+    store.create(Conversation::TABLE, conversation).await
+}
+
+/// One `pots:<rid>` conversation: no place, no person, and a parent when the export names one.
+async fn ensure_pi_conversation<C>(store: &TypedStore<C>, row: &PiRow) -> Result<Conversation>
+where
+    C: surrealdb::Connection,
+{
+    let key = format!("pots:{}", row.rid);
+    if let Some(found) = conversation_by_key(store, &key).await? {
+        return Ok(found);
+    }
+    let now = Datetime::now();
+    store
+        .create(
+            Conversation::TABLE,
+            Conversation {
+                id: None,
+                key,
+                // `kind` keeps its default: pots' rows do not say what kind of conversation
+                // this was, and `child` would claim a lineage the row does not assert.
+                kind: ConversationKind::Channel,
+                place: None,
+                person: None,
+                parent: None,
+                title: None,
+                entry_count: 0,
+                last_entry_at: None,
+                read_seq: 0,
+                created_at: now,
+                updated_at: now,
+            },
+        )
+        .await
+}
+
+async fn conversation_by_key<C>(store: &TypedStore<C>, key: &str) -> Result<Option<Conversation>>
+where
+    C: surrealdb::Connection,
+{
+    let mut answer = store
+        .client()
+        .query("SELECT * FROM conversation WHERE key = $key LIMIT 1;")
+        .bind(("key", key.to_string()))
+        .await
+        .map_err(|error| Error::Store(format!("reading conversation `{key}`: {error}")))?;
+    let mut rows: Vec<Conversation> = answer
+        .take(0)
+        .map_err(|error| Error::Store(format!("reading conversation `{key}`: {error}")))?;
+    Ok(rows.pop())
+}
+
+async fn ensure_place<C>(store: &TypedStore<C>, address: &str, channel: &str) -> Result<Place>
+where
+    C: surrealdb::Connection,
+{
+    let mut answer = store
+        .client()
+        .query("SELECT * FROM place WHERE address = $address LIMIT 1;")
+        .bind(("address", address.to_string()))
+        .await
+        .map_err(|error| Error::Store(format!("reading place `{address}`: {error}")))?;
+    let mut found: Vec<Place> = answer
+        .take(0)
+        .map_err(|error| Error::Store(format!("reading place `{address}`: {error}")))?;
+    if let Some(place) = found.pop() {
+        return Ok(place);
+    }
+    store
+        .create(
+            Place::TABLE,
+            Place {
+                id: None,
+                address: address.to_string(),
+                channel: channel.to_string(),
+                // The log does not say whether a place is a channel or a dm; the default is the
+                // honest one, and the report counts no kind as lost because the source has none.
+                kind: PlaceKind::Channel,
+                name: None,
+                description: None,
+                at: Datetime::now(),
+            },
+        )
+        .await
+}
+
+async fn read_mark<C>(store: &TypedStore<C>) -> Result<Option<String>>
+where
+    C: surrealdb::Connection,
+{
+    let mut answer = store
+        .client()
+        .query("SELECT mark FROM $sweep;")
+        .bind(("sweep", RecordId::new("sweep", PASS)))
+        .await
+        .map_err(|error| Error::Store(format!("reading the import mark: {error}")))?;
+    let mut rows: Vec<Json> = answer
+        .take(0)
+        .map_err(|error| Error::Store(format!("reading the import mark: {error}")))?;
+    Ok(rows
+        .pop()
+        .and_then(|row| row.get("mark").and_then(Json::as_str).map(str::to_string)))
+}
+
+async fn write_mark<C>(store: &TypedStore<C>, key: &str) -> Result<()>
+where
+    C: surrealdb::Connection,
+{
+    store
+        .client()
+        .query("UPSERT $sweep SET mark = $mark;")
+        .bind(("sweep", RecordId::new("sweep", PASS)))
+        .bind(("mark", key.to_string()))
+        .await
+        .map_err(|error| Error::Store(format!("writing the import mark: {error}")))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The row shapes that bit the counter, in the export's own spelling.
+    #[test]
+    fn rows_are_found_outside_strings_and_with_or_without_a_backticked_id() {
+        let line = concat!(
+            r#"INSERT [ { id: pi_entries:a1, record: '{"t":"x, id: pi_entries:ghost"}' }, "#,
+            r#"{ commit_seq: 2, id: pi_entries:`b2`, record: "{\"t\":\"don't\"}" }, "#,
+            r#"{ commit_seq: 3, id: pi_entries:c3 } ]"#
+        );
+        let found = rows(line, "pi_entries");
+        assert_eq!(found.len(), 3);
+        assert_eq!(
+            found.iter().map(|row| id_field(row, "pi_entries").unwrap()).collect::<Vec<_>>(),
+            vec!["pi_entries:a1", "pi_entries:b2", "pi_entries:c3"]
+        );
+    }
+
+    /// The log's own row: backticked id with punctuation in it, and the text beside it.
+    #[test]
+    fn a_log_row_is_read_as_the_export_writes_it() {
+        let row = concat!(
+            r#"{ id: pots_gw_messages:`a2a:emergency/2021f80e`, at: 1796810687495, "#,
+            r#"channel: 'a2a', from_me: 1, place: 'a2a:emergency', seq: 11152, "#,
+            r#"text: "Ping — cappy thinks you're free \"now\"", person: 'a2a:@bot' }"#
+        );
+        let read = log_row(row).expect("a log row");
+        assert_eq!(read.place, "a2a:emergency");
+        assert_eq!(read.channel, "a2a");
+        assert_eq!(read.seq, 11152);
+        assert_eq!(read.at, Some(1796810687495));
+        assert!(read.from_me);
+        assert_eq!(read.person.as_deref(), Some("a2a:@bot"));
+        assert_eq!(read.message_id, "pots_gw_messages:a2a:emergency/2021f80e");
+        assert_eq!(read.text.as_deref(), Some(r#"Ping — cappy thinks you're free "now""#));
+    }
+
+    /// A row with no text writes no entry, and says so by being counted rather than skipped.
+    #[test]
+    fn a_row_with_no_text_has_no_entry() {
+        let row = r#"{ id: pots_gw_messages:`x:1`, at: 1, channel: 'x', from_me: 0, place: 'x', reply_to: NULL, seq: 1, text: "" }"#;
+        let read = log_row(row).expect("a log row");
+        assert!(read.text.is_none());
+    }
+
+    /// `pi_conversations` in this export names an owner and never a parent.
+    #[test]
+    fn a_pi_row_carries_its_parent_only_when_the_record_names_one() {
+        let owned = r#"{ id: pi_conversations:00my, owner_conversation_id: 1, owner_task_id: 213942, record: '{"id":213943,"owner":{"conversationId":1,"taskId":213942}}', rid: 213943 }"#;
+        let read = pi_row(owned).expect("a pi row");
+        assert_eq!(read.rid, 213943);
+        assert_eq!(read.parent, None);
+
+        let child = r#"{ id: pi_conversations:00mz, record: '{"id":213944,"parent":{"conversationId":213943}}', rid: 213944 }"#;
+        assert_eq!(pi_row(child).expect("a pi row").parent, Some(213943));
+    }
+}
