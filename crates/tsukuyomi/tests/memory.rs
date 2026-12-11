@@ -527,9 +527,10 @@ async fn the_extraction_pass_files_what_the_turn_said() {
     let kept = extractor
         .run(
             "discord:#1",
-            "[discord:@3] we only ever deploy from the release branch\n\n[Kaguya] noted.",
+            "[user] we only ever deploy from the release branch\n[assistant] noted.",
         )
-        .await;
+        .await
+        .expect("the pass");
     assert_eq!(kept, 1, "the fact the reply did not save");
     assert!(
         model.schema.load(Ordering::Relaxed),

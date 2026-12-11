@@ -12,25 +12,36 @@
 //! extraction changes nothing about the turn: it is a backstop, and it says so in the log.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use rig_core::completion::{AssistantContent, CompletionRequest};
 use schemars::{JsonSchema, schema_for};
 use serde::Deserialize;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 use tsukuyomi_core::{Error, Model, ModelReply, Result};
 use tsukuyomi_store::Memories;
+use tsukuyomi_store::sweep::{Said, Sweep};
 
 use crate::memory::{FACT_CHARS, KINDS};
 use crate::text::cut;
 
+/// The name of the sweep's high-water mark (`sweep:extract`).
+pub const PASS: &str = "extract";
+/// How many transcript lines one pass reads. A backlog is worked off a window at a time, so a
+/// long silence between passes cannot turn into one enormous request.
+const WINDOW: usize = 200;
+/// How much of one conversation a pass sends. The newest lines are kept: they are what the
+/// bot has not thought about yet.
+const EXCHANGE_CHARS: usize = 8_000;
+
 /// What the extractor is asked, and the shape of the answer.
-const SYSTEM: &str = "You keep the memory of a bot that works with people in chat. You are given what was \
-                     said in one conversation, then what the bot replied. Answer with what is worth \
-                     remembering later and that the reply did not already save: who someone is, what \
-                     they prefer, what was decided, what was learned, what is being worked on. One \
-                     short sentence per fact, standing on its own, in the language it was said in. \
-                     Leave out chatter, questions and anything stale tomorrow; an empty list is the \
-                     usual answer.";
+const SYSTEM: &str = "You keep the memory of a bot that works with people in chat. You are given a \
+                     stretch of one conversation, each line marked with who said it. Answer with \
+                     what is worth remembering later and that the bot has not already saved: who \
+                     someone is, what they prefer, what was decided, what was learned, what is \
+                     being worked on. One short sentence per fact, standing on its own, in the \
+                     language it was said in. Leave out chatter, questions and anything stale \
+                     tomorrow; an empty list is the usual answer.";
 
 /// More than this from one turn is a model padding, and every one costs a record.
 const MAX_FACTS: usize = 8;
@@ -88,22 +99,13 @@ impl Extractor {
         }
     }
 
-    /// Read `exchange` — what was said, then what the bot replied — and keep what it says.
-    /// Answers how many facts were kept; every failure is logged, never raised, because the
-    /// turn has already been answered.
-    pub async fn run(&self, context: &str, exchange: &str) -> usize {
-        let facts = match self.extract(exchange).await {
-            Ok(facts) => facts,
-            Err(error) => {
-                tracing::warn!(
-                    %context,
-                    model = %self.name,
-                    %error,
-                    "the extraction pass failed; the turn stands"
-                );
-                return 0;
-            }
-        };
+    /// Read `exchange` — a stretch of one conversation — and keep what it says.
+    ///
+    /// Answers how many facts were kept. Errors are the caller's: the sweep that runs this
+    /// decides whether a failure means "try this window again" or "move on", and the turn
+    /// that wrote the words has long finished.
+    pub async fn run(&self, context: &str, exchange: &str) -> Result<usize> {
+        let facts = self.extract(exchange).await?;
         let mut kept = 0;
         for fact in facts.iter().take(MAX_FACTS) {
             let text = cut(fact.text.trim(), FACT_CHARS);
@@ -137,9 +139,9 @@ impl Extractor {
             model = %self.name,
             found = facts.len(),
             kept,
-            "the extraction pass read the turn"
+            "the extraction pass read a conversation"
         );
-        kept
+        Ok(kept)
     }
 
     /// One call: the exchange, and the facts as a schema-constrained answer.
@@ -164,6 +166,86 @@ impl Extractor {
                 ))
             })
     }
+}
+
+/// Keep the memory up to date in the background: every `every`, read the transcript written
+/// since the last look and file what it says.
+///
+/// This is a sweep rather than a step of the turn for one reason: a turn is something a person
+/// is waiting on, and what is worth remembering is not urgent. It also means a busy
+/// conversation and a quiet one cost the same, and that a process which restarts often still
+/// catches up — the mark is a row, not a variable.
+///
+/// A window that fails is not advanced, so the next pass reads it again; a window that
+/// succeeds moves the mark past everything it read.
+pub async fn sweep(
+    extractor: Arc<Extractor>,
+    sweep: Sweep,
+    every: Duration,
+    mut stopping: watch::Receiver<bool>,
+) {
+    loop {
+        match pass(&extractor, &sweep).await {
+            Ok(0) => {}
+            Ok(kept) => tracing::info!(kept, "the extraction sweep kept facts"),
+            Err(error) => {
+                tracing::warn!(%error, "the extraction sweep failed; the window will be retried")
+            }
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(every) => {}
+            _ = stopping.changed() => break,
+        }
+    }
+}
+
+/// One window: what was written since the mark, grouped by conversation.
+async fn pass(extractor: &Extractor, sweep: &Sweep) -> Result<usize> {
+    let since = sweep.watermark(PASS).await?;
+    let entries = sweep.since(since, WINDOW).await?;
+    let Some(newest) = entries.last().map(|entry| entry.at) else {
+        return Ok(0);
+    };
+    let mut kept = 0;
+    for (conversation, lines) in conversations(&entries) {
+        kept += extractor.run(&conversation, &exchange(&lines)).await?;
+    }
+    // Only now: a window that failed above is read again next time.
+    sweep.advance(PASS, newest).await?;
+    Ok(kept)
+}
+
+/// `entries` grouped by conversation, in the order each conversation first appears, with its
+/// lines in time order.
+fn conversations(entries: &[Said]) -> Vec<(String, Vec<&Said>)> {
+    let mut grouped: Vec<(String, Vec<&Said>)> = Vec::new();
+    for entry in entries {
+        match grouped
+            .iter_mut()
+            .find(|(conversation, _)| *conversation == entry.conversation)
+        {
+            Some((_, lines)) => lines.push(entry),
+            None => grouped.push((entry.conversation.clone(), vec![entry])),
+        }
+    }
+    grouped
+}
+
+/// One conversation's lines as the model reads them, the newest kept when there are more than
+/// `EXCHANGE_CHARS` of them.
+fn exchange(lines: &[&Said]) -> String {
+    let mut kept: Vec<String> = Vec::new();
+    let mut used = 0;
+    for line in lines.iter().rev() {
+        let text = format!("[{}] {}", line.role, line.text.trim());
+        if used + text.chars().count() + 1 > EXCHANGE_CHARS && !kept.is_empty() {
+            break;
+        }
+        used += text.chars().count() + 1;
+        kept.push(text);
+    }
+    kept.reverse();
+    kept.join("\n")
 }
 
 /// What a reply said, its text pieces in order.
@@ -197,6 +279,48 @@ mod tests {
             Some("{\"facts\": []}")
         );
         assert_eq!(object("{\"facts\": []} and more"), Some("{\"facts\": []}"));
+    }
+
+    fn said(conversation: &str, role: &str, text: &str, at: &str) -> Said {
+        Said {
+            conversation: conversation.to_string(),
+            role: role.to_string(),
+            text: text.to_string(),
+            at: at.parse().expect("a time"),
+        }
+    }
+
+    #[test]
+    fn a_window_is_read_one_conversation_at_a_time() {
+        let entries = vec![
+            said("discord:#1", "user", "we deploy from release", "2026-12-11T12:00:00Z"),
+            said("discord:#2", "user", "other room", "2026-12-11T12:00:01Z"),
+            said("discord:#1", "assistant", "noted", "2026-12-11T12:00:02Z"),
+        ];
+        let grouped = conversations(&entries);
+        assert_eq!(grouped.len(), 2, "{grouped:?}");
+        assert_eq!(grouped[0].0, "discord:#1");
+        assert_eq!(grouped[0].1.len(), 2, "both of its lines, in order");
+        assert_eq!(grouped[1].0, "discord:#2");
+    }
+
+    #[test]
+    fn a_long_window_keeps_its_newest_lines() {
+        let lines: Vec<Said> = (0..400)
+            .map(|n| {
+                said(
+                    "discord:#1",
+                    "user",
+                    &format!("line {n} {}", "x".repeat(40)),
+                    "2026-12-11T12:00:00Z",
+                )
+            })
+            .collect();
+        let refs: Vec<&Said> = lines.iter().collect();
+        let exchange = exchange(&refs);
+        assert!(exchange.chars().count() <= EXCHANGE_CHARS + 64, "{}", exchange.len());
+        assert!(exchange.contains("line 399"), "the newest is kept");
+        assert!(!exchange.contains("line 0 "), "the oldest is what goes");
     }
 
     #[test]

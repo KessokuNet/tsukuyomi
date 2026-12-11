@@ -44,12 +44,15 @@ COPY crates ./crates
 # `migrate` works from an image with no checkout beside it. Without it the build fails.
 COPY database ./database
 
-# The registry and the target directory are cache mounts: a rebuild after a code change
-# recompiles the crates that changed and not the three hundred that did not, and neither cache
-# ends up in a layer. The binaries are copied out inside the same step, because a cache mount
-# is not part of the image.
+# The registry is a cache mount: a rebuild re-downloads nothing, and the cache never ends up in
+# a layer. The target directory is not one, because a release build of this workspace is several
+# gigabytes and a cache mount lives inside the build container's own storage — on a host with a
+# container-size quota that is where the build dies. For an incremental rebuild, bind one:
+#
+#   podman build -v $PWD/target:/src/target:Z -t tsukuyomi .
+#
+# The binaries are copied out inside the same step, since a cache mount is not part of the image.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/src/target \
     cargo build --locked --release --bins -p tsukuyomi -p tsukuyomi-toolserver \
  && mkdir -p /out \
  && cp target/release/tsukuyomi target/release/tsukuyomi-toolserver /out/

@@ -98,17 +98,16 @@ pub async fn run(config: &Config) -> Result<()> {
     if let Some(judge) = judge(config, &model)? {
         agent = agent.with_judge(judge).with_verdicts(memories.clone());
     }
-    if config.memory()?.auto_recall {
+    let memory = config.memory()?;
+    if memory.auto_recall {
         tracing::info!(
             meaning = embedder.is_some(),
             "each turn is given what the store says bears on it"
         );
         agent = agent.with_recall(Recall::new(memories.clone(), embedder.clone()));
     }
-    if let Some(extractor) = extractor(config, &model, &memories, &written)? {
-        agent = agent.with_extractor(extractor);
-    }
-    let hub = Arc::new(Hub::new(agent).with_debounce(Debounce::POTS));
+    let extractor = extractor(config, &model, &memories, &written)?;
+    let hub = Arc::new(Hub::new(agent).with_debounce(Debounce::CHAT));
 
     let (stop, stopping) = tokio::sync::watch::channel(false);
     let clock = tokio::spawn(
@@ -121,6 +120,15 @@ pub async fn run(config: &Config) -> Result<()> {
     );
     let sweeping =
         embedder.map(|embedder| tokio::spawn(sweep(memories, embedder, written, stopping.clone())));
+    // The extraction pass reads the transcript on its own clock, not on the turn's.
+    let extracting = extractor.map(|extractor| {
+        tokio::spawn(crate::extract::sweep(
+            Arc::new(extractor),
+            tsukuyomi_store::Sweep::new(store.as_ref().clone()),
+            memory.every,
+            stopping.clone(),
+        ))
+    });
     let mut running = JoinSet::new();
     for platform in platforms {
         let inbox: Arc<dyn Inbox> = Arc::clone(&hub) as Arc<dyn Inbox>;
@@ -152,6 +160,9 @@ pub async fn run(config: &Config) -> Result<()> {
     let _ = stop.send(true);
     if let Some(sweeping) = sweeping {
         let _ = sweeping.await;
+    }
+    if let Some(extracting) = extracting {
+        let _ = extracting.await;
     }
     while let Some(ended) = running.join_next().await {
         report(ended);
@@ -346,7 +357,7 @@ fn extractor(
     };
     tracing::info!(
         model = %name,
-        "each answered turn is read back for what the bot did not save"
+        "a background sweep reads the transcript back for what the bot did not save"
     );
     Ok(Some(Extractor::new(
         model,

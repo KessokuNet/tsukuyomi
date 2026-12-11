@@ -530,8 +530,9 @@ pub struct Debounce {
 }
 
 impl Debounce {
-    /// pots' `debounceMs` and `debounceMaxMs`: 3s after the last, 20s after the first.
-    pub const POTS: Self = Self {
+    /// The shape of a chat burst: three seconds of quiet ends it, and twenty seconds after
+    /// its first message caps it, so a room that never stops talking is still answered.
+    pub const CHAT: Self = Self {
         quiet: Duration::from_secs(3),
         most: Duration::from_secs(20),
     };

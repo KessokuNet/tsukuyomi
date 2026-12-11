@@ -341,10 +341,11 @@ struct Memory {
     /// does. On unless turned off.
     #[serde(default = "yes")]
     auto_recall: bool,
-    /// `main`, a `[profiles.<name>]`, or `off`: the model that reads each answered turn back
-    /// for facts the bot did not save itself. Off unless named; it costs one call per
-    /// answered turn.
+    /// `main`, a `[profiles.<name>]`, or `off`: the model a background sweep uses to read the
+    /// transcript back for facts the bot did not save itself. Off unless named.
     extract: Option<String>,
+    /// How often that sweep runs. A duration such as `30m`.
+    extract_every: Option<String>,
 }
 
 fn yes() -> bool {
@@ -356,6 +357,7 @@ impl Default for Memory {
         Self {
             auto_recall: true,
             extract: None,
+            extract_every: None,
         }
     }
 }
@@ -365,8 +367,10 @@ impl Default for Memory {
 pub struct MemorySetting<'a> {
     /// Whether a turn is given what the store says bears on it.
     pub auto_recall: bool,
-    /// What reads an answered turn back.
+    /// What reads the transcript back.
     pub extract: ExtractSetting<'a>,
+    /// How often it looks at what is new.
+    pub every: std::time::Duration,
 }
 
 /// `[memory].extract`, resolved.
@@ -594,9 +598,20 @@ impl Config {
             Some("main") => ExtractSetting::Main,
             Some(profile) => ExtractSetting::Profile(self.profile_named(profile)?),
         };
+        let every = match self.memory.extract_every.as_deref() {
+            None => std::time::Duration::from_secs(30 * 60),
+            Some(text) => crate::duration::parse(text)
+                .map_err(|why| stable_eyre::eyre::eyre!("`[memory].extract_every`: {why}"))?
+                .to_std()
+                .unwrap_or(std::time::Duration::ZERO),
+        };
+        if every.is_zero() {
+            bail!("`[memory].extract_every` must be longer than zero");
+        }
         Ok(MemorySetting {
             auto_recall: self.memory.auto_recall,
             extract,
+            every,
         })
     }
 

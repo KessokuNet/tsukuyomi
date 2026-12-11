@@ -44,7 +44,6 @@ use tsukuyomi_store::Memories;
 use tsukuyomi_store::verdict::Kept;
 
 use crate::channels::{Arrival, ContextId, Steer, TurnError, Turns, Watchers};
-use crate::extract::Extractor;
 use crate::judge::{Judge, Line, Verdict};
 use crate::prompt::Prompt;
 use crate::recall::Recall;
@@ -76,9 +75,6 @@ pub struct Agent {
     verdicts: Option<Memories>,
     /// What the store says bears on a turn, put into its prompt. `None` asks nothing.
     recall: Option<Recall>,
-    /// What reads an answered turn back for the facts the bot did not save. `None` never
-    /// asks.
-    extractor: Option<Arc<Extractor>>,
     /// Each channel's last messages, its own answers among them, as the judge is shown them.
     recent: Mutex<HashMap<ContextId, VecDeque<Line>>>,
     /// Each channel's messages the judge declined, for its next turn.
@@ -105,7 +101,6 @@ impl Agent {
             judge: None,
             verdicts: None,
             recall: None,
-            extractor: None,
             recent: Mutex::new(HashMap::new()),
             unread: Mutex::new(HashMap::new()),
         })
@@ -126,12 +121,6 @@ impl Agent {
     /// The same bot, given what `recall` says bears on each turn.
     pub fn with_recall(mut self, recall: Recall) -> Self {
         self.recall = Some(recall);
-        self
-    }
-
-    /// The same bot, reading each answered turn back with `extractor`.
-    pub fn with_extractor(mut self, extractor: Extractor) -> Self {
-        self.extractor = Some(Arc::new(extractor));
         self
     }
 
@@ -284,29 +273,6 @@ impl Agent {
         );
     }
 
-    /// Hand the turn to the extractor in the background, so the answer is not held for it.
-    /// What it reads is the batch that opened the turn, anything that joined it, and the
-    /// reply.
-    fn read_back(
-        &self,
-        context: &ContextId,
-        batch: &[Arrival],
-        steered: &Mutex<Vec<Arrival>>,
-        answer: &str,
-    ) {
-        let Some(extractor) = &self.extractor else {
-            return;
-        };
-        let mut seen = batch.to_vec();
-        seen.extend(lock(steered).drain(..));
-        let exchange = format!("{}\n\n[{}] {answer}", Self::prompt(&seen), self.name());
-        let extractor = Arc::clone(extractor);
-        let context = context.clone();
-        tokio::spawn(async move {
-            extractor.run(context.as_str(), &exchange).await;
-        });
-    }
-
     /// The same bot, its system prompt built by `prompt` for every turn.
     pub fn with_prompt(mut self, prompt: Prompt) -> Self {
         self.prompt = Some(prompt);
@@ -401,16 +367,13 @@ impl Turns for Agent {
             driver = driver.with_events(&emit);
         }
         // What arrives while the bot works joins this turn, unjudged, as in pots: the bot is
-        // already in the conversation. They are kept for the extraction pass as well, which
-        // reads what the turn answered.
-        let steered = Mutex::new(Vec::new());
+        // already in the conversation.
         let steer_hook = || {
             let arrived = steer.take();
             if arrived.is_empty() {
                 return None;
             }
             self.heard(context, &arrived);
-            lock(&steered).extend(arrived.iter().cloned());
             Some(Self::prompt(&arrived))
         };
         driver = driver.with_steer(&steer_hook);
@@ -453,7 +416,6 @@ impl Turns for Agent {
                     new: false,
                 }],
             );
-            self.read_back(context, &batch, &steered, &answer);
         }
         Ok(answer)
     }

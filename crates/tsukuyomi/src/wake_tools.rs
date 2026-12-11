@@ -119,7 +119,7 @@ impl WakeTools {
             arguments.get("in").and_then(Value::as_str),
             arguments.get("at"),
         ) {
-            (Some(after), _) => now + duration(after)?,
+            (Some(after), _) => now + asked(after)?,
             (None, Some(at)) => instant(at)?,
             (None, None) => now,
         };
@@ -200,7 +200,7 @@ impl WakeTools {
                     ));
                 }
                 let place = text(arguments, "place")?;
-                let every = duration(text(arguments, "every")?)?;
+                let every = asked(text(arguments, "every")?)?;
                 if every.num_milliseconds() < SHORTEST_MS {
                     return Err(Error::Tool(format!(
                         "a routine repeats no faster than {}s",
@@ -260,77 +260,13 @@ fn text<'a>(arguments: &'a Value, name: &str) -> Result<&'a str> {
         .ok_or_else(|| Error::Tool(format!("{name} is required")))
 }
 
-/// A duration as pots writes it: `90s`, `30m`, `2h`, `1d`, or plain milliseconds.
-fn duration(text: &str) -> Result<TimeDelta> {
-    let text = text.trim();
-    let (number, unit) = match text.char_indices().find(|(_, c)| !c.is_ascii_digit()) {
-        Some((at, _)) => text.split_at(at),
-        None => (text, ""),
-    };
-    let number: i64 = number.parse().map_err(|_| {
-        Error::Tool(format!(
-            "`{text}` is not a duration; write 90s, 30m, 2h or 1d"
-        ))
-    })?;
-    let unit = match unit.trim() {
-        "" | "ms" => 1,
-        "s" => 1_000,
-        "m" => 60_000,
-        "h" => 3_600_000,
-        "d" => 86_400_000,
-        other => {
-            return Err(Error::Tool(format!(
-                "`{other}` is not a duration unit; use s, m, h or d"
-            )));
-        }
-    };
-    Ok(TimeDelta::milliseconds(number * unit))
+/// A duration as a person writes it, refused as a tool error so the model is told what it got
+/// wrong rather than the turn failing.
+fn asked(text: &str) -> Result<TimeDelta> {
+    crate::duration::parse(text).map_err(Error::Tool)
 }
 
 /// A start time: an ISO 8601 instant, or Unix milliseconds.
 fn instant(at: &Value) -> Result<DateTime<Utc>> {
-    if let Some(ms) = at.as_i64() {
-        return DateTime::from_timestamp_millis(ms)
-            .ok_or_else(|| Error::Tool(format!("{ms} is not a time in milliseconds")));
-    }
-    let text = at
-        .as_str()
-        .ok_or_else(|| Error::Tool("at is an ISO time or Unix milliseconds".to_string()))?;
-    DateTime::parse_from_rfc3339(text)
-        .map(|at| at.with_timezone(&Utc))
-        .map_err(|_| {
-            Error::Tool(format!(
-                "`{text}` is not an ISO time; write 2026-12-11T09:00:00Z, or give in"
-            ))
-        })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_duration_is_read_the_way_pots_writes_it() {
-        assert_eq!(duration("90s").unwrap(), TimeDelta::seconds(90));
-        assert_eq!(duration("30m").unwrap(), TimeDelta::minutes(30));
-        assert_eq!(duration("2h").unwrap(), TimeDelta::hours(2));
-        assert_eq!(duration("1d").unwrap(), TimeDelta::days(1));
-        assert_eq!(duration("2500ms").unwrap(), TimeDelta::milliseconds(2_500));
-        assert_eq!(duration("1500").unwrap(), TimeDelta::milliseconds(1_500));
-        assert!(duration("soon").is_err());
-        assert!(duration("5w").is_err());
-    }
-
-    #[test]
-    fn a_start_time_is_an_iso_instant_or_unix_milliseconds() {
-        assert_eq!(
-            instant(&json!("2026-12-11T09:00:00Z")).unwrap(),
-            "2026-12-11T09:00:00Z".parse::<DateTime<Utc>>().unwrap()
-        );
-        assert_eq!(
-            instant(&json!(1_800_000_000_000i64)).unwrap(),
-            DateTime::from_timestamp_millis(1_800_000_000_000).unwrap()
-        );
-        assert!(instant(&json!("tomorrow")).is_err());
-    }
+    crate::duration::instant(at).map_err(Error::Tool)
 }
