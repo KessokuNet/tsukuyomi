@@ -12,6 +12,8 @@ const DATABASE: &str = "pots_edges";
 /// A database of its own for the damaged-row test: the two tests run in parallel and each removes
 /// its database first.
 const DAMAGED: &str = "pots_edges_damaged";
+/// And one for a row whose `at` is not a string at all.
+const WRONG_TYPE: &str = "pots_edges_wrong_type";
 
 fn address(database: &str) -> Option<SurrealConfig> {
     tsukuyomi::env::load().expect("the .env, when there is one, is readable");
@@ -100,6 +102,42 @@ async fn an_edge_with_a_damaged_at_is_an_error_naming_it_not_a_silent_no_time() 
     assert!(
         text.contains("not a datetime"),
         "and says what is wrong with it: {text}"
+    );
+}
+
+/// `at` is written by pots as a datetime or not at all. A number where a time belongs is damage,
+/// and it must be named rather than read as a row that has no time.
+#[tokio::test]
+async fn an_edge_whose_at_is_not_even_a_string_is_an_error_naming_it() {
+    let Some(config) = scratch(WRONG_TYPE).await else {
+        println!("pots: SKIPPED — no SURREALDB_AUTH/SURREAL_AUTH in the environment");
+        return;
+    };
+
+    let store = SurrealRunStore::new(config);
+    // 0012 makes `pots_about` schemaless, so the database keeps a numeric `at` — which is exactly
+    // what this reader must refuse to smooth over.
+    store
+        .execute(
+            "CREATE pots_about:good SET in = 'journal:1', out = 'task_ref:2';\n\
+             CREATE pots_about:number SET in = 'journal:3', out = 'host:4', at = 1234;",
+        )
+        .await
+        .expect("two edges");
+
+    let kept = KeptEdges::new(store.clone());
+    let error = kept
+        .journal_edges(10)
+        .await
+        .expect_err("a numeric at is an error, not a row with no time");
+    let text = format!("{error}");
+    assert!(
+        text.contains("pots_about:number"),
+        "the error names the edge: {text}"
+    );
+    assert!(
+        text.contains("not a string"),
+        "and says the value has the wrong type: {text}"
     );
 }
 

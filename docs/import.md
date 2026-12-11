@@ -121,7 +121,9 @@ Three separate jobs, in this order:
    person, remediation and runbook; `out` on host, task_ref, service, infra, journal, person and
    project; 5 of the 21 carry an `at`. The reader returns that as it was, edges without a time
    included. A row whose `at` is *present but not a datetime* is refused by name instead of read
-   as timeless: an absent time and a damaged one are different facts, and reporting the second as
+   as timeless — whether the value is a string that does not parse or not a string at all (the
+   table is schemaless, so the database keeps a number there quite happily). An absent time and a
+   damaged one are different facts, and reporting the second as
    the first would hide damage (`tests/pots.rs`).
 2. **`about` from `memory.user_id`.** One edge `memory -> person` per memory whose `user_id` is
    a real person. The `person` row is the one 0002 keys: by `address`, unique — the sender pass
