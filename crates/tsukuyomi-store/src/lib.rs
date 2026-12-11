@@ -28,6 +28,7 @@
 //! the thing [`model`] will replace, not a second description of it. Nothing in this crate
 //! writes one shape both ways.
 
+pub mod memory;
 pub mod model;
 pub mod runs;
 pub mod transaction;
@@ -41,6 +42,7 @@ use rig_core::completion::Message;
 use serde_json::Value;
 use tsukuyomi_core::{Checkpoint, Error, Result, RunStore, Stored, TurnState};
 
+pub use memory::{Hit, Kept, Memories};
 pub use runs::TypedRunStore;
 pub use transaction::{Committed, Slot, Transaction, transaction};
 pub use typed::TypedStore;
@@ -228,34 +230,7 @@ impl SurrealRunStore {
     /// every value is written into the query as a JSON literal — which is also valid
     /// SurrealQL — rather than interpolated by hand.
     async fn query(&self, query: &str) -> Result<Value> {
-        let url = format!("{}/sql", self.config.url.trim_end_matches('/'));
-        let response = self
-            .client
-            .post(url)
-            .header("surreal-ns", &self.config.namespace)
-            .header("surreal-db", &self.config.database)
-            .header("authorization", self.config.auth.header())
-            .header("accept", "application/json")
-            .header("content-type", "text/plain")
-            .body(query.to_string())
-            .send()
-            .await
-            .map_err(|error| Error::Store(format!("the query could not be sent: {error}")))?;
-
-        let status = response.status();
-        let body = response
-            .text()
-            .await
-            .map_err(|error| Error::Store(format!("the answer could not be read: {error}")))?;
-        if !status.is_success() {
-            return Err(Error::Store(format!(
-                "SurrealDB answered {status}: {}",
-                body.trim()
-            )));
-        }
-        let statements: Vec<StatementResult> = serde_json::from_str(&body).map_err(|error| {
-            Error::Store(format!("the answer is not a statement list: {error}"))
-        })?;
+        let statements = self.request(query, &[], None).await?;
         let mut last = Value::Null;
         for statement in statements {
             if statement.status != "OK" {
@@ -349,12 +324,71 @@ impl RunStore for SurrealRunStore {
     }
 }
 
+impl SurrealRunStore {
+    /// One request to `/sql`: `query`, with `vars` as `$variables` (each value JSON text, which
+    /// the server parses, so a string stays a string), waiting at most `wait`. Every
+    /// statement's answer comes back, the failed ones too; only a request that got no
+    /// statement list at all is an error.
+    pub(crate) async fn request(
+        &self,
+        query: &str,
+        vars: &[(String, String)],
+        wait: Option<std::time::Duration>,
+    ) -> Result<Vec<StatementResult>> {
+        let url = format!("{}/sql", self.config.url.trim_end_matches('/'));
+        let mut request = self
+            .client
+            .post(url)
+            .query(vars)
+            .header("surreal-ns", &self.config.namespace)
+            .header("surreal-db", &self.config.database)
+            .header("authorization", self.config.auth.header())
+            .header("accept", "application/json")
+            .header("content-type", "text/plain")
+            .body(query.to_string());
+        if let Some(wait) = wait {
+            request = request.timeout(wait);
+        }
+        let response = request.send().await.map_err(|error| {
+            if error.is_timeout() {
+                Error::Store("the database did not answer in time".to_string())
+            } else {
+                Error::Store(format!("the query could not be sent: {error}"))
+            }
+        })?;
+
+        let status = response.status();
+        let body = response
+            .text()
+            .await
+            .map_err(|error| Error::Store(format!("the answer could not be read: {error}")))?;
+        if !status.is_success() {
+            return Err(Error::Store(format!(
+                "SurrealDB answered {status}: {}",
+                body.trim()
+            )));
+        }
+        serde_json::from_str(&body).map_err(|error| {
+            Error::Store(format!("the answer is not a statement list: {error}"))
+        })
+    }
+}
+
 /// One statement's answer from `/sql`.
-#[derive(Debug, serde::Deserialize)]
-struct StatementResult {
-    status: String,
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct StatementResult {
+    /// `OK` or `ERR`.
+    pub status: String,
+    /// What it returned, or why it failed.
     #[serde(default)]
-    result: Value,
+    pub result: Value,
+}
+
+impl StatementResult {
+    /// Whether the statement succeeded.
+    pub fn ok(&self) -> bool {
+        self.status == "OK"
+    }
 }
 
 /// A record id as SurrealQL: `type::record("table", "id")`, both parts quoted as JSON

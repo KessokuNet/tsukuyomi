@@ -48,6 +48,8 @@ pub struct Prompt {
     /// Where skills are found after the bot folder's own, in order.
     scopes: Vec<Scope>,
     tera: Tera,
+    /// Whether the bot has its memory tools, so the prompt may point at them.
+    memory: bool,
     /// The last `AGENTS.md` that could be read, so a file caught mid-save costs a warning
     /// rather than the bot's whole persona.
     last: Mutex<Option<String>>,
@@ -84,10 +86,17 @@ impl Prompt {
             folder,
             scopes,
             tera,
+            memory: false,
             last: Mutex::new(None),
         };
         prompt.build(Some("discord"), true)?;
         Ok(prompt)
+    }
+
+    /// The same prompt for a bot that has `recall`, `remember` and `memory_sql`, or not.
+    pub fn with_memory(mut self, memory: bool) -> Self {
+        self.memory = memory;
+        self
     }
 
     /// The system prompt for a conversation on `platform` (the namespace of its context id:
@@ -102,6 +111,7 @@ impl Prompt {
         let mut context = Context::new();
         context.insert("name", &self.name);
         context.insert("platform", &platform);
+        context.insert("memory", &self.memory);
         context.insert(
             "folder",
             &self
@@ -189,7 +199,10 @@ pub fn user_scopes() -> Vec<Scope> {
 }
 
 /// The skills tsukuyomi ships, by name.
-const SHIPPED: &[(&str, &str)] = &[("discord", include_str!("../skills/discord/SKILL.md"))];
+const SHIPPED: &[(&str, &str)] = &[
+    ("discord", include_str!("../skills/discord/SKILL.md")),
+    ("memory", include_str!("../skills/memory/SKILL.md")),
+];
 
 /// Write the skills tsukuyomi ships into `root` (each a `<name>/SKILL.md`, replacing what an
 /// older version wrote), and the scope that finds them: last, so a skill of the bot's own or
@@ -345,6 +358,24 @@ mod tests {
     }
 
     #[test]
+    fn the_memory_is_named_only_when_the_bot_has_it() {
+        let without = Prompt::new(None, None, Vec::new())
+            .unwrap()
+            .system(None)
+            .unwrap();
+        assert!(!without.contains("recall"), "{without}");
+        let with = Prompt::new(None, None, Vec::new())
+            .unwrap()
+            .with_memory(true)
+            .system(None)
+            .unwrap();
+        assert!(
+            with.contains("`recall`") && with.contains("`memory_sql`"),
+            "{with}"
+        );
+    }
+
+    #[test]
     fn a_platforms_skill_is_listed_only_on_that_platform() {
         let folder = tempfile::tempdir().unwrap();
         let shipped_to = tempfile::tempdir().unwrap();
@@ -353,7 +384,8 @@ mod tests {
         let discord = prompt.system(Some("discord")).unwrap();
         assert!(discord.contains("<name>\ndiscord\n</name>"), "{discord}");
         let a2a = prompt.system(Some("a2a")).unwrap();
-        assert!(!a2a.contains("<available_skills>"), "{a2a}");
+        assert!(!a2a.contains("<name>\ndiscord\n</name>"), "{a2a}");
+        assert!(a2a.contains("<name>\nmemory\n</name>"), "a skill of no platform is everywhere: {a2a}");
     }
 
     #[test]

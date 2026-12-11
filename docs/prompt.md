@@ -2,7 +2,8 @@
 
 Status: the builder runs (`crates/tsukuyomi/src/prompt.rs`, its template
 `prompt.md.tera`); skills are discovered and listed. tsukuyomi ships one skill,
-`discord`; memory has no line because there is no recall to point at.
+`discord` and `memory`. The memory line points at `recall`, `remember` and
+`memory_sql`, which run on BM25 alone until embeddings have a writer.
 
 pots' prompt (`src/bot/prompt.ts`, 738 lines) is the reference for *what* a bot
 has to know, not for where it lives. pots says all of it up front, in every
@@ -77,10 +78,11 @@ shows from the next turn on.
 
 **What tsukuyomi ships**: the mechanisms that today would be prompt sections.
 
-* `memory`: the card, `recall`, and the database being the bot's to shape:
-  tables as the data needs them, `RELATE` rather than ids in a field, embedding
-  text it will want to find again, the conversation tables as a record to read
-  and never rewrite.
+* `memory` (shipped): `recall`, `remember` and `memory_sql`, facts or tables,
+  the database being the bot's to shape: tables as the data needs them,
+  schemaless or schemafull, a `FULLTEXT` index so recall finds them, `RELATE`
+  rather than ids in a field, `superseded_by`, and the runtime's tables as a
+  record to read and never rewrite. The card comes later.
 * `children`: when to hand work to a child, briefs, waiting, stopping.
 * `discord` (shipped): what Discord adds beyond `send`/`react`/`call`:
   components built with `call`, clicks coming back, forms kept in the bot
@@ -151,8 +153,11 @@ goes last in the prompt, where a change invalidates the least of the cache.
 when a new run starts; a run resumed from its checkpoint keeps the one it was
 saved with.
 
-Planned, each with the mechanism it points at: a memory line ("your memory is
-searchable, and each wake carries a card") once `recall` and the card exist.
+**Memory**, when the bot has its tools (`with_memory`; the bot always does, since
+it always has its database): recall before you guess, keep facts with
+`remember`, and make your own tables with `memory_sql`, schemaless or
+schemafull; the memory skill says how. Planned: a line about the card, once it
+exists.
 
 ## Tools count too
 
@@ -166,9 +171,7 @@ rules follow:
 
 ## Open
 
-* Whether the database is reached through a SurrealQL tool (what pots'
-  `memory_sql` is, and what models already know) or through code mode with a
-  client.
 * Which tables are the bot's to shape and which are the runtime's. The memory
-  skill says the conversation tables are read-only; the database user behind
-  the tool is what makes that true.
+  skill says the runtime's tables are read-only, but `memory_sql` runs with the
+  runtime's own credential, as pots' does; a database user limited to the
+  bot's tables is what would make that true.

@@ -32,12 +32,13 @@ use serde_json::Value;
 use stable_eyre::eyre::{Context, Result, eyre};
 use tokio::task::JoinSet;
 use tsukuyomi_core::{Error, ToolDef, ToolHost};
-use tsukuyomi_store::{SurrealRunStore, TypedRunStore, typed};
+use tsukuyomi_store::{Memories, SurrealRunStore, TypedRunStore, typed};
 use tsukuyomi_toolhost::{Hello, SocketToolHost};
 
 use crate::agent::Agent;
 use crate::channels::{Hub, Inbox};
 use crate::config::{ApiType, Config};
+use crate::memory::MemoryTools;
 use crate::offline::OfflineModel;
 use crate::platforms::a2a::A2a;
 use crate::platforms::delta::{DeltaPlatform, DeltaThread, SOURCE as DELTA_SOURCE};
@@ -46,6 +47,9 @@ use crate::platforms::terminal::Terminal;
 use crate::platforms::{Actions, Platform};
 use crate::provider::Provider;
 use crate::wire::Wire;
+
+/// The longest one memory tool waits on the database: a slow query must not hold a turn.
+const MEMORY_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Run the bot until it is interrupted, or until every platform has ended.
 ///
@@ -63,9 +67,13 @@ pub async fn run(config: &Config) -> Result<()> {
     );
     let store = Arc::new(SurrealRunStore::new(address));
     let platforms = platforms(config, Arc::clone(&store)).await?;
-    let prompt = config.prompt()?;
+    // The bot always has its database, so it always has its memory: the prompt says so, and
+    // the tools are there to make that true.
+    let prompt = config.prompt()?.with_memory(true);
     let spec = RunSpec::default();
-    let tools = Arc::new(Actions::new(&platforms, tools(config).await?));
+    let actions = Arc::new(Actions::new(&platforms, tools(config).await?));
+    let memories = Memories::new(store.as_ref().clone(), MEMORY_WAIT);
+    let tools = Arc::new(MemoryTools::new(memories, actions));
     let mut agent = Agent::new(model(config)?, tools, Arc::new(runs), spec)
         .await
         .map_err(|error| eyre!("the agent cannot start: {error}"))?

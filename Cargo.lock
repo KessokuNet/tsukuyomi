@@ -7000,6 +7000,7 @@ dependencies = [
  "serde_json",
  "surrealdb",
  "tokio",
+ "tracing",
  "tsukuyomi-core",
  "ulid",
 ]

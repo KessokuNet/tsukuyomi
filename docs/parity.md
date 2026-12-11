@@ -184,8 +184,9 @@ And one working rule, in `AGENTS.md`: one cargo job at a time, through pueue.
 
 | pots | tsukuyomi | status |
 | --- | --- | --- |
-| Memory rows with `about`/`cited` links | schema and row types | Stub |
-| Recall over text and vectors: KNN with rerank, plus hybrid semantic and BM25 (`db_recall`) | schema has BM25 and a 1024-dim cosine index; no query path | Absent |
+| Memory rows with `about`/`cited` links | `remember` writes `memory` and its `about` (a person made from the address when new); `forget` deletes both; no `cited` yet (`memory.rs`, `tsukuyomi-store/src/memory.rs`, `tests/memory.rs`) | Runs |
+| Recall over text and vectors: KNN with rerank, plus hybrid semantic and BM25 (`db_recall`) | `recall`: BM25 over `memory` and every table with a `FULLTEXT` index (the bot's own included; the runtime's history left out), one pass per column, merged by reciprocal rank; `about` narrows to one person's memories | Partial — no vectors, no rerank, no hit counts |
+| `memory_sql`: freeform SurrealQL against the bot's database | `memory_sql` over `/sql`, `params` as `$variables`, every statement's answer, a 10 s bound and an 8,000-character cap | Runs — with the runtime's credential, so the runtime's tables are protected only by the memory skill's word |
 | Embedding pipeline | `embedding` table; no writer | Absent (decision 6; pots' `EMBED` work queue is the shape to copy) |
 | Artifacts | schema only | Absent |
 | Retention and pruning | none | Absent |
