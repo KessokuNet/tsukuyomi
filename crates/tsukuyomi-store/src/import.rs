@@ -20,7 +20,7 @@
 //! that is interrupted mid-conversation rewrites that conversation from its first entry, which is
 //! why each conversation's entries are deleted before they are written.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use chrono::{TimeZone, Utc};
@@ -28,7 +28,7 @@ use serde_json::Value as Json;
 use surrealdb::types::{Datetime, RecordId};
 use tsukuyomi_core::{Error, Result};
 
-use crate::model::{Conversation, ConversationKind, Entry, EntryRole, Place, PlaceKind};
+use crate::model::{Conversation, ConversationKind, Entry, EntryRole, Person, Place, PlaceKind};
 use crate::typed::TypedStore;
 
 /// The sweep that walks ids rather than time.
@@ -67,10 +67,15 @@ pub struct Report {
     /// Rows this slice could not read at all (no `place`, no id). Counted so an unreadable row is
     /// a number in the report, never a row that quietly vanished.
     pub messages_unreadable: usize,
-    /// Messages that named a sender. The first slice writes no `person`/`sender`: the person
-    /// table is its own conversion, and an address written here without one would be a link to
-    /// nothing. Counted so the report says how much went without, not so it looks converted.
-    pub messages_with_person: usize,
+    /// Entries that got a `sender` (a user entry whose row named a person). The denominator for
+    /// `persons`: a person is created only where an entry points at it, so a source row that wrote
+    /// no entry creates none.
+    pub entries_with_a_sender: usize,
+    /// Distinct `person` rows ensured for senders this run (one per address).
+    pub persons: usize,
+    /// How many of those did not exist before. A rerun creates none, which is what makes the
+    /// person link idempotent.
+    pub persons_new: usize,
     /// `pi_entries` rows seen, none of them written.
     pub pi_entries: usize,
     /// pots' `about` edges seen, and how many of them carried what a row needs.
@@ -183,9 +188,6 @@ where
                             if row.text.is_none() {
                                 report.messages_empty += 1;
                             }
-                            if row.person.is_some() {
-                                report.messages_with_person += 1;
-                            }
                             logs.entry(row.place.clone()).or_default().push(row)
                         }
                         None => report.messages_unreadable += 1,
@@ -231,6 +233,9 @@ where
     let mut done = mark.clone();
     let mut written = 0usize;
     let mut pi_written = 0usize;
+    // One `person` row per address, resolved once and reused: the same sender writes hundreds of
+    // messages, and a lookup per message would be hundreds of reads for one row.
+    let mut senders: HashMap<String, RecordId> = HashMap::new();
 
     for key in &keys {
         if let Some(mark) = &mark
@@ -258,8 +263,6 @@ where
                 .bind(("c", id.clone()))
                 .await
                 .map_err(|error| Error::Store(format!("clearing `{key}`'s entries: {error}")))?;
-            let mut count = 0i64;
-            let mut last: Option<Datetime> = None;
             // The entry's position is its place in this conversation, from 0, in time order —
             // not pots' global `seq`. `TypedRunStore::load` orders by `seq` and `save` accepts a
             // turn only when the last stored entry is `entry_count - 1` and the save's message at
@@ -268,6 +271,8 @@ where
             // because two messages can share a millisecond.
             let mut ordered: Vec<&LogRow> = messages.iter().filter(|row| row.text.is_some()).collect();
             ordered.sort_by_key(|row| (row.at.unwrap_or(i64::MAX), row.seq));
+            let mut count = 0i64;
+            let mut last: Option<Datetime> = None;
             for (seq, message) in ordered.iter().enumerate() {
                 let Some(text) = &message.text else { continue };
                 let at = message
@@ -276,6 +281,19 @@ where
                     .map(Datetime::from)
                     .unwrap_or_else(Datetime::now);
                 last = Some(at);
+                // Who sent it: the platform's address, as a `person` row, for what somebody else
+                // said. The bot's own turns carry no sender (0007), and a row naming nobody
+                // leaves it NONE rather than inventing a person.
+                let sender = match (message.from_me, message.person.as_deref()) {
+                    (false, Some(address)) => Some(
+                        sender_of(store, &mut senders, address, &message.channel, &mut report)
+                            .await?,
+                    ),
+                    _ => None,
+                };
+                if sender.is_some() {
+                    report.entries_with_a_sender += 1;
+                }
                 let entry = Entry {
                     id: None,
                     conversation: id.clone(),
@@ -287,7 +305,7 @@ where
                     content: Vec::new(),
                     extra: None,
                     message_id: Some(message.message_id.clone()),
-                    sender: None,
+                    sender,
                     at,
                 };
                 store.create(Entry::TABLE, entry).await?;
@@ -340,6 +358,7 @@ where
         }
     }
 
+    report.persons = senders.len();
     report.mark = done;
     Ok(report)
 }
@@ -737,6 +756,63 @@ where
             },
         )
         .await
+}
+
+/// The `person` row for an address, created on first sight and cached for the rest of the run.
+///
+/// Lookup-first like [`ensure_place`]: the address is unique in `person` (0002), so a rerun finds
+/// the row it wrote and links to it instead of making a second one.
+async fn sender_of<C>(
+    store: &TypedStore<C>,
+    seen: &mut HashMap<String, RecordId>,
+    address: &str,
+    channel: &str,
+    report: &mut Report,
+) -> Result<RecordId>
+where
+    C: surrealdb::Connection,
+{
+    if let Some(id) = seen.get(address) {
+        return Ok(id.clone());
+    }
+    let mut answer = store
+        .client()
+        .query("SELECT * FROM person WHERE address = $address LIMIT 1;")
+        .bind(("address", address.to_string()))
+        .await
+        .map_err(|error| Error::Store(format!("reading person `{address}`: {error}")))?;
+    let mut found: Vec<Person> = answer
+        .take(0)
+        .map_err(|error| Error::Store(format!("reading person `{address}`: {error}")))?;
+    let person = match found.pop() {
+        Some(person) => person,
+        None => {
+            let created = store
+                .create(
+                    Person::TABLE,
+                    Person {
+                        id: None,
+                        address: address.to_string(),
+                        channel: channel.to_string(),
+                        // The log carries no display name, real name, or bot flag. NONE says the
+                        // source did not say; guessing would be worse than empty.
+                        name: None,
+                        real_name: None,
+                        bot: None,
+                        at: Datetime::now(),
+                    },
+                )
+                .await?;
+            report.persons_new += 1;
+            created
+        }
+    };
+    let id = person.id.clone().ok_or_else(|| {
+        Error::Store(format!("the person `{address}` was written without an id"))
+    })?;
+    seen.insert(address.to_string(), id.clone());
+    report.persons = seen.len();
+    Ok(id)
 }
 
 async fn read_mark<C>(store: &TypedStore<C>) -> Result<Option<String>>

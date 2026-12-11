@@ -60,7 +60,7 @@ Per table:
 | `pots_bot_timers` | `timer` | `id`→id, `due_at`→`due_at`, `note`→`note`, `state`→`state`, `set_by`→`set_by`, `created_at`→`created_at`, `fired_at`→`fired_at`, `source`→`source`, `request_id`→`request_id`, `run_id`/`child`→ links |
 | `pots_bot_routines` | `routine` | `name`→`name`, `every_ms`→`every_ms`, `cron`→`cron`, `note`→`note`, `timeout_ms`→`timeout_ms`, `created_at`→`created_at`, `next_at`→`next_at`, `failing` (0/1)→bool, `run`/`child`→ no column: reported |
 | `pots_bot_routine_runs` | `routine_run` | `id`→id, `routine`→link, `started_at`/`ended_at`→datetimes, `result`→`result`, `exit_code`→`exit_code`, `output`→`output` |
-| `pots_gw_messages`/`events` | `entry` and `conversation` (the only source of entries) | read from the export: a row carries `address`, `place`, `channel`, `person`, `at` (epoch ms), `from_me` (0/1), `seq`, `text`, `id`, `mentions_me`, `components_public`. `place` is the conversation key — the one place a real address exists — so the conversation's `key` comes from here, not from the numeric `pi_conversations` id; `at` → `at`; `text` → `text` (a row with no `text` writes no entry and is counted); `from_me` → `role` (`assistant` when 1, `user` when 0); the message's record id keeps its pots spelling as the entry's `message_id`; `seq` is pots' global sequence, used only to break ties when two messages share an `at` (the entry's own `seq` is positional, see below) |
+| `pots_gw_messages`/`events` | `entry` and `conversation` (the only source of entries) | read from the export: a row carries `address`, `place`, `channel`, `person`, `at` (epoch ms), `from_me` (0/1), `seq`, `text`, `id`, `mentions_me`, `components_public`. `place` is the conversation key — the one place a real address exists — so the conversation's `key` comes from here, not from the numeric `pi_conversations` id; `at` → `at`; `text` → `text` (a row with no `text` writes no entry and is counted); `from_me` → `role` (`assistant` when 1, `user` when 0); the message's record id keeps its pots spelling as the entry's `message_id`; `seq` is pots' global sequence, used only to break ties when two messages share an `at` (the entry's own `seq` is positional, see below); `person` becomes a `person` row (address unique, channel from the row, `name`/`real_name`/`bot` NONE because the log says none of them) and the entry's `sender`, for a message that is not the bot's own — `from_me: 1` keeps `sender` NONE, as 0007 defines it |
 | `pi_conversations` | `conversation` | Every row becomes a `conversation` keyed **`pots:<rid>`** (`rid` is a number; `conversation.key` is required and unique, and the source has no address), counted as synthesized; `kind` keeps its default. `record.parent.conversationId`, when a row names one **and that row is in the export**, becomes `parent` pointing at that row's `pots:<rid>` — never a log conversation, since there is no cross-space id to join on; a parent outside the export is counted lost. **In this export no row names one** (0 of 761 carry `parent`; 760 carry `owner`), so the converter writes 0 parents and the report says so: the rule is implemented, the data has nothing for it to do. `owner_conversation_id` is the owner, not the parent, and is unused |
 | `pi_entries` | **nothing** | `record.model[]` is the model's context — user turns, assistant tool calls, tool results — and there is no id or address field on it. Counted over the export (`scripts/count-pi-joins.py`): **184,540 rows, every one of them a string `record`, every one parsed, 0 unparseable**; 11,174 user turns, of which 5,157 are `[wake]` prompts. 2,111 of those carry a `Place:` line and **2,107 name a conversation the log also has** (4 name one it does not). It is a text header, and it creates no rows: the log is the only source of entries, so these counts are a diagnostic in the report, not a mapping |
 | `pi_tasks` | — | `abort_requested` and `background` are the numeric-flag case; they have no target column today |
@@ -120,9 +120,11 @@ Three separate jobs, in this order:
    project; 5 of the 21 carry an `at`. The reader returns that as it was, edges without a time
    included.
 2. **`about` from `memory.user_id`.** One edge `memory -> person` per memory whose `user_id` is
-   a real person, with the `person` row created on first sight and keyed by its handle plus its
-   address list. A memory whose `user_id` is the bot itself gets no edge, and `agent_id` never
-   produces one: neither is something a fact is about.
+   a real person. The `person` row is the one 0002 keys: by `address`, unique — the sender pass
+   above already writes those for the log's senders, so this job reuses them and creates only the
+   addresses the log never carried. A memory whose `user_id` is the bot itself gets no edge, and
+   `agent_id` never produces one: neither is something a fact is about. **Not written yet**: it
+   waits on the memory conversion.
 3. **`cited` after the runtime tables.** `memory.metadata.logs` holds `gw_message` sequence
    numbers; those only become entry ids once the log is in. So `cited` (`memory -> entry`) is
    built in the same migration, *after* the runtime tables, by resolving each log reference
@@ -219,8 +221,7 @@ fails to parse**.
 
 Two numbers matter beyond the headline: the **3,046 `[wake]` prompts with no `Place:` line** are
 model context that names no conversation at all, and the **4 whose `Place:` line names a
-conversation the log does not have** are the only ones where text and log disagree. Both belong
-in the import report by count, so a change in pots' prompt format shows up as a number rather
+conversation the log does not have** are the only ones where text and log disagree. Both belongin the import report by count, so a change in pots' prompt format shows up as a number rather
 than a quietly smaller history.
 
 The counter needs two passes: the export writes `pi_entries` before `pots_gw_messages`, so a
@@ -256,8 +257,10 @@ import: pots export on tsukuyomi_typetest/pots_import_real
   log messages:                 1000
     with no text (no entry):    5
     unreadable (not converted): 0
-    naming a sender (not converted here): 1000
     entries written:            995
+    entries with a sender:      520
+  persons (senders):            8
+    newly created:              8
   pi_conversations:             761
     unreadable (not converted): 0
     written as pots:<rid>:      761
@@ -271,13 +274,19 @@ import: pots export on tsukuyomi_typetest/pots_import_real
   sweep:import mark:            pots:99435
 ```
 
-Converted: 9 log conversations and their 995 messages with text, 761 `pots:<rid>` conversations,
-21 `pots_about` edges, and the `place` rows those 9 conversations point at. Not converted, and
-why: 5 messages with no
+Converted: 9 log conversations and their 995 messages with text, 520 senders as `person` rows
+(8 distinct addresses), 761 `pots:<rid>` conversations, 21 `pots_about` edges, and the `place` rows
+those 9 conversations point at. Not converted, and why: 5 messages with no
 `text` field at all (`discord:#1032599583668322314`'s 5 messages all lack it, so that conversation
-exists with 0 entries and the report counts them as `with no text`), 1,000 messages naming a
-sender (the `person` table is its own conversion; a `sender` link without it would point at
-nothing), and 1,000 `pi_entries` rows, which are a diagnostic by design.
+exists with 0 entries and the report counts them as `with no text`), 1,000 `pi_entries` rows,
+which are a diagnostic by design.
+
+Why 8 senders and not 9: among the 1,000 messages, 525 are not the bot's and name 9 distinct
+addresses — but one of those addresses (`discord:@1032599762622500937`) appears only on messages
+with no `text`, the five in `discord:#1032599583668322314`. Those rows write no entry, and a
+person is created only where an entry points at it, so that address has no row. Creating one
+anyway would be a `person` nothing refers to. Every one of the 520 user entries has a `sender`
+(database check: `role = "user" AND sender = NONE` is 0).
 
 The check that the archive can be **continued**, not only read: every imported conversation's
 entries were numbered 0..n-1 in time order, so a turn can be appended. On the scratch database,
@@ -297,11 +306,14 @@ makes the run resumable rather than repeatable.
 ## What is not done, and why
 
 - **The converter has its first slice.** `tsukuyomi import` reads a pots export, writes the log
-  into `conversation`/`entry`, writes `pi_conversations` as `pots:<rid>` conversations with their
-  `parent`, and counts `pi_entries` without writing them (`crates/tsukuyomi-store/src/import.rs`).
-  The memory and artifact conversion is not in it yet, and neither is the preserved-data fixture:
-  a real slice of `pots_gw_*` and `pi_*` has been run through it into a scratch database, and the
-  counts are in “The first slice, run” above, but the full cutover is cappy's to call.
+  into `conversation`/`entry` (with a `person` and a `sender` for what people said), writes
+  `pi_conversations` as `pots:<rid>` conversations with their `parent`, copies pots' `about`
+  edges into `pots_about`, and counts `pi_entries` without writing them
+  (`crates/tsukuyomi-store/src/import.rs`). The memory and artifact conversion is not in it yet,
+  the `about`/`cited` edges that need them are not either, and neither is the preserved-data
+  fixture: a real slice of `pots_gw_*`, `pi_*` and `about` has been run through it into a scratch
+  database, and the counts are in “The first slice, run” above, but the full cutover is cappy's to
+  call.
 - **The `pi_entries` restore ran; the rest has not.** The export is on this host
   (`/home/kaguya/tsukuyomi-migration-backup/kaguya-20261211T182700Z.surql.gz`, 654 MB, gzip
   verified, `OPTION IMPORT` dump). Its `pi_entries` rows were imported into

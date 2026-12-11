@@ -57,8 +57,10 @@ fn print(report: &Report, dry_run: bool, namespace: &str, database: &str) {
     println!("  log messages:                 {}", report.messages);
     println!("    with no text (no entry):    {}", report.messages_empty);
     println!("    unreadable (not converted): {}", report.messages_unreadable);
-    println!("    naming a sender (not converted here): {}", report.messages_with_person);
     println!("    entries written:            {}", report.entries);
+    println!("    entries with a sender:      {}", report.entries_with_a_sender);
+    println!("  persons (senders):            {}", report.persons);
+    println!("    newly created:              {}", report.persons_new);
     println!("  pi_conversations:             {}", report.pi_conversations);
     println!("    unreadable (not converted): {}", report.pi_conversations_unreadable);
     println!("    written as pots:<rid>:      {}", report.pi_conversations_written);

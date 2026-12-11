@@ -29,7 +29,7 @@ fn address(database: &str) -> Option<SurrealConfig> {
 
 /// A slice shaped like the real export, down to the two quote styles and a backticked id.
 const SLICE: &str = r#"-- TABLE DATA: pots_gw_messages
-INSERT [ { id: pots_gw_messages:`a2a:one/1`, at: 1796810687495, channel: 'a2a', from_me: 0, place: 'a2a:one', seq: 11152, text: "first thing said" }, { id: pots_gw_messages:`a2a:one/2`, at: 1796810688495, channel: 'a2a', from_me: 1, place: 'a2a:one', seq: 11153, text: "the answer, with don't in it" }, { id: pots_gw_messages:`a2a:two/3`, at: 1796810689495, channel: 'a2a', from_me: 0, place: 'a2a:two', seq: 11154, text: "" } ]
+INSERT [ { id: pots_gw_messages:`a2a:one/1`, at: 1796810687495, channel: 'a2a', from_me: 0, person: 'a2a:@alice', place: 'a2a:one', seq: 11152, text: "first thing said" }, { id: pots_gw_messages:`a2a:one/2`, at: 1796810688495, channel: 'a2a', from_me: 1, person: 'a2a:@bot', place: 'a2a:one', seq: 11153, text: "the answer, with don't in it" }, { id: pots_gw_messages:`a2a:one/3`, at: 1796810688995, channel: 'a2a', from_me: 0, person: 'a2a:@alice', place: 'a2a:one', seq: 11155, text: "a follow-up" }, { id: pots_gw_messages:`a2a:two/4`, at: 1796810689495, channel: 'a2a', from_me: 0, person: 'a2a:@bob', place: 'a2a:two', seq: 11156, text: "hello from bob" }, { id: pots_gw_messages:`a2a:two/5`, at: 1796810689995, channel: 'a2a', from_me: 0, person: 'a2a:@bob', place: 'a2a:two', seq: 11157, text: "" } ]
 -- TABLE DATA: pi_conversations
 INSERT [ { id: pi_conversations:00a, owner_conversation_id: 1, owner_task_id: 9, record: '{"id":11,"owner":{"conversationId":1}}', rid: 11 }, { id: pi_conversations:00b, record: '{"id":12,"parent":{"conversationId":11}}', rid: 12 } ]
 -- TABLE DATA: about
@@ -73,9 +73,14 @@ async fn a_slice_of_the_export_becomes_conversations_and_entries_that_read_back(
     // Two places, two pi_conversations, and the message with no text writes no entry.
     assert_eq!(report.conversations, 2, "{report:?}");
     assert_eq!(report.conversations_written, 2, "{report:?}");
-    assert_eq!(report.messages, 3, "{report:?}");
-    assert_eq!(report.entries, 2, "{report:?}");
+    assert_eq!(report.messages, 5, "{report:?}");
+    assert_eq!(report.entries, 4, "{report:?}");
     assert_eq!(report.messages_empty, 1, "{report:?}");
+    // Two senders (alice, bob), each written once even though alice wrote two messages; the
+    // bot's own turn names a person and must not become one.
+    assert_eq!(report.persons, 2, "{report:?}");
+    assert_eq!(report.persons_new, 2, "{report:?}");
+    assert_eq!(report.entries_with_a_sender, 3, "{report:?}");
     assert_eq!(report.pi_conversations, 2, "{report:?}");
     assert_eq!(report.pi_conversations_written, 2, "{report:?}");
     assert_eq!(report.parented, 1, "{report:?}");
@@ -104,12 +109,70 @@ async fn a_slice_of_the_export_becomes_conversations_and_entries_that_read_back(
     assert!(edges[0].at.is_some(), "{edges:?}");
     assert_eq!(edges[1].at, None, "{edges:?}");
     assert_eq!(edges[2].at, None, "{edges:?}");
+    // The senders: one `person` per address, linked from the entry. Read back from the database
+    // rather than trusted from the report.
+    let people = store
+        .client()
+        .query("SELECT address, channel, name, real_name, bot FROM person ORDER BY address;")
+        .await
+        .expect("the people")
+        .take::<Vec<serde_json::Value>>(0)
+        .expect("rows");
+    assert_eq!(people.len(), 2, "{people:?}");
+    assert_eq!(people[0]["address"], "a2a:@alice", "{people:?}");
+    assert_eq!(people[1]["address"], "a2a:@bob", "{people:?}");
+    assert_eq!(people[0]["channel"], "a2a", "{people:?}");
+    // The log says nothing about a display name or whether a sender is a bot; NONE is the
+    // honest value, and it must not quietly become a guess.
+    assert!(people[0]["name"].is_null() && people[0]["bot"].is_null(), "{people:?}");
+
+    let linked = store
+        .client()
+        .query(
+            "SELECT conversation.key AS conversation, role, sender.address AS sender FROM entry \
+             ORDER BY conversation.key, seq;",
+        )
+        .await
+        .expect("the entries")
+        .take::<Vec<serde_json::Value>>(0)
+        .expect("rows");
+    let senders: Vec<(String, String, Option<String>)> = linked
+        .iter()
+        .map(|row| {
+            (
+                row["conversation"].as_str().unwrap_or_default().to_string(),
+                row["role"].as_str().unwrap_or_default().to_string(),
+                row["sender"].as_str().map(str::to_string),
+            )
+        })
+        .collect();
+    // Compared as a multiset: `seq` is positional per conversation, and the server's row order for
+    // a link-plus-scalar projection is not something this test should depend on.
+    let mut got = senders;
+    got.sort();
+    let mut want = vec![
+        ("a2a:one".to_string(), "user".to_string(), Some("a2a:@alice".to_string())),
+        ("a2a:one".to_string(), "assistant".to_string(), None),
+        ("a2a:one".to_string(), "user".to_string(), Some("a2a:@alice".to_string())),
+        ("a2a:two".to_string(), "user".to_string(), Some("a2a:@bob".to_string())),
+    ];
+    want.sort();
+    assert_eq!(got, want, "{linked:?}");
+
     // The read-back goes through the same reader a sweep uses: a conversation whose history
     // came from pots is history this runtime can see.
     let sweep = Sweep::new(SurrealRunStore::new(config.clone()));
     let said = sweep.since(None, 10).await.expect("the transcript");
     let texts: Vec<&str> = said.iter().map(|line| line.text.as_str()).collect();
-    assert_eq!(texts, vec!["first thing said", "the answer, with don't in it"]);
+    assert_eq!(
+        texts,
+        vec![
+            "first thing said",
+            "the answer, with don't in it",
+            "a follow-up",
+            "hello from bob"
+        ]
+    );
     assert_eq!(said[0].conversation, "a2a:one");
     assert_eq!(said[1].role, "assistant", "from_me 1 is the bot's own turn");
 
@@ -121,14 +184,14 @@ async fn a_slice_of_the_export_becomes_conversations_and_entries_that_read_back(
         typed::connect(&config).await.expect("a connection"),
     );
     let stored = runs.load("a2a:one").await.expect("the imported history");
-    assert_eq!(stored.messages.len(), 2, "the two messages the log wrote");
+    assert_eq!(stored.messages.len(), 3, "the three messages the log wrote");
     let mut continued = stored.messages.clone();
     continued.push(rig_core::completion::Message::assistant("a third thing"));
     runs.save("a2a:one", tsukuyomi_core::TurnState::finished(&continued))
         .await
         .expect("appending a turn to an imported conversation");
     let reloaded = runs.load("a2a:one").await.expect("the continued history");
-    assert_eq!(reloaded.messages.len(), 3, "the appended turn is in the transcript");
+    assert_eq!(reloaded.messages.len(), 4, "the appended turn is in the transcript");
 
     // The parent the second row names is a link now, not a number in a report.
     let child = store
@@ -158,6 +221,16 @@ async fn a_slice_of_the_export_becomes_conversations_and_entries_that_read_back(
     // still three, not six.
     assert_eq!(again.journal_edges_written, 3, "{again:?}");
     assert_eq!(kept.journal_edge_count().await.expect("the edge count"), 3);
+    // And the senders are looked up, not appended: no new `person` row, one per address.
+    assert_eq!(again.persons_new, 0, "{again:?}");
+    let still_people = store
+        .client()
+        .query("SELECT count() AS people FROM person GROUP ALL;")
+        .await
+        .expect("the people")
+        .take::<Vec<serde_json::Value>>(0)
+        .expect("a count");
+    assert_eq!(still_people[0]["people"], 2, "{still_people:?}");
 
     let count = store
         .client()
@@ -169,7 +242,7 @@ async fn a_slice_of_the_export_becomes_conversations_and_entries_that_read_back(
     // Three: the two the log wrote, plus the turn the save appended over them. The second import
     // adds none of its own.
     assert_eq!(count[0]["count"], before[0]["count"], "the second run added nothing");
-    assert_eq!(count[0]["count"], 3, "two imported and one appended");
+    assert_eq!(count[0]["count"], 5, "four imported and one appended");
 }
 
 #[tokio::test]
