@@ -296,6 +296,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "arraydeque"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7d902e3d592a523def97af8f317b08ce16b7ab854c1985a0c671e6f15cebc236"
+
+[[package]]
 name = "arrayvec"
 version = "0.7.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4964,6 +4970,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "saphyr-parser"
+version = "0.3.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c98d2738e44a25e6ba2e6d83d91805648df204768abc96f4f1278cb3d5c90bbe"
+dependencies = [
+ "arraydeque",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "schannel"
 version = "0.1.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6355,6 +6371,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "tera"
+version = "2.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "61e0cadeeb54426080b4c5395d59769ce8293f542cc25511c167c742b2175809"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "thin-vec"
 version = "0.2.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6903,6 +6928,7 @@ dependencies = [
  "surrealdb",
  "surrealkit",
  "tempfile",
+ "tera",
  "thiserror 2.0.21",
  "tokio",
  "toml 1.2.3+spec-1.1.0",
@@ -6912,6 +6938,7 @@ dependencies = [
  "tsukuyomi-core",
  "tsukuyomi-store",
  "tsukuyomi-toolhost",
+ "turul-agent-skills",
  "twilight-gateway",
  "twilight-http",
  "twilight-model",
@@ -7028,6 +7055,18 @@ dependencies = [
  "sha1",
  "thiserror 2.0.21",
  "url",
+]
+
+[[package]]
+name = "turul-agent-skills"
+version = "0.1.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f7f977e3e1f60f844f9358fbebea7694de5294a3637c1f34bb89314a98dc48fa"
+dependencies = [
+ "saphyr-parser",
+ "thiserror 2.0.21",
+ "unicode-normalization",
+ "unicode-properties",
 ]
 
 [[package]]

@@ -1,0 +1,335 @@
+//! The system prompt: who the bot is, how its words reach people, and which skills it has.
+//!
+//! Minimal on purpose (docs/prompt.md). It is the cached prefix of every request, so it holds
+//! only what stays the same for a conversation, and it says only what no single tool can say
+//! for itself. The rest is in skills, which the model reads when the work calls for them.
+//!
+//! Code gathers the facts (the bot's name, its `AGENTS.md`, the skill catalog) and a Tera
+//! template decides how they are said. The template is compiled in (`prompt.md.tera`); a bot
+//! folder may hold its own `prompt.md.tera` instead. A section appears only when its fact
+//! does, so the prompt never points at something the bot does not have.
+//!
+//! The bot folder is the bot's own, like pots' `~/.pots/bots/<id>/`:
+//!
+//! ```text
+//! <folder>/AGENTS.md         the persona, read again for every turn
+//! <folder>/skills/<name>/    the bot's skills, found again for every turn
+//! <folder>/prompt.md.tera    the template, when the built-in one will not do
+//! ```
+//!
+//! Nothing is searched for upward from the working directory: the `AGENTS.md` there is the
+//! repository's rules for coding agents, not the bot's persona.
+//!
+//! A run already in flight keeps the prompt it was checkpointed with; the prompt built here is
+//! the one a new run starts from.
+
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+use tera::{Context, Tera};
+use turul_agent_skills::{Scope, ScopeKind, discover, to_prompt};
+
+/// The template every bot has unless its folder holds another.
+const BUILT_IN: &str = include_str!("prompt.md.tera");
+
+/// What a bot folder's own template is called.
+pub const TEMPLATE: &str = "prompt.md.tera";
+
+/// Builds the system prompt.
+#[derive(Debug)]
+pub struct Prompt {
+    /// What the bot is called, `[agent].name`.
+    name: Option<String>,
+    folder: Option<PathBuf>,
+    /// Where skills are found after the bot folder's own, in order.
+    scopes: Vec<Scope>,
+    tera: Tera,
+    /// The last `AGENTS.md` that could be read, so a file caught mid-save costs a warning
+    /// rather than the bot's whole persona.
+    last: Mutex<Option<String>>,
+}
+
+impl Prompt {
+    /// The prompt for the bot called `name`, whose folder is `folder`, with skills also found
+    /// in `scopes`. A folder that is not there, a template that does not parse and a template
+    /// that does not render are said now, at start, rather than on the first turn.
+    pub fn new(
+        name: Option<String>,
+        folder: Option<PathBuf>,
+        scopes: Vec<Scope>,
+    ) -> Result<Self, PromptError> {
+        let template = match &folder {
+            Some(folder) if !folder.is_dir() => return Err(PromptError::Folder(folder.clone())),
+            Some(folder) => {
+                let path = folder.join(TEMPLATE);
+                match std::fs::read_to_string(&path) {
+                    Ok(text) => text,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        BUILT_IN.to_string()
+                    }
+                    Err(error) => return Err(PromptError::Read { path, error }),
+                }
+            }
+            None => BUILT_IN.to_string(),
+        };
+        let mut tera = Tera::default();
+        tera.autoescape_on(Vec::<&str>::new());
+        tera.add_raw_template(TEMPLATE, &template)?;
+        let prompt = Self {
+            name,
+            folder,
+            scopes,
+            tera,
+            last: Mutex::new(None),
+        };
+        prompt.build(Some("discord"), true)?;
+        Ok(prompt)
+    }
+
+    /// The system prompt for a conversation on `platform` (the namespace of its context id:
+    /// `discord`, `a2a`, …), as it stands now: the persona and the skills as they are on disk.
+    pub fn system(&self, platform: Option<&str>) -> Result<String, PromptError> {
+        self.build(platform, false)
+    }
+
+    /// `loud` says each skill that was left out, and why: at start that is worth a warning,
+    /// on every turn it would be noise.
+    fn build(&self, platform: Option<&str>, loud: bool) -> Result<String, PromptError> {
+        let mut context = Context::new();
+        context.insert("name", &self.name);
+        context.insert("platform", &platform);
+        context.insert("persona", &self.persona());
+        context.insert("skills", &self.skills(loud));
+        Ok(self.tera.render(TEMPLATE, &context)?.trim().to_string())
+    }
+
+    fn persona(&self) -> Option<String> {
+        let path = self.folder.as_ref()?.join("AGENTS.md");
+        let mut last = self
+            .last
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                *last = Some(text.clone());
+                text
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                *last = None;
+                return None;
+            }
+            Err(error) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    %error,
+                    "AGENTS.md cannot be read; using the last copy that could"
+                );
+                last.clone()?
+            }
+        };
+        let text = text.trim();
+        (!text.is_empty()).then(|| text.to_string())
+    }
+
+    fn skills(&self, loud: bool) -> Option<String> {
+        let own = self.folder.iter().map(|folder| Scope {
+            kind: ScopeKind::Project,
+            root: folder.join("skills"),
+        });
+        let scopes: Vec<Scope> = own.chain(self.scopes.iter().cloned()).collect();
+        let found = discover(&scopes);
+        for diagnostic in &found.diagnostics {
+            let path = diagnostic.path.display();
+            let error = &diagnostic.error;
+            if loud {
+                tracing::warn!(%path, %error, "a skill is left out");
+            } else {
+                tracing::debug!(%path, %error, "a skill is left out");
+            }
+        }
+        to_prompt(&found.skills)
+    }
+}
+
+/// The skills a person keeps for every agent they run: `~/.agents/skills`. Not
+/// `~/.claude/skills`, which is one coding tool's own.
+pub fn user_scopes() -> Vec<Scope> {
+    std::env::home_dir()
+        .map(|home| Scope {
+            kind: ScopeKind::User,
+            root: home.join(".agents").join("skills"),
+        })
+        .into_iter()
+        .collect()
+}
+
+/// Why the prompt cannot be built.
+#[derive(Debug, thiserror::Error)]
+pub enum PromptError {
+    #[error("the bot folder {} is not a folder", .0.display())]
+    Folder(PathBuf),
+    #[error("reading {}: {error}", path.display())]
+    Read {
+        path: PathBuf,
+        error: std::io::Error,
+    },
+    #[error("the prompt template: {0}")]
+    Template(#[from] tera::Error),
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+
+    fn skill(base: &Path, name: &str, description: &str) {
+        let dir = base.join("skills").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: {description}\n---\n\nThe body.\n"),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn without_a_folder_the_prompt_is_how_the_bot_works() {
+        let system = Prompt::new(None, None, Vec::new())
+            .unwrap()
+            .system(None)
+            .unwrap();
+        assert!(system.starts_with("This is one conversation."), "{system}");
+        assert!(
+            !system.contains("Skills"),
+            "no skills, no skill section: {system}"
+        );
+    }
+
+    #[test]
+    fn the_prompt_names_the_platform_the_conversation_is_on() {
+        let prompt = Prompt::new(None, None, Vec::new()).unwrap();
+        let system = prompt.system(Some("discord")).unwrap();
+        assert!(
+            system.starts_with("This is one conversation, on discord."),
+            "{system}"
+        );
+    }
+
+    #[test]
+    fn the_prompt_opens_with_the_name_and_the_persona() {
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::write(folder.path().join("AGENTS.md"), "\nYou keep the house.\n").unwrap();
+        let prompt = Prompt::new(
+            Some("Kaguya".into()),
+            Some(folder.path().into()),
+            Vec::new(),
+        )
+        .unwrap();
+        let system = prompt.system(None).unwrap();
+        assert!(
+            system
+                .starts_with("You are Kaguya.\n\nYou keep the house.\n\nThis is one conversation"),
+            "{system}"
+        );
+    }
+
+    #[test]
+    fn agents_md_is_read_again_for_every_turn() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("AGENTS.md");
+        std::fs::write(&path, "You are terse.").unwrap();
+        let prompt = Prompt::new(None, Some(folder.path().into()), Vec::new()).unwrap();
+        assert!(
+            prompt
+                .system(None)
+                .unwrap()
+                .starts_with("You are terse.\n\n")
+        );
+
+        std::fs::write(&path, "You are thorough.").unwrap();
+        assert!(
+            prompt
+                .system(None)
+                .unwrap()
+                .starts_with("You are thorough.\n\n")
+        );
+
+        std::fs::remove_file(&path).unwrap();
+        assert!(
+            prompt
+                .system(None)
+                .unwrap()
+                .starts_with("This is one conversation")
+        );
+    }
+
+    #[test]
+    fn skills_are_listed_last_and_found_again_for_every_turn() {
+        let folder = tempfile::tempdir().unwrap();
+        let prompt = Prompt::new(None, Some(folder.path().into()), Vec::new()).unwrap();
+        assert!(!prompt.system(None).unwrap().contains("<available_skills>"));
+
+        skill(folder.path(), "memory", "Your memory and database.");
+        let system = prompt.system(None).unwrap();
+        assert!(system.ends_with("</available_skills>"), "{system}");
+        assert!(system.contains("<name>\nmemory\n</name>"), "{system}");
+        assert!(system.contains("read its SKILL.md"), "{system}");
+    }
+
+    #[test]
+    fn the_bots_own_skill_beats_a_users_of_the_same_name() {
+        let folder = tempfile::tempdir().unwrap();
+        let user = tempfile::tempdir().unwrap();
+        skill(folder.path(), "memory", "Kept by the bot.");
+        skill(user.path(), "memory", "Kept by the user.");
+        skill(user.path(), "notes", "Only the user has this.");
+        let scopes = vec![Scope {
+            kind: ScopeKind::User,
+            root: user.path().join("skills"),
+        }];
+        let system = Prompt::new(None, Some(folder.path().into()), scopes)
+            .unwrap()
+            .system(None)
+            .unwrap();
+        assert!(system.contains("Kept by the bot."), "{system}");
+        assert!(!system.contains("Kept by the user."), "{system}");
+        assert!(system.contains("Only the user has this."), "{system}");
+    }
+
+    #[test]
+    fn a_folder_may_bring_its_own_template() {
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::write(folder.path().join("AGENTS.md"), "Be kind.").unwrap();
+        std::fs::write(
+            folder.path().join(TEMPLATE),
+            "{{ name }} says: {{ persona }}{% if skills %} (has skills){% endif %}",
+        )
+        .unwrap();
+        let system = Prompt::new(
+            Some("Kaguya".into()),
+            Some(folder.path().into()),
+            Vec::new(),
+        )
+        .unwrap()
+        .system(None)
+        .unwrap();
+        assert_eq!(system, "Kaguya says: Be kind.");
+    }
+
+    #[test]
+    fn a_broken_template_or_a_missing_folder_is_refused_at_start() {
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::write(folder.path().join(TEMPLATE), "{% if name %}unclosed").unwrap();
+        assert!(matches!(
+            Prompt::new(None, Some(folder.path().into()), Vec::new()),
+            Err(PromptError::Template(_))
+        ));
+
+        let missing = folder.path().join("nowhere");
+        assert!(matches!(
+            Prompt::new(None, Some(missing), Vec::new()),
+            Err(PromptError::Folder(_))
+        ));
+    }
+}

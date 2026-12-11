@@ -1,8 +1,8 @@
 # The system prompt
 
-Status: design. Today the whole prompt is `DEFAULT_PREAMBLE`, two sentences in
-`crates/tsukuyomi/src/config.rs`, or whatever `[agent].preamble` replaces it with.
-Nothing loads skills.
+Status: the builder runs (`crates/tsukuyomi/src/prompt.rs`, its template
+`prompt.md.tera`); skills are discovered and listed. tsukuyomi ships no skills
+yet, and memory has no line because there is no recall to point at.
 
 pots' prompt (`src/bot/prompt.ts`, 738 lines) is the reference for *what* a bot
 has to know, not for where it lives. pots says all of it up front, in every
@@ -44,11 +44,14 @@ Passed over: `agent-skills` (parse and validate, no discovery or catalog),
 
 **Where they are found**, in order, the first `name` winning:
 
-1. the bot's own `skills/` folder (a bot may write skills for itself);
-2. `.agents/skills/` in the working directory and every folder above it;
-3. `~/.agents/skills/`;
-4. the skills tsukuyomi ships, compiled in and written out to a cache folder so
-   `read` can open them.
+1. the bot folder's `skills/` (a bot may write skills for itself);
+2. `~/.agents/skills/`, the skills its person keeps for every agent (not
+   `~/.claude/skills`, which is one coding tool's own);
+3. later, the skills tsukuyomi ships, compiled in and written out to a cache
+   folder so `read` can open them.
+
+Nothing is searched for upward from the working directory: tsukuyomi runs in a
+checkout whose `AGENTS.md` and skills are for the coding agents working on it.
 
 **What the prompt carries** is the list, not the skills:
 
@@ -75,38 +78,62 @@ shows from the next turn on.
   text it will want to find again, the conversation tables as a record to read
   and never rewrite.
 * `children`: when to hand work to a child, briefs, waiting, stopping.
-* `discord`: what Discord adds beyond `send`/`react`/`call` (components,
-  threads, limits). One skill per platform, offered only when that platform is
-  connected.
+* `discord`: what Discord adds beyond `send`/`react`/`call`: components
+  (buttons, selects, modals, the layout components) built with `call`, threads,
+  limits. One skill per platform, offered only in that platform's
+  conversations. Components need the gateway's interactions delivered back to
+  the bot first; until they are, the skill would point at half a mechanism.
 * `skills`: how to write a skill, so the bot can keep what it learned how to do.
 
 ## The system prompt
 
-Sections appear only when their capability does: no memory line without a
-store, no skill list without skills. A prompt must never point at a mechanism
-the bot does not have.
+A Tera template over a few facts. Code gathers the facts; the template decides
+how they are said, and a section appears only when its fact does. A prompt must
+never point at a mechanism the bot does not have.
+
+| fact | from |
+|---|---|
+| `name` | `[agent].name` |
+| `persona` | the bot folder's `AGENTS.md`, trimmed, read again for every turn |
+| `platform` | the namespace of the conversation's context id: `discord`, `a2a`, … |
+| `skills` | the `<available_skills>` catalog, found again for every turn |
+
+The built-in template (`prompt.md.tera`), about 80 words before the skill list:
 
 ```markdown
-You are {name}. {persona}
+You are {name}.
 
-You are a coworker in the places you were invited to. You are woken when someone
-addresses you, when something is yours, or when a wake you set comes due. You
-decide whether to speak, where and when; saying nothing is often right.
+{persona}
 
-{chat}   Only tool calls reach people: send speaks, react reacts, call does the
-         rest. A person waiting on you sees nothing until you send.
-{stream} What you write is the answer the caller receives.
+This is one conversation, on {platform}. Each message in it comes headed with
+its address and who sent it.
 
-Your memory is searchable, and each wake carries a card of what it holds about
-the conversation. Recall before you guess.
+What you write at the end of a turn is your reply here. Ending with nothing says
+nothing, which is often right. To speak anywhere else, use your tools.
+Addresses are opaque: copy them from what you were given, never build one.
 
-Skills tell you how to do things here. Read one with `read` when the work calls
-for it.
-{available_skills}
+Skills tell you how to do things here. When the work calls for one, read its
+SKILL.md with `read` before you start.
+
+{skills}
 ```
 
-About 120 words before the skill list. `{persona}` is `[agent].preamble`, or a
-persona file, and no longer replaces the whole prompt.
+A bot folder may hold its own `prompt.md.tera` over the same facts. It is
+compiled and rendered once at start, so a template error stops the bot there
+rather than on a turn.
+
+**The bot folder** is the bot's own, like pots' `~/.pots/bots/<id>/`:
+`[agent].folder` (relative to the config file) holding `AGENTS.md`, `skills/`
+and the optional template. Without one, the prompt is the core sections only.
+
+**One conversation per run.** Unlike pots' one loop over every place, the hub
+runs a task per context, so the model sees one conversation on one platform.
+The prompt says which platform; what that platform adds is its skill's to say.
+
+**Every surface replies with the turn's final text** today (Discord, the
+terminal, A2A, `/v1`), and an empty one is not sent, so one reply rule holds. A
+surface where only tool calls reach people would need its own line, keyed on
+`platform`.
 
 **Stable text in the prompt, changing text in the wake.** The prompt is the
 cached prefix of every request, so it holds only what stays the same for a
@@ -114,10 +141,12 @@ conversation. The card, the time, the place, who is here, the new events and
 the context use go in the wake message. The skill list changes rarely, so it
 goes last in the prompt, where a change invalidates the least of the cache.
 
-**Per surface, not per bot.** The reply line differs between chat (Discord,
-terminal, Delta) and stream (A2A, `/v1`), so the prompt is built per
-conversation kind. `agent.rs` today has one `RunSpec` for every conversation;
-that is what changes.
+**A run keeps its prompt.** The prompt is built for every turn but used only
+when a new run starts; a run resumed from its checkpoint keeps the one it was
+saved with.
+
+Planned, each with the mechanism it points at: a memory line ("your memory is
+searchable, and each wake carries a card") once `recall` and the card exist.
 
 ## Tools count too
 

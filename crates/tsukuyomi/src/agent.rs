@@ -24,6 +24,7 @@ use tsukuyomi_core::{
 };
 
 use crate::channels::{Arrival, ContextId, TurnError, Turns, Watchers};
+use crate::prompt::Prompt;
 
 /// A bot: the three parts a run needs.
 pub struct Agent {
@@ -32,6 +33,9 @@ pub struct Agent {
     store: Arc<dyn RunStore>,
     /// The run's shape — preamble, turn cap — the same for every conversation.
     spec: RunSpec,
+    /// The system prompt, built for every turn so an edit to `AGENTS.md` or a skill is the next
+    /// turn's. `None` keeps the spec's own preamble.
+    prompt: Option<Prompt>,
     /// How much room the model has, when the profile says. `None` sends the conversation as
     /// it stands.
     budget: Option<ContextBudget>,
@@ -53,9 +57,16 @@ impl Agent {
             host,
             store,
             spec,
+            prompt: None,
             budget: None,
             tools,
         })
+    }
+
+    /// The same bot, its system prompt built by `prompt` for every turn.
+    pub fn with_prompt(mut self, prompt: Prompt) -> Self {
+        self.prompt = Some(prompt);
+        self
     }
 
     /// The same bot on a model with `budget` of room, so its conversations are compacted to
@@ -97,7 +108,17 @@ impl Turns for Agent {
         arrivals: &[Arrival],
         watchers: &Watchers,
     ) -> Result<String, TurnError> {
-        let config = RunConfig::new(self.spec.clone()).with_tools(&self.tools)?;
+        let mut spec = self.spec.clone();
+        if let Some(prompt) = &self.prompt {
+            // A run already in flight keeps the prompt it was checkpointed with; this is the
+            // one a new run starts from.
+            let platform = context
+                .as_str()
+                .split_once(':')
+                .map(|(namespace, _)| namespace);
+            spec.preamble = Some(prompt.system(platform)?);
+        }
+        let config = RunConfig::new(spec).with_tools(&self.tools)?;
         let config = match self.budget {
             Some(budget) => config.with_budget(budget),
             None => config,

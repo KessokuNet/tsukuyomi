@@ -155,7 +155,7 @@ And one working rule, in `AGENTS.md`: one cargo job at a time, through pueue.
 | Resumption across a process restart | `tests/resume.rs`: two processes, one tool call | Runs |
 | Model provider | rig's client per `api_type`: `openai_chat`, `anthropic_messages` | Runs: complete replies, and rig's stream when a turn is watched |
 | Streaming | `Model::stream` (text, reasoning, tool-argument fragments, the call written whole) → driver `Fragment`s → `Hub::watch` → A2A `message/stream` and `/v1` SSE | Runs on A2A and `/v1`; the terminal and Discord do not render deltas (decision 5); no abort mid-stream |
-| Bot definition: persona, responsibilities, skills | a preamble string; two sentences by default | Partial |
+| Bot definition: persona, responsibilities, skills | `prompt.rs`: a Tera template (built in, or the bot folder's `prompt.md.tera`) over the name, the folder's `AGENTS.md`, the conversation's platform and the `<available_skills>` catalog from `turul-agent-skills` (the folder's `skills/`, then `~/.agents/skills`), rebuilt for every new run | Runs; no shipped skills yet, so a bot without a folder has no skill list |
 | Compaction when the context is full | soft: the oldest tool results are replaced | Runs |
 | Summary compaction, "turning the page" | none | Absent |
 

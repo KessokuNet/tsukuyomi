@@ -63,14 +63,13 @@ pub async fn run(config: &Config) -> Result<()> {
     );
     let store = Arc::new(SurrealRunStore::new(address));
     let platforms = platforms(config, Arc::clone(&store)).await?;
-    let spec = RunSpec {
-        preamble: Some(config.preamble()),
-        ..RunSpec::default()
-    };
+    let prompt = config.prompt()?;
+    let spec = RunSpec::default();
     let tools = Arc::new(Actions::new(&platforms, tools(config).await?));
     let mut agent = Agent::new(model(config)?, tools, Arc::new(runs), spec)
         .await
-        .map_err(|error| eyre!("the agent cannot start: {error}"))?;
+        .map_err(|error| eyre!("the agent cannot start: {error}"))?
+        .with_prompt(prompt);
     if let Some(budget) = budget(config)? {
         agent = agent.with_budget(budget);
     }

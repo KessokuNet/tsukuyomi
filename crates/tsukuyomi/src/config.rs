@@ -24,6 +24,8 @@ use serde::Deserialize;
 use stable_eyre::eyre::{Context, Result, bail};
 use tsukuyomi_store::{Auth, DEFAULT_URL, SurrealConfig};
 
+use crate::prompt::{Prompt, user_scopes};
+
 /// The file, when `TSUKUYOMI_CONFIG` does not name another.
 pub const FILE: &str = "tsukuyomi.toml";
 
@@ -35,10 +37,6 @@ pub const DEFAULT_DATABASE: &str = "kaguya";
 pub const DEFAULT_BUS: &str = "nats://127.0.0.1:4222";
 /// The profile used when `[agent].profile` does not name one.
 pub const DEFAULT_PROFILE: &str = "main";
-
-/// What the bot is told before a conversation starts, when the file does not say.
-pub const DEFAULT_PREAMBLE: &str = "You are a bot that lives in chat channels. Answer what is asked, say what you did, and \
-     stay brief.";
 
 /// Everything that is not a secret.
 #[derive(Debug, Default, Deserialize)]
@@ -64,6 +62,9 @@ pub struct Config {
     /// Where the tools are served.
     #[serde(default)]
     tools: Tools,
+    /// The folder the file was read from: what a relative path in it is relative to.
+    #[serde(skip)]
+    home: Option<PathBuf>,
 }
 
 /// `[tools]`: the socket of the `tsukuyomi-toolserver` that runs the agent's tools.
@@ -146,7 +147,11 @@ struct Store {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Agent {
-    preamble: Option<String>,
+    /// What the bot is called, as the prompt's first line says it.
+    name: Option<String>,
+    /// The bot's own folder: its `AGENTS.md`, its `skills/` and, if it wants one, its own
+    /// `prompt.md.tera` (`prompt.rs`). A relative path is relative to this file's folder.
+    folder: Option<PathBuf>,
     /// Which entry of `[profiles]` this bot runs on.
     profile: Option<String>,
 }
@@ -268,7 +273,10 @@ impl Config {
     pub fn from_file(path: &Path) -> Result<Self> {
         let text =
             std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-        toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+        let mut config: Self =
+            toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+        config.home = path.parent().map(Path::to_path_buf);
+        Ok(config)
     }
 
     /// The store's address, resolved: environment, then file, then default.
@@ -305,12 +313,15 @@ impl Config {
         })
     }
 
-    /// What every conversation's prompt opens with.
-    pub fn preamble(&self) -> String {
-        self.agent
-            .preamble
-            .clone()
-            .unwrap_or_else(|| DEFAULT_PREAMBLE.to_string())
+    /// What builds the system prompt: the bot's name, its folder and the skills its person
+    /// keeps in `~/.agents/skills`. A folder that is not there, or a template in it that does
+    /// not render, is an error now rather than on the first turn.
+    pub fn prompt(&self) -> Result<Prompt> {
+        let folder = self.agent.folder.as_ref().map(|folder| match &self.home {
+            Some(home) if folder.is_relative() => home.join(folder),
+            _ => folder.clone(),
+        });
+        Ok(Prompt::new(self.agent.name.clone(), folder, user_scopes())?)
     }
 
     /// The profile this bot runs on, with the provider it names.
