@@ -112,11 +112,7 @@ impl Turns for Agent {
         if let Some(prompt) = &self.prompt {
             // A run already in flight keeps the prompt it was checkpointed with; this is the
             // one a new run starts from.
-            let platform = context
-                .as_str()
-                .split_once(':')
-                .map(|(namespace, _)| namespace);
-            spec.preamble = Some(prompt.system(platform)?);
+            spec.preamble = Some(prompt.conversation(context.as_str())?);
         }
         let config = RunConfig::new(spec).with_tools(&self.tools)?;
         let config = match self.budget {

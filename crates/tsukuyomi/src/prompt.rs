@@ -89,7 +89,7 @@ impl Prompt {
             memory: false,
             last: Mutex::new(None),
         };
-        prompt.build(Some("discord"), true)?;
+        prompt.build(Some("discord"), Some("discord:#0"), true)?;
         Ok(prompt)
     }
 
@@ -102,15 +102,28 @@ impl Prompt {
     /// The system prompt for a conversation on `platform` (the namespace of its context id:
     /// `discord`, `a2a`, …), as it stands now: the persona and the skills as they are on disk.
     pub fn system(&self, platform: Option<&str>) -> Result<String, PromptError> {
-        self.build(platform, false)
+        self.build(platform, None, false)
+    }
+
+    /// The system prompt for the conversation `here` (its context id, `discord:#123`, which
+    /// is also its address), so the bot knows where its answer goes.
+    pub fn conversation(&self, here: &str) -> Result<String, PromptError> {
+        let platform = here.split_once(':').map(|(namespace, _)| namespace);
+        self.build(platform, Some(here), false)
     }
 
     /// `loud` says each skill that was left out, and why: at start that is worth a warning,
     /// on every turn it would be noise.
-    fn build(&self, platform: Option<&str>, loud: bool) -> Result<String, PromptError> {
+    fn build(
+        &self,
+        platform: Option<&str>,
+        here: Option<&str>,
+        loud: bool,
+    ) -> Result<String, PromptError> {
         let mut context = Context::new();
         context.insert("name", &self.name);
         context.insert("platform", &platform);
+        context.insert("here", &here);
         context.insert("memory", &self.memory);
         context.insert(
             "folder",
@@ -280,6 +293,14 @@ mod tests {
             system.starts_with("This is one conversation, on discord."),
             "{system}"
         );
+        let here = prompt.conversation("discord:#1577759024173023362").unwrap();
+        assert!(
+            here.starts_with(
+                "This is one conversation, on discord, at discord:#1577759024173023362."
+            ),
+            "{here}"
+        );
+        assert!(here.contains("is posted in this conversation"), "{here}");
     }
 
     #[test]
@@ -385,7 +406,10 @@ mod tests {
         assert!(discord.contains("<name>\ndiscord\n</name>"), "{discord}");
         let a2a = prompt.system(Some("a2a")).unwrap();
         assert!(!a2a.contains("<name>\ndiscord\n</name>"), "{a2a}");
-        assert!(a2a.contains("<name>\nmemory\n</name>"), "a skill of no platform is everywhere: {a2a}");
+        assert!(
+            a2a.contains("<name>\nmemory\n</name>"),
+            "a skill of no platform is everywhere: {a2a}"
+        );
     }
 
     #[test]

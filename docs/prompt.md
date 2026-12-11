@@ -101,6 +101,7 @@ never point at a mechanism the bot does not have.
 | `persona` | the bot folder's `AGENTS.md`, trimmed, read again for every turn |
 | `folder` | the bot folder's path, so the bot can change its own files |
 | `platform` | the namespace of the conversation's context id: `discord`, `a2a`, … |
+| `here` | the conversation's context id, which is also its address: `discord:#123`. Without it the bot cannot tell that a `send` to this channel and its answer land in the same place, and says the same thing twice |
 | `skills` | the `<available_skills>` catalog for this platform, found again for every turn |
 
 The built-in template (`prompt.md.tera`), about 100 words before the skill list:
@@ -113,11 +114,11 @@ You are {name}.
 Your folder is {folder}. Its AGENTS.md, above, and its skills/ are yours to
 change.
 
-This is one conversation, on {platform}. Each message in it comes headed with
-its address and who sent it.
+This is one conversation, on {platform}, at {here}. Each message in it comes
+headed with its address and who sent it.
 
-What you write at the end of a turn is your reply here. Ending with nothing says
-nothing, which is often right. To speak anywhere else, use your tools.
+What you write at the end of a turn is posted in this conversation, as a message
+of its own. Ending with nothing says nothing, which is often right. To speak anywhere else, use your tools.
 Addresses are opaque: copy them from what you were given, never build one.
 
 Skills tell you how to do things here. When the work calls for one, read its
