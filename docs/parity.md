@@ -35,7 +35,7 @@ shape; the decisions are below.
 
 ## Decisions taken 2026-12-11
 
-Six, and each one changes what counts as "needed".
+Eight, and each one changes what counts as "needed".
 
 1. **Four surfaces, not eight.** Discord, the terminal, A2A and OpenAI's `/v1`
    are the migration path. Delta already runs and stays. Slack, Telegram, Teams,
@@ -67,6 +67,24 @@ Six, and each one changes what counts as "needed".
    beside the row; the store mints it with `ulid()` when nothing needs it before
    the write. SurrealDB 4.0.2 has no separate `ulid` field type — its `rand::ulid()`
    and `RecordIdKey::ulid()` are this same 26-character string key.
+8. **A send returns a `Message`, or the child's `Task`.** A chat arrival may
+   return nothing — silence is the ordinary case — because a person is not owed an
+   answer. An agent's `message/send` is owed resolution, so it returns `Message`
+   (the turn's answer) or `Task` (the child the turn delegated to, when that
+   delegation is the turn's whole outcome). A turn that starts several children
+   returns a `Message` and leaves them to `tasks/get`. Arriving never creates a
+   task: the message stays in its context's loop, and only the agent's `task` call
+   creates a child. A2A's own type is already this union
+   (`SendMessageResponse::Task | Message`), so nothing needs inventing; `None`
+   exists only on the chat side, where nobody is waiting.
+9. **The ack means what its direction promises.** On the inbox, a message is acked
+   when it is *settled*: the entry is written and the gate has decided, or the
+   turn it woke has finished. Not on receipt — a work-queue ack deletes the
+   message, so acking before the row loses it on a crash. On the outbox, an
+   answer is acked when the platform has *sent* it, which is the only thing that
+   makes "sent" true. A slow turn therefore holds its inbox ack and the stream
+   redelivers it; the written entry and the `messageId` dedupe make that
+   redelivery harmless.
 
 And one working rule, in `AGENTS.md`: one cargo job at a time, through pueue.
 
@@ -217,28 +235,6 @@ what make it kaguya; 9 is what makes it live on a server.
 
 ## Open decisions
 
-* **Is an A2A task asynchronous, or is the call?** In process, the work already
-  is: one tokio task per context, and a platform spawns per message, so nothing
-  waits on another chat. What is synchronous is the call: `message/send` holds
-  the request until the turn is done, and a task cannot exist until a child does.
-  The proposal is a bounded inline wait, then a child-backed task for work that
-  outlives it, with `message/stream` for a long answer somebody is watching. The
-  alternative — a task per send — is the shape `a2a-native.md` rejects.
-* **Does the ack mean "heard", "written" or "settled"?** Three positions, and
-  they are not the same promise. *On receipt* is the fastest and the only one
-  that can lose a message: on a work-queue stream the ack deletes it, so a crash
-  before the row is written drops it. *After the row* is the middle: durable as
-  soon as it is kept, redelivered and deduped by `messageId` if the process dies
-  first, and the turn has not started yet. *After the turn* is what pots does
-  (`src/gateway/settle.ts`): safest against a broker restart, but one slow turn
-  holds its ack, and the stream redelivers what it has not heard about.
-  Decision 3 puts the arrival on the bus first and the row afterwards, which is
-  compatible with all three. The recommendation is *after the row*: it keeps
-  "the store keeps the record, the bus keeps the doorbell" true without holding
-  an ack for minutes, and the only cost is a redelivery the dedupe index absorbs.
-  Your note ("acknowledge it, then commit after the fact") reads as *on receipt*;
-  that one needs the stream to hold the message until a second, committing
-  consumer, or a crash between the two loses it.
 * **Where does the unread cursor live, and when does it advance?** The schema has
   no cursor and `entry.run` is optional. The row that says "this much has been
   read" is the one that decides whether a crash drops or repeats input.

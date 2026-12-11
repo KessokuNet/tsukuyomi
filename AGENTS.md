@@ -16,10 +16,16 @@
    `cargo install pueue`, then `pueued -d`):
 
    ```sh
-   pueue add -- 'cargo test --workspace'
+   env -u TMPDIR pueue add -- 'cargo test --workspace'
    pueue status
    pueue log
    ```
+
+   The `env -u TMPDIR` is not decoration. A job carries the environment it was
+   queued with, and this sandbox gives every command a fresh `$TMPDIR` that is
+   deleted when the command returns; a job holding that path fails in
+   `tempfile::tempdir()` and in sccache's temp file. Without `TMPDIR` both fall
+   back to `/tmp`.
 
    Reading files, `git`, and a single `cargo` command that is the only job
    running are fine without it.

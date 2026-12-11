@@ -133,6 +133,14 @@ open until the work ends and can be cancelled. That asymmetry is the reason sile
 chat and cannot work on the wire — and it is why a task exists at all. Not because a message
 is work, but because a caller is waiting.
 
+When the turn hands the work to a child, the send returns that child's `Task` rather than a
+`Message`: the caller now holds something with an id, a state, a cancel and a final artifact,
+which is more useful than prose saying work has started. A turn that starts several children
+returns a `Message` and leaves them to `tasks/get`, because no one of them is the reply. A
+chat adapter is not a caller in this sense — a person does not hold a task id — so a chat
+turn that delegates says so in its `Message` and learns the result the way it learns anything
+else: a wake when the child ends.
+
 ## The mapping
 
 | A2A | tsukuyomi |
@@ -141,6 +149,7 @@ is work, but because a caller is waiting.
 | message | an `entry` in that conversation, with its platform `messageId` and caller |
 | message/send | one turn: the unread delta, deduped by `messageId` |
 | a `Message` reply | the turn's answer, rendered into the `Conv` by the adapter |
+| a `Task` reply | the child the turn delegated to, when that delegation is the turn's whole outcome |
 | taskId | a `child` row |
 | task status | `child.state` → `submitted`, `working`, `completed`, `failed`, `canceled` |
 | task history | the child's brief and its conversation's entries |

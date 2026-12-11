@@ -180,9 +180,10 @@ the permanent dedupe index and the record — not for the payload.
 
 The pots gateway already runs this shape on this host: one durable pull consumer per bot on
 the `WAKE` stream. Its ack is later than the row: it waits until the turn the event was folded
-into has settled, or until the judge declined it (`src/gateway/settle.ts`). The ordered question
-this repository still owes an answer to — ack on receipt, after the row, or after the turn —
-is in [parity.md](parity.md), "Open decisions". Keep JetStream's id dedupe (`Nats-Msg-Id`, a
+into has settled, or until the judge declined it (`src/gateway/settle.ts`). The order is decided
+for this repository too: on the inbox the ack means settled — the entry written and the gate
+decided, or the turn finished — and on the outbox it means sent ([parity.md](parity.md),
+decision 9). Keep JetStream's id dedupe (`Nats-Msg-Id`, a
 120-second window on this stream) out of the place where permanent message dedupe belongs:
 the database.
 
