@@ -57,8 +57,8 @@ Per table:
 | `pots_bot_routines` | `routine` | `name`→`name`, `every_ms`→`every_ms`, `cron`→`cron`, `note`→`note`, `timeout_ms`→`timeout_ms`, `created_at`→`created_at`, `next_at`→`next_at`, `failing` (0/1)→bool, `run`/`child`→ no column: reported |
 | `pots_bot_routine_runs` | `routine_run` | `id`→id, `routine`→link, `started_at`/`ended_at`→datetimes, `result`→`result`, `exit_code`→`exit_code`, `output`→`output` |
 | `pots_gw_messages`/`events` | `entry` and `conversation` (the only source of entries) | read from the export: a row carries `address`, `place`, `channel`, `person`, `at` (epoch ms), `from_me` (0/1), `id`, `mentions_me`, `components_public`. `place` is the conversation key — the one place a real address exists — so the conversation's `key` should come from here, not from the numeric `pi_conversations` id; `at` → datetime; `from_me` → `role` (`assistant` when 1, `user` when 0); the message `id` keeps its pots string as the entry's `message_id` so redelivery still dedupes |
-| `pi_conversations` | `conversation` | `rid` (number) → the record id's key; `kind` keeps its default. **No `key` exists in the source**, so it is synthesized as `pots:<rid>` and counted. `record.parent.conversationId` is a *number in pi-durable's id space* (`record` is `{"id":…,"owner":{"conversationId":…,"taskId":…}}`), so it reaches `parent` (`option<record<conversation>>`) only through the `rid → conversation` map built by this same import: an edge is written when the parent's conversation is in the export, and counted as **lost** when it is not. `owner_conversation_id` is the owner, not the parent, and is not used. `parent_at` has no column and is reported as lost |
-| `pi_entries` | **not `entry`**; a wake prompt may *name* its conversation | `record.model[]` is the model's context: user turns, assistant tool calls, tool results. There is no id or address **field**. Measured over the export's 75,655 entry records (24 unparseable): 4,417 user turns, of which 2,272 are `[wake]` prompts and **1,127 carry a parseable `Place: <name> (<address>, <kind>)` line — 1,127 of 1,127 resolve** (392 channel, 735 DM). The other 2,145 are `[message from …]`, `[brief from …]`, `[new events]` and child results. So a wake prompt can name the conversation it was for, and that is a *text header*, not a key: it attaches 1,127 turns and cannot attach the rest. Entries themselves still come from the log |
+| `pi_conversations` | `conversation` | Every row becomes a `conversation` keyed **`pots:<rid>`** (`rid` is a number; `conversation.key` is required and unique, and the source has no address), counted as synthesized; `kind` keeps its default. `record.parent.conversationId`, when that row is in the export, becomes `parent` pointing at **that row's `pots:<rid>`** — never a log conversation, since there is no cross-space id to join on; a parent outside the export is counted lost. `owner_conversation_id` is the owner, not the parent, and is unused; `parent_at` has no column and is reported lost |
+| `pi_entries` | **nothing** | `record.model[]` is the model's context — user turns, assistant tool calls, tool results — and there is no id or address field on it. Counted over the export (`scripts/count-pi-joins.py`): 71,403 records, 71,386 parsed, **17 unparseable**; 4,384 user turns, of which 2,253 are `[wake]` prompts. 1,122 of those carry a `Place:` line and **1,119 name a conversation the log also has** (3 name one it does not). It is a text header, and it creates no rows: the log is the only source of entries, so these counts are a diagnostic in the report, not a mapping |
 | `pi_tasks` | — | `abort_requested` and `background` are the numeric-flag case; they have no target column today |
 | `pi_submissions`, `pi_documents`, `pi_document_revisions`, `pi_record_ids`, `pi_meta:*` | — | pi-durable's own bookkeeping: id minting, drafts, documents. Not a transcript; counted in the report |
 
@@ -70,24 +70,21 @@ Two paths can create a conversation row, and they must not both own the same one
    so a conversation that the log names gets its `key` from that place and its `existence` from
    there. This is the path live traffic will join, because the runtime keys conversations by
    context id (`discord:#123`).
-2. **`pi_*` supplies lineage, and one text-derived attach.** `pi_entries.record.model` is the
-   model's own context. There is no id or address field on it, but 1,127 of its 4,417 user turns
-   are `[wake]` prompts whose header names the place: `Place: Test guild #general
-   (discord:#1435971910830915708, channel)`. Those attach to the log conversation at that
-   address. It is parsed text, not a key, so the boundary is exact and counted: **1,127 attach,
-   2,145 user turns name nothing and never do**, and the 55,578 `toolResult` items are not turns
-   at all. A `pi_conversations` row that the log does not name keeps a synthesized `pots:<rid>`
-   key and carries its `parent` lineage.
+2. **`pi_*` supplies lineage, and nothing else.** `pi_entries.record.model` is the model's own
+   context; there is no id or address field on it. A `[wake]` prompt's header names a place
+   (`Place: Test guild #general (discord:#1435971910830915708, channel)`) and 1,119 of them
+   name one the log has — but it is parsed text, it creates no rows, and it is counted for the
+   report rather than used as a join.
 
-The precedence is therefore: the log owns conversations *and* entries; `pi_*` contributes a
-conversation row for lineage and, for a wake prompt, the conversation its text names. Nothing
-merges on a guessed join.
+The precedence is therefore: **the log owns conversations and entries; `pi_*` adds conversation
+rows for lineage only.** Nothing merges on a guessed join, and `pi_entries` contributes no `entry`
+row at all.
 
-`parent` resolves to a **pi-created `pots:<rid>` conversation**, never to a log conversation
-(there is no cross-space id to join on). Every `pi_conversations` row whose `record.parent`
-names another row in the export gets a parent edge to that row's `pots:<rid>`; a parent outside
-the export is counted as lost. Every `pi_conversations` row is created, not only the referenced
-ones, so a parent edge always has a target.
+`parent` resolves to a **pi-created `pots:<rid>` conversation**, never a log one — there is no
+cross-space id to join on. The rule is one rule: every `pi_conversations` row becomes a
+`conversation` keyed `pots:<rid>`; its `record.parent.conversationId`, if that row is in the
+export, becomes `parent` pointing at that row's `pots:<rid>`; if it is not, it is counted lost.
+Every row is created, so a parent edge always has a target.
 
 `entry.seq` has no source in either table — `pi_entries.commit_seq` is pi-durable's own sequence,
 not this runtime's — so it is assigned by the converter in `at` order within each conversation,
@@ -129,9 +126,31 @@ for item in doc.get("model") or []:
         m = re.search(r"^Place: .*?\((\S+), (\w+)\)", text, re.M)
 ```
 
-75,655 entry records parsed; 24 did not parse and are counted as unparseable rather than
-skipped silently. That 24 is itself a finding: whatever those rows hold, no converter will see
-it, and the report must name them.
+Run against the export, the counter prints:
+
+```
+log places seen:                     19
+pi_entries records seen:             71403
+  parsed:                            71386
+  unparseable (JSON):                17
+user turns:                          4384
+  [wake] prompts:                    2253
+    with a Place: line:              1122
+      address in the log:            1119
+      address not in the log:        3
+    [wake] with no Place: line:      1131
+  not a wake prompt:                 2131
+non-attaching user turns:            3265 = 1131 + 2131
+```
+
+Two numbers matter beyond the headline: the **17 unparseable records** are rows no converter
+will see, and the **1,131 `[wake]` prompts with no `Place:` line** are model context that names
+no conversation at all. Both belong in the import report by count, so a change in pots' prompt
+format shows up as a number rather than a quietly smaller history.
+
+The counter needed two passes to be right, and that is worth knowing: the export writes
+`pi_entries` before `pots_gw_messages`, so a single pass resolves every address against an empty
+set — it reported 0 of 1,122 and looked like a finding.
 
 ## `run`, `step` and `tool_call` have no source
 
