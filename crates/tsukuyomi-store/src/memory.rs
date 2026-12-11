@@ -12,8 +12,10 @@
 //!   `db_recall` merges. A table the bot makes becomes searchable the moment it indexes a
 //!   column; nothing has to be registered.
 //!
-//! Vectors are not here yet: the `embedding` table has no writer (decision 6), so recall is
-//! BM25 alone until it does.
+//!
+//! With a question's vector, recall adds a pass over `embedding` (see [`crate::embedding`]):
+//! the kept texts nearest in meaning, the transcript's words among them, fused with the word
+//! passes by the same rank.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -194,18 +196,25 @@ impl Memories {
     }
 
     /// What the memory and the bot's indexed tables hold that bears on `question`, best first,
-    /// at most `limit`. `about` narrows the memory to one person's or place's.
+    /// at most `limit`. `about` narrows the memory to one person's or place's. `vector` is the
+    /// question's embedding, when there is one: it adds the texts nearest in meaning.
     pub async fn recall(
         &self,
         question: &str,
         about: Option<&str>,
         limit: usize,
+        vector: Option<&[f32]>,
     ) -> Result<Vec<Hit>> {
         let terms = terms(question);
-        if terms.is_empty() {
-            return Ok(Vec::new());
+        let mut passes = if terms.is_empty() {
+            Vec::new()
+        } else {
+            self.passes(about.is_some()).await?
+        };
+        let words = passes.len();
+        if vector.is_some() {
+            passes.push(("embedding".to_string(), String::new()));
         }
-        let passes = self.passes(about.is_some()).await?;
         if passes.is_empty() {
             return Ok(Vec::new());
         }
@@ -217,36 +226,44 @@ impl Memories {
         if let Some(about) = about {
             vars.push(var("about", about));
         }
-        let query: Vec<String> = passes
+        let mut query: Vec<String> = passes[..words]
             .iter()
             .map(|(table, column)| pass(table, column, terms.len(), about.is_some(), limit))
             .collect();
+        if let Some(vector) = vector {
+            query.push(Self::nearest_query(vector, about.is_some(), limit));
+        }
         let answers = self.sql(&query.join("\n"), &vars).await?;
 
         // Reciprocal rank fusion: each pass ranks its own rows, and a row found by several
         // passes adds up. A pass that failed (an index dropped mid-way) only costs its rows.
         let mut fused: HashMap<String, Hit> = HashMap::new();
-        for ((_, column), answer) in passes.iter().zip(&answers) {
+        for (index, ((table, column), answer)) in passes.iter().zip(&answers).enumerate() {
             if !answer.ok() {
-                tracing::debug!(column, why = %reason(answer), "a recall pass failed");
+                tracing::debug!(table, column, why = %reason(answer), "a recall pass failed");
                 continue;
             }
-            let rows = answer.result.as_array().cloned().unwrap_or_default();
-            for (rank, row) in rows.iter().enumerate() {
-                let Some(id) = row.get("id").and_then(Value::as_str) else {
-                    continue;
-                };
-                let text = row.get("text").map(plain).unwrap_or_default();
+            let ranked: Vec<Hit> = if index < words {
+                let rows = answer.result.as_array().cloned().unwrap_or_default();
+                rows.iter()
+                    .filter_map(|row| {
+                        Some(Hit {
+                            id: row.get("id")?.as_str()?.to_string(),
+                            column: column.clone(),
+                            text: row.get("text").map(plain).unwrap_or_default(),
+                            score: 0.0,
+                        })
+                    })
+                    .collect()
+            } else {
+                Self::nearest_hits(answer)
+            };
+            for (rank, hit) in ranked.into_iter().enumerate() {
                 let gain = 1.0 / (RRF_K + rank as f64 + 1.0);
                 fused
-                    .entry(id.to_string())
-                    .and_modify(|hit| hit.score += gain)
-                    .or_insert_with(|| Hit {
-                        id: id.to_string(),
-                        column: column.clone(),
-                        text,
-                        score: gain,
-                    });
+                    .entry(hit.id.clone())
+                    .and_modify(|kept| kept.score += gain)
+                    .or_insert(Hit { score: gain, ..hit });
             }
         }
         let mut hits: Vec<Hit> = fused.into_values().collect();
@@ -324,7 +341,7 @@ fn fulltext_column(definition: &str) -> Option<String> {
 }
 
 /// Whether `name` can stand in a query unquoted.
-fn identifier(name: &str) -> bool {
+pub(crate) fn identifier(name: &str) -> bool {
     let mut chars = name.chars();
     chars
         .next()
@@ -351,7 +368,7 @@ fn terms(question: &str) -> Vec<String> {
 }
 
 /// A text value as text, anything else as its JSON.
-fn plain(value: &Value) -> String {
+pub(crate) fn plain(value: &Value) -> String {
     match value {
         Value::String(text) => text.clone(),
         other => other.to_string(),
@@ -359,7 +376,7 @@ fn plain(value: &Value) -> String {
 }
 
 /// Why a statement failed.
-fn reason(answer: &StatementResult) -> String {
+pub(crate) fn reason(answer: &StatementResult) -> String {
     plain(&answer.result)
 }
 

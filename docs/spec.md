@@ -344,8 +344,9 @@ Recall keeps knowledge and vectors separate. The schema has BM25 and a 1024-dime
 cosine vector index. `storage.md` documents why `rig-surrealdb` 0.47.2 is not a working
 solution against this 4.x server: its 3.3.5 client rejects the version, its bound-string
 filters do not filter, its search scans rather than using KNN, and its writer cannot supply
-our provenance fields. A 4.x query/`VectorStore` seam is the live option; no functioning
-hybrid recall implementation is claimed here.
+our provenance fields. So recall queries the index itself: `recall` runs a KNN pass
+(`embedding <|k,64|> $vector`) beside its BM25 passes and fuses them by reciprocal rank
+(`tsukuyomi-store/src/embedding.rs`, `memory.rs`).
 
 ## The wires
 

@@ -22,6 +22,7 @@ rustls = "0.23"
 # A run's key, minted before the save that creates it, since its entries name it.
 ulid.workspace = true
 tracing.workspace = true
+chrono.workspace = true
 
 [dev-dependencies]
 tokio.workspace = true

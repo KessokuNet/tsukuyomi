@@ -52,6 +52,18 @@ url = "nats://127.0.0.1:4222"
 #                                   # relative to this file; without it, only the core prompt
 # admins = ["discord:@254542844197470209"]  # may use components meant for someone else
 
+# --- recall by meaning -------------------------------------------------------------
+#
+# An OpenAI-compatible `/embeddings` model (TEI, llama.cpp, vLLM, Ollama, a hosted one) on one
+# of the providers above, which gives its endpoint and token. With it the bot keeps a vector of
+# every fact, of the `text` of its own tables and of what was said in its conversations, and
+# `recall` matches meaning as well as words. The index holds 1024 dimensions.
+#
+# [embedding]
+# provider = "tei"
+# model = "Qwen/Qwen3-Embedding-0.6B"
+# dimensions = 1024                 # sent as `dimensions`, for a model that can answer narrower
+
 # --- the A2A wire ------------------------------------------------------------------
 #
 # Every surface is an A2A session; the terminal is always one. This adds the HTTP wire other

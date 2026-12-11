@@ -55,6 +55,7 @@ pub mod bot;
 pub mod channels;
 pub mod children;
 pub mod config;
+pub mod embed;
 pub mod env;
 pub mod memory;
 pub mod offline;

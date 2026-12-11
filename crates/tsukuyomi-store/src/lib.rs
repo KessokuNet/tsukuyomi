@@ -28,6 +28,7 @@
 //! the thing [`model`] will replace, not a second description of it. Nothing in this crate
 //! writes one shape both ways.
 
+pub mod embedding;
 pub mod memory;
 pub mod model;
 pub mod runs;
@@ -42,6 +43,7 @@ use rig_core::completion::Message;
 use serde_json::Value;
 use tsukuyomi_core::{Checkpoint, Error, Result, RunStore, Stored, TurnState};
 
+pub use embedding::{DIMENSIONS, Pending};
 pub use memory::{Hit, Kept, Memories};
 pub use runs::TypedRunStore;
 pub use transaction::{Committed, Slot, Transaction, transaction};
@@ -368,9 +370,8 @@ impl SurrealRunStore {
                 body.trim()
             )));
         }
-        serde_json::from_str(&body).map_err(|error| {
-            Error::Store(format!("the answer is not a statement list: {error}"))
-        })
+        serde_json::from_str(&body)
+            .map_err(|error| Error::Store(format!("the answer is not a statement list: {error}")))
     }
 }
 

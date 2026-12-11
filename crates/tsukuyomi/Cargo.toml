@@ -31,6 +31,7 @@ twilight-model.workspace = true
 rustls.workspace = true
 form_urlencoded.workspace = true
 tera.workspace = true
+chrono.workspace = true
 turul-agent-skills.workspace = true
 stable-eyre.workspace = true
 thiserror.workspace = true

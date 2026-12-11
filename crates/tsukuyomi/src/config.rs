@@ -62,6 +62,8 @@ pub struct Config {
     /// Where the tools are served.
     #[serde(default)]
     tools: Tools,
+    /// The model that turns text into vectors, for recall by meaning.
+    embedding: Option<Embedding>,
     /// The folder the file was read from: what a relative path in it is relative to.
     #[serde(skip)]
     home: Option<PathBuf>,
@@ -252,6 +254,31 @@ pub enum ApiType {
     AnthropicMessages,
     /// No network at all: the offline stub, for a checkout with no endpoint to point at.
     Dummy,
+}
+
+/// `[embedding]`: an OpenAI-compatible `/embeddings` model, on one of the `[provider.*]`s.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Embedding {
+    /// The `[provider.<name>]` that serves it: its endpoint and its token.
+    provider: String,
+    /// The model id as that endpoint spells it.
+    model: String,
+    /// Sent as `dimensions`, for a model that can answer narrower than it is.
+    dimensions: Option<usize>,
+}
+
+/// The embedding model, resolved: what [`crate::embed::Embedder::new`] takes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmbeddingModel<'a> {
+    /// The `[provider.<name>]` key: where its token is found.
+    pub provider: &'a str,
+    /// Where it is, when the provider named one.
+    pub endpoint: Option<&'a str>,
+    /// The model id.
+    pub model: &'a str,
+    /// The width to ask for, when given.
+    pub dimensions: Option<usize>,
 }
 
 /// `[bus]`: where NATS listens.
@@ -522,6 +549,37 @@ impl Config {
     /// The same, with the environment supplied by the caller.
     pub fn bus_url_with(&self, env: &dyn Fn(&str) -> Option<String>) -> String {
         pick(env("NATS_URL"), self.bus.url.as_deref(), DEFAULT_BUS)
+    }
+
+    /// The embedding model, or `None` when there is no `[embedding]`: then recall matches
+    /// words alone.
+    pub fn embedding(&self) -> Result<Option<EmbeddingModel<'_>>> {
+        let Some(embedding) = &self.embedding else {
+            return Ok(None);
+        };
+        let Some(provider) = self.provider.get(&embedding.provider) else {
+            bail!(
+                "`[embedding]` names provider `{}`, which has no `[provider.{}]`",
+                embedding.provider,
+                embedding.provider
+            );
+        };
+        if provider.api_type != ApiType::OpenaiChat {
+            bail!(
+                "`[embedding]` names provider `{}`, whose api_type is not `openai_chat`: \
+                 embeddings are asked of an OpenAI-compatible `/embeddings`",
+                embedding.provider
+            );
+        }
+        if embedding.dimensions == Some(0) {
+            bail!("`[embedding].dimensions` is 0; name a width, or leave it out");
+        }
+        Ok(Some(EmbeddingModel {
+            provider: embedding.provider.as_str(),
+            endpoint: provider.endpoint.as_deref(),
+            model: embedding.model.as_str(),
+            dimensions: embedding.dimensions,
+        }))
     }
 }
 
@@ -868,5 +926,37 @@ mod tests {
     #[test]
     fn a_key_the_file_does_not_know_is_refused_rather_than_ignored() {
         assert!(toml::from_str::<Config>("[store]\nnaemspace = \"typo\"\n").is_err());
+    }
+
+    #[test]
+    fn the_embedding_model_rides_on_an_openai_compatible_provider() {
+        let tei = config(
+            "[provider.tei]\nendpoint = \"http://127.0.0.1:8080/v1\"\napi_type = \"openai_chat\"\nenv = \"TEI_TOKEN\"\n\
+             [embedding]\nprovider = \"tei\"\nmodel = \"Qwen/Qwen3-Embedding-0.6B\"\n",
+        );
+        let model = tei.embedding().unwrap().expect("configured");
+        assert_eq!(model.endpoint, Some("http://127.0.0.1:8080/v1"));
+        assert_eq!(model.model, "Qwen/Qwen3-Embedding-0.6B");
+        assert_eq!(model.dimensions, None);
+        assert!(config("").embedding().unwrap().is_none());
+        let missing = config("[embedding]\nprovider = \"x\"\nmodel = \"m\"\n");
+        assert!(
+            missing
+                .embedding()
+                .unwrap_err()
+                .to_string()
+                .contains("no `[provider.x]`")
+        );
+        let anthropic = config(
+            "[provider.a]\napi_type = \"anthropic_messages\"\nenv = \"A\"\n\
+             [embedding]\nprovider = \"a\"\nmodel = \"m\"\n",
+        );
+        assert!(
+            anthropic
+                .embedding()
+                .unwrap_err()
+                .to_string()
+                .contains("openai_chat")
+        );
     }
 }

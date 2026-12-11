@@ -3,7 +3,7 @@
 Status: the builder runs (`crates/tsukuyomi/src/prompt.rs`, its template
 `prompt.md.tera`); skills are discovered and listed. tsukuyomi ships one skill,
 `discord` and `memory`. The memory line points at `recall`, `remember` and
-`memory_sql`, which run on BM25 alone until embeddings have a writer.
+`memory_sql`; recall matches meaning as well as words when `[embedding]` names a model.
 
 pots' prompt (`src/bot/prompt.ts`, 738 lines) is the reference for *what* a bot
 has to know, not for where it lives. pots says all of it up front, in every

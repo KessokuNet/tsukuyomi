@@ -38,6 +38,7 @@ use tsukuyomi_toolhost::{Hello, SocketToolHost};
 use crate::agent::Agent;
 use crate::channels::{Hub, Inbox};
 use crate::config::{ApiType, Config};
+use crate::embed::{Embed, Embedder, sweep};
 use crate::memory::MemoryTools;
 use crate::offline::OfflineModel;
 use crate::platforms::a2a::A2a;
@@ -73,7 +74,13 @@ pub async fn run(config: &Config) -> Result<()> {
     let spec = RunSpec::default();
     let actions = Arc::new(Actions::new(&platforms, tools(config).await?));
     let memories = Memories::new(store.as_ref().clone(), MEMORY_WAIT);
-    let tools = Arc::new(MemoryTools::new(memories, actions));
+    let written = Arc::new(tokio::sync::Notify::new());
+    let embedder = embedder(config)?;
+    let mut tools = MemoryTools::new(memories.clone(), actions);
+    if let Some(embedder) = &embedder {
+        tools = tools.with_embedder(Arc::clone(embedder), Arc::clone(&written));
+    }
+    let tools = Arc::new(tools);
     let mut agent = Agent::new(model(config)?, tools, Arc::new(runs), spec)
         .await
         .map_err(|error| eyre!("the agent cannot start: {error}"))?
@@ -84,6 +91,8 @@ pub async fn run(config: &Config) -> Result<()> {
     let hub = Arc::new(Hub::new(agent));
 
     let (stop, stopping) = tokio::sync::watch::channel(false);
+    let sweeping =
+        embedder.map(|embedder| tokio::spawn(sweep(memories, embedder, written, stopping.clone())));
     let mut running = JoinSet::new();
     for platform in platforms {
         let inbox: Arc<dyn Inbox> = Arc::clone(&hub) as Arc<dyn Inbox>;
@@ -113,11 +122,33 @@ pub async fn run(config: &Config) -> Result<()> {
         }
     }
     let _ = stop.send(true);
+    if let Some(sweeping) = sweeping {
+        let _ = sweeping.await;
+    }
     while let Some(ended) = running.join_next().await {
         report(ended);
     }
     hub.shutdown().await;
     Ok(())
+}
+
+/// The embedding model `[embedding]` names, or `None`: then recall matches words alone.
+fn embedder(config: &Config) -> Result<Option<Arc<dyn Embed>>> {
+    let Some(model) = config.embedding()? else {
+        tracing::info!("no [embedding] configured: recall matches words, not meaning");
+        return Ok(None);
+    };
+    let token = config.provider_token(model.provider)?;
+    tracing::info!(
+        model = model.model,
+        "recall matches meaning too: memory vectors are kept up to date"
+    );
+    Ok(Some(Arc::new(Embedder::new(
+        model.endpoint,
+        token,
+        model.model,
+        model.dimensions,
+    ))))
 }
 
 /// The platforms the configuration plugs in, each ready to run.

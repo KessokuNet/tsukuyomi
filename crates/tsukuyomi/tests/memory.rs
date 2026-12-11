@@ -8,10 +8,12 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
+use tokio::sync::Notify;
+use tsukuyomi::embed::{Embed, catch_up};
 use tsukuyomi::memory::MemoryTools;
 use tsukuyomi::schema;
 use tsukuyomi_core::{ToolDef, ToolHost};
-use tsukuyomi_store::{Memories, SurrealConfig, SurrealRunStore, typed};
+use tsukuyomi_store::{DIMENSIONS, Memories, SurrealConfig, SurrealRunStore, typed};
 
 const NAMESPACE: &str = "tsukuyomi_typetest";
 const DATABASE: &str = "memory_tools";
@@ -174,4 +176,157 @@ async fn a_fact_and_a_table_of_the_bots_own_are_recalled_together() {
     )
     .await;
     assert_eq!(links, "[]", "the fact's links went with it");
+}
+
+/// Words to vectors by meaning, as far as a test needs it: synonyms share a dimension, every
+/// other word gets one of its own.
+struct Synonyms;
+
+#[async_trait]
+impl Embed for Synonyms {
+    fn model(&self) -> &str {
+        "test/synonyms"
+    }
+
+    async fn documents(&self, texts: Vec<String>) -> tsukuyomi_core::Result<Vec<Vec<f32>>> {
+        const SAME: &[&[&str]] = &[
+            &["deploy", "deploys", "ship", "ships", "shipped"],
+            &["server", "host", "machine"],
+            &["cat", "cats", "kitten", "kittens"],
+        ];
+        Ok(texts
+            .iter()
+            .map(|text| {
+                let mut vector = vec![0.0_f32; DIMENSIONS];
+                vector[DIMENSIONS - 1] = 0.01;
+                for word in text
+                    .split(|c: char| !c.is_alphanumeric())
+                    .map(str::to_lowercase)
+                    .filter(|word| word.len() > 2)
+                {
+                    let dimension = SAME
+                        .iter()
+                        .position(|same| same.contains(&word.as_str()))
+                        .unwrap_or_else(|| {
+                            8 + word.bytes().fold(0usize, |h, b| h * 31 + b as usize) % 1000
+                        });
+                    vector[dimension] += 1.0;
+                }
+                vector
+            })
+            .collect())
+    }
+}
+
+#[tokio::test]
+async fn recall_finds_by_meaning_what_shares_no_word_with_the_question() {
+    let Some(mut config) = address() else {
+        println!("memory vectors: SKIPPED — no SURREALDB_AUTH/SURREAL_AUTH in the environment");
+        return;
+    };
+    let database = "memory_vectors";
+    config.database = database.to_string();
+    println!("memory vectors: {} on {NAMESPACE}/{database}", config.url);
+
+    let db = typed::connect(&config).await.expect("a connection");
+    db.query(format!("REMOVE DATABASE IF EXISTS {database};"))
+        .await
+        .and_then(|response| response.check())
+        .expect("removing the scratch database");
+    schema::bootstrap(&db, database).await.expect("a database");
+    schema::sync(&db).await.expect("applying the schema");
+
+    let memories = Memories::new(SurrealRunStore::new(config), Duration::from_secs(10));
+    let embedder: Arc<dyn Embed> = Arc::new(Synonyms);
+    let tools = MemoryTools::new(memories.clone(), Arc::new(Nothing))
+        .with_embedder(Arc::clone(&embedder), Arc::new(Notify::new()));
+
+    let kept = said(
+        &tools,
+        "remember",
+        json!({ "text": "Builds are shipped to the mercury machine." }),
+    )
+    .await;
+    let id = kept
+        .trim_start_matches("Kept as ")
+        .trim_end_matches('.')
+        .to_string();
+    // A table of the bot's own with no fulltext index: only its vector can find it.
+    let made = said(
+        &tools,
+        "memory_sql",
+        json!({ "query": "CREATE note:naps CONTENT { text: 'Kittens sleep in cardboard boxes.' };" }),
+    )
+    .await;
+    assert!(!made.contains("ERR"), "{made}");
+    // What someone said in a conversation, and a tool's output that is not embedded.
+    let wrote = said(
+        &tools,
+        "memory_sql",
+        json!({ "query": "CREATE conversation:c CONTENT { key: 'test:c', kind: 'channel' }; \
+                          CREATE entry:said CONTENT { conversation: conversation:c, seq: 0, role: 'user', text: 'my cat knocks things off the desk' }; \
+                          CREATE entry:tool CONTENT { conversation: conversation:c, seq: 1, role: 'tool', text: 'cat: no such file' };" }),
+    )
+    .await;
+    assert!(!wrote.contains("ERR"), "{wrote}");
+
+    let (embedded, latest) = catch_up(&memories, embedder.as_ref(), None)
+        .await
+        .expect("the sweep");
+    assert_eq!(embedded, 3, "the fact, the note and the user's words");
+    assert!(latest.is_some(), "the entry's time is the next watermark");
+    let (again, _) = catch_up(&memories, embedder.as_ref(), None)
+        .await
+        .expect("the sweep");
+    assert_eq!(again, 0, "an unchanged text is not embedded twice");
+
+    // A changed text is stale, and only it is embedded again.
+    said(
+        &tools,
+        "memory_sql",
+        json!({ "query": "UPDATE note:naps SET text = 'Kittens nap in cardboard boxes.';" }),
+    )
+    .await;
+    let (changed, _) = catch_up(&memories, embedder.as_ref(), latest)
+        .await
+        .expect("the sweep");
+    assert_eq!(changed, 1);
+
+    let found = said(
+        &tools,
+        "recall",
+        json!({ "query": "which server do we deploy on?" }),
+    )
+    .await;
+    assert!(
+        found
+            .lines()
+            .next()
+            .is_some_and(|first| first.contains(&id)),
+        "the fact first, by meaning: {found}"
+    );
+    let pets = said(&tools, "recall", json!({ "query": "kitten" })).await;
+    assert!(
+        pets.contains("note:naps"),
+        "an unindexed table, by meaning: {pets}"
+    );
+    assert!(
+        pets.contains("entry:said"),
+        "the transcript, by meaning: {pets}"
+    );
+    assert!(
+        !pets.contains("entry:tool"),
+        "a tool's output is not embedded: {pets}"
+    );
+
+    // A deleted record's vector goes on the next prune.
+    said(
+        &tools,
+        "memory_sql",
+        json!({ "query": "DELETE note:naps;" }),
+    )
+    .await;
+    let gone = said(&tools, "recall", json!({ "query": "kitten" })).await;
+    assert!(!gone.contains("note:naps"), "{gone}");
+    assert_eq!(memories.prune_vectors().await.expect("the prune"), 1);
 }

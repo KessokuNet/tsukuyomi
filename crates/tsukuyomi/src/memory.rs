@@ -7,11 +7,15 @@
 //! the model must not take one for the other.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
+use tokio::sync::Notify;
 use tsukuyomi_core::{Error, Result, ToolDef, ToolHost};
 use tsukuyomi_store::{Memories, StatementResult};
+
+use crate::embed::Embed;
 
 /// The most characters of a `memory_sql` answer the model is handed.
 const SQL_CHARS: usize = 8_000;
@@ -22,6 +26,8 @@ const HITS: usize = 8;
 const MAX_HITS: usize = 25;
 /// How much of each hit's text `recall` shows.
 const HIT_CHARS: usize = 400;
+/// How long a question's embedding may take before recall goes on with words alone.
+const EMBED_WAIT: Duration = Duration::from_secs(10);
 /// What `remember`'s `kind` may be: the `memory.kind` the schema allows.
 const KINDS: &[&str] = &[
     "identity",
@@ -41,12 +47,28 @@ const KINDS: &[&str] = &[
 pub struct MemoryTools {
     memories: Memories,
     tools: Arc<dyn ToolHost>,
+    /// What turns a question into a vector, when `[embedding]` names one.
+    embedder: Option<Arc<dyn Embed>>,
+    /// Tells the embedding sweep something was written.
+    written: Arc<Notify>,
 }
 
 impl MemoryTools {
     /// The memory tools over `memories`, beside `tools`.
     pub fn new(memories: Memories, tools: Arc<dyn ToolHost>) -> Self {
-        Self { memories, tools }
+        Self {
+            memories,
+            tools,
+            embedder: None,
+            written: Arc::new(Notify::new()),
+        }
+    }
+
+    /// Recall by meaning too, with `embedder`, and tell `written` when a tool wrote.
+    pub fn with_embedder(mut self, embedder: Arc<dyn Embed>, written: Arc<Notify>) -> Self {
+        self.embedder = Some(embedder);
+        self.written = written;
+        self
     }
 
     const NAMES: [&'static str; 4] = ["recall", "remember", "forget", "memory_sql"];
@@ -58,8 +80,8 @@ impl MemoryTools {
                 "recall",
                 format!(
                     "Ask your memory what it knows that bears on a question, best first: your kept \
-                     facts and every table of yours with a FULLTEXT index, each hit with its \
-                     table:id. Use it freely and before guessing, on anything that could touch a \
+                     facts, every table of yours with a FULLTEXT index, and, by meaning, what \
+                     was said in your conversations, each hit with its table:id. Use it freely and before guessing, on anything that could touch a \
                      person, a preference, a past decision, an id or an earlier conversation; \
                      several in one turn is fine. query: what you want to know, in your own words. \
                      about: a person's address, to ask only about them. limit: at most {MAX_HITS}, \
@@ -129,14 +151,31 @@ impl MemoryTools {
             .get("limit")
             .and_then(Value::as_u64)
             .map_or(HITS, |limit| (limit as usize).clamp(1, MAX_HITS));
+        let (vector, words_only) = match &self.embedder {
+            None => (None, None),
+            Some(embedder) => match tokio::time::timeout(EMBED_WAIT, embedder.query(query)).await {
+                Ok(Ok(vector)) => (Some(vector), None),
+                Ok(Err(error)) => (None, Some(error.to_string())),
+                Err(_) => (
+                    None,
+                    Some(format!("no answer in {}s", EMBED_WAIT.as_secs())),
+                ),
+            },
+        };
+        if let Some(why) = &words_only {
+            tracing::warn!(why, "recall by words alone");
+        }
+        let note = words_only
+            .map(|why| format!("\n(Matched by words only: meaning search is down, {why}.)"))
+            .unwrap_or_default();
         let hits = self
             .memories
-            .recall(query, about, limit)
+            .recall(query, about, limit, vector.as_deref())
             .await
             .map_err(unanswered)?;
         if hits.is_empty() {
             return Ok(Value::String(format!(
-                "Your memory has nothing for \"{query}\"{}.",
+                "Your memory has nothing for \"{query}\"{}.{note}",
                 about
                     .map(|about| format!(" about {about}"))
                     .unwrap_or_default()
@@ -153,7 +192,7 @@ impl MemoryTools {
                 format!("- {}{column}: {}", hit.id, cut(&hit.text, HIT_CHARS))
             })
             .collect();
-        Ok(Value::String(lines.join("\n")))
+        Ok(Value::String(format!("{}{note}", lines.join("\n"))))
     }
 
     async fn remember(&self, arguments: &Value) -> Result<Value> {
@@ -179,6 +218,7 @@ impl MemoryTools {
             .remember(said, kind, quoted, about)
             .await
             .map_err(unanswered)?;
+        self.written.notify_one();
         Ok(Value::String(if kept.created {
             format!("Kept as {}.", kept.id)
         } else {
@@ -220,6 +260,7 @@ impl MemoryTools {
         let answers = self.memories.sql(query, &vars).await.map_err(unanswered)?;
         let failed = answers.iter().filter(|answer| !answer.ok()).count();
         tracing::info!(query = %cut(query, 400), statements = answers.len(), failed, "memory_sql");
+        self.written.notify_one();
         Ok(Value::String(render(&answers)))
     }
 }

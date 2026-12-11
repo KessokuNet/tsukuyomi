@@ -55,11 +55,13 @@ Eight, and each one changes what counts as "needed".
    into pieces is not streaming. Pots streams only on its OpenAI and web wires —
    chat adapters show a typing sign — so the model path comes first and rendering
    deltas in a chat is a separate, later choice.
-6. **Embeddings fan out.** No `fastembed` in the runtime. The watcher publishes one
-   job per column whose text changed onto a JetStream work queue; a worker takes
-   it, embeds the text outside this process, and writes the `embedding` row. The
-   job survives a worker restart, and a failed embed comes back rather than being
-   lost. Recall reads SurrealDB's own indexes.
+6. **The database is the embedding backlog.** No `fastembed` in the runtime and no
+   queue: a sweep inside the bot (`embed.rs`) asks SurrealDB for every text whose
+   `embedding` row is missing or holds another sha256, sends those to an
+   OpenAI-compatible `/embeddings` endpoint (rig's client, `[embedding]`), and
+   upserts `embedding:[source, column]`. A restart or an endpoint that was down
+   loses nothing, since the next sweep finds the same texts; pots' custom NATS
+   worker wire is not carried over. Recall reads SurrealDB's own indexes.
 7. **Ids are ULIDs.** Every id the runtime mints — a message's, a send's, a wake's,
    a child's task — is 26 characters of Crockford base32, the time first, from one
    place (`tsukuyomi::id`, which returns a `ulid::Ulid` and becomes a string only
@@ -185,9 +187,9 @@ And one working rule, in `AGENTS.md`: one cargo job at a time, through pueue.
 | pots | tsukuyomi | status |
 | --- | --- | --- |
 | Memory rows with `about`/`cited` links | `remember` writes `memory` and its `about` (a person made from the address when new); `forget` deletes both; no `cited` yet (`memory.rs`, `tsukuyomi-store/src/memory.rs`, `tests/memory.rs`) | Runs |
-| Recall over text and vectors: KNN with rerank, plus hybrid semantic and BM25 (`db_recall`) | `recall`: BM25 over `memory` and every table with a `FULLTEXT` index (the bot's own included; the runtime's history left out), one pass per column, merged by reciprocal rank; `about` narrows to one person's memories | Partial — no vectors, no rerank, no hit counts |
+| Recall over text and vectors: KNN with rerank, plus hybrid semantic and BM25 (`db_recall`) | `recall`: BM25 over `memory` and every table with a `FULLTEXT` index (the bot's own included; the runtime's history left out), one pass per column, plus, with `[embedding]`, a KNN pass over `embedding` (facts, the bot's tables, the user's and assistant's entries), all merged by reciprocal rank; `about` narrows to one person's memories; an embedder that is down falls back to words and says so (`tests/memory.rs`) | Partial — no rerank, no hit counts, no auto-recall card yet |
 | `memory_sql`: freeform SurrealQL against the bot's database | `memory_sql` over `/sql`, `params` as `$variables`, every statement's answer, a 10 s bound and an 8,000-character cap | Runs — with the runtime's credential, so the runtime's tables are protected only by the memory skill's word |
-| Embedding pipeline | `embedding` table; no writer | Absent (decision 6; pots' `EMBED` work queue is the shape to copy) |
+| Embedding pipeline | the sweep in `embed.rs`: every minute and after each memory write, the `text` of `memory`, of the bot's own tables and of user/assistant `entry` rows whose vector is missing or stale by hash, batched to `/embeddings`; vectors of deleted records pruned hourly (`tests/memory.rs`) | Runs — against a fake embedder in tests; no live endpoint tried yet |
 | Artifacts | schema only | Absent |
 | Retention and pruning | none | Absent |
 | Reading another context as a tool | none | Absent |
@@ -257,8 +259,8 @@ depend on each other.
    rests on the `gw_outbox` row for Discord, Telegram and Teams, whose `findSent`
    is a stub; the row is the part to copy, not the assumption that a platform can
    be asked what it already has.
-6. **Memory and recall.** The write path, the embedding fan-out worker, the
-   recall tool over BM25 and the vector index.
+6. **Memory and recall.** The write path, the embedding sweep, the
+   recall tool over BM25 and the vector index. *Done but for the auto-recall card.*
 7. **Streaming.** `Model::stream` into driver events, then out on A2A
    `message/stream` and `/v1` SSE. `/v1` needs it; the terminal and Discord
    benefit from it. *Done for A2A and `/v1`; rendering deltas in a chat is the

@@ -45,6 +45,7 @@ rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] 
 # The query of a Discord GET or DELETE the agent `call`s.
 form_urlencoded = "1"
 # The system prompt: a template the bot folder may replace, and the skill catalog it carries.
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 tera = "2"
 turul-agent-skills = "0.1"
 

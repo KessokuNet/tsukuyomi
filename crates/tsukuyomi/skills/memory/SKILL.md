@@ -7,7 +7,7 @@ description: Your memory and your SurrealDB database. How recall finds things, w
 
 Your memory is one SurrealDB database, yours to shape. Three ways in:
 
-- `recall` searches your kept facts and every table of yours that has a `FULLTEXT` index, best first. It matches words, not meaning, so ask again with other words when it finds nothing: a synonym, a name, an id.
+- `recall` searches your kept facts and every table of yours that has a `FULLTEXT` index, best first. It matches words and, when the bot has an embedding model, meaning, which also reaches what was said in your conversations; if it says it matched by words only, ask again with other words: a synonym, a name, an id.
 - `remember` keeps one fact in the `memory` table, in your own words. `about` links it to a person's address, and `recall` with `about` asks about only them.
 - `memory_sql` runs SurrealQL: anything recall and remember do not cover.
 
