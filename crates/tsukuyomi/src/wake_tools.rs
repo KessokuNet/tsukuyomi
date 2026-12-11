@@ -137,10 +137,17 @@ impl WakeTools {
             .to_string();
         let id = arguments.get("id").and_then(Value::as_str);
         let timer = self.schedule.arm(place, due, &note, id).await?;
-        Ok(Value::String(format!(
-            "Armed {timer} for {}.",
-            due.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-        )))
+        let when = due.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        Ok(Value::String(if timer.is_fresh() {
+            format!("Armed {} for {when}.", timer.id)
+        } else {
+            // The id is the reservation: a retried call finds the timer it made, whatever
+            // became of it, and says so rather than pretending to arm another.
+            format!(
+                "{} is already {} — nothing new was armed. Give a new id to arm another.",
+                timer.id, timer.state
+            )
+        }))
     }
 
     /// `routine`: add, list or remove.

@@ -127,6 +127,11 @@ impl Scheduler {
         }
     }
 
+    /// One look, for a caller that wants to see what it does.
+    pub async fn once(&self) -> Result<(), Error> {
+        self.tick().await
+    }
+
     /// One look: what is due, then what is waiting.
     async fn tick(&self) -> Result<(), Error> {
         let now = Utc::now();
@@ -216,6 +221,11 @@ impl Scheduler {
                         routine = %routine.name,
                         "a routine needs a place and a note to wake anyone; this one has not both"
                     );
+                }
+                // A routine that cannot fire is failing, not idle: the flag is what makes the
+                // next attempt quiet instead of a warning every tick.
+                if let Err(error) = self.schedule.routine_failed(&routine.id, None).await {
+                    tracing::warn!(%error, routine = %routine.name, "a routine's failure was not kept");
                 }
                 self.advance(routine, next).await;
             }

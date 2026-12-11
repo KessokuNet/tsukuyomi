@@ -49,6 +49,22 @@ pub struct Routine {
     pub cron: Option<String>,
 }
 
+/// What arming a timer found: a new one, or the one this request id already named.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Arm {
+    /// Its id, `timer:<ulid>`.
+    pub id: String,
+    /// `armed`, `fired` or `cancelled`: for a fresh timer, `armed`.
+    pub state: String,
+}
+
+impl Arm {
+    /// Whether this call armed it, rather than finding an earlier one.
+    pub fn is_fresh(&self) -> bool {
+        self.state == "armed"
+    }
+}
+
 /// How a wake's turn ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
@@ -130,17 +146,19 @@ impl Schedule {
     ///
     /// `request_id` makes it idempotent, as pots does: arming the same id twice gives back the
     /// timer that exists rather than a second one, so a retried command does not double-arm.
+    /// The id is the reservation for ever — the unique index over it does not care about state,
+    /// and a retried command after the timer fired must not become a second reminder.
     pub async fn arm(
         &self,
         place: &str,
         due: DateTime<Utc>,
         note: &str,
         request_id: Option<&str>,
-    ) -> Result<String> {
+    ) -> Result<Arm> {
         if let Some(request_id) = request_id
-            && let Some(id) = self.timer_with(request_id).await?
+            && let Some((id, state)) = self.timer_with(request_id).await?
         {
-            return Ok(id);
+            return Ok(Arm { id, state });
         }
         let conversation = self.conversation(place).await?;
         let answer = self
@@ -154,35 +172,44 @@ impl Schedule {
                 request = optional(request_id),
             ))
             .await?;
-        created(&answer).ok_or_else(|| Error::Store("the database armed no timer".into()))
+        let id = created(&answer)
+            .ok_or_else(|| Error::Store("the database armed no timer".into()))?;
+        Ok(Arm {
+            id,
+            state: "armed".to_string(),
+        })
     }
 
-    async fn timer_with(&self, request_id: &str) -> Result<Option<String>> {
+    /// The timer some caller's id already names, whatever state it is in.
+    async fn timer_with(&self, request_id: &str) -> Result<Option<(String, String)>> {
         let answer = self
             .store
             .execute(&format!(
-                "SELECT <string> id AS id FROM timer WHERE request_id = {} AND state = 'armed' LIMIT 1;",
+                "SELECT <string> id AS id, state FROM timer WHERE request_id = {} LIMIT 1;",
                 json!(request_id)
             ))
             .await?;
         Ok(answer
             .as_array()
             .and_then(|rows| rows.first())
-            .and_then(|row| row.get("id"))
-            .and_then(Value::as_str)
-            .map(str::to_string))
+            .and_then(|row| {
+                Some((
+                    row.get("id")?.as_str()?.to_string(),
+                    row.get("state")?.as_str()?.to_string(),
+                ))
+            }))
     }
 
     /// Disarm a timer. Answers whether there was one armed.
     ///
-    /// The `request_id` is cleared with it: the index over that field is unique whatever the
-    /// state, so an id left on a cancelled timer could never be armed again.
+    /// `request_id` stays: the id reserved a timer when it was armed, and it keeps reserving
+    /// it after it is cancelled, so a retried command finds this timer rather than arming a
+    /// second one.
     pub async fn cancel(&self, id: &str) -> Result<bool> {
         let answer = self
             .store
             .execute(&format!(
-                "UPDATE {} SET state = 'cancelled', request_id = NONE WHERE state = 'armed' \
-                 RETURN BEFORE;",
+                "UPDATE {} SET state = 'cancelled' WHERE state = 'armed' RETURN BEFORE;",
                 record_in("timer", id)?
             ))
             .await?;
@@ -286,7 +313,7 @@ impl Schedule {
     /// One request, and the endpoint runs a request as one transaction, so a tick that fails
     /// half way leaves neither a wake without a fired timer (which would fire again next
     /// second) nor a fired timer without its wake. `request_id` goes with it: the unique index
-    /// over that field does not care about state, and an id nobody can arm again is a trap.
+    /// over that field does not care about state, so the id stays with the timer it named.
     pub async fn fire(&self, timer: &str, place: &str, text: &str) -> Result<String> {
         let conversation = self.conversation(place).await?;
         let answer = self
@@ -295,8 +322,7 @@ impl Schedule {
                 "LET $w = CREATE ONLY type::record('wake', rand::ulid()) CONTENT {{ \
                    conversation: {conversation}, reason: 'timer', trigger: {timer}, \
                    text: {text}, state: 'pending' }};\n\
-                 UPDATE {timer} SET state = 'fired', fired_at = time::now(), wake = $w.id, \
-                   request_id = NONE;\n\
+                 UPDATE {timer} SET state = 'fired', fired_at = time::now(), wake = $w.id;\n\
                  RETURN <string> $w.id;",
                 timer = record_in("timer", timer)?,
                 text = json!(text),
@@ -535,6 +561,28 @@ impl Schedule {
             .as_array()
             .map(|rows| rows.iter().filter_map(routine).collect())
             .unwrap_or_default())
+    }
+
+    /// How many times a routine has fired, as its `routine_run` rows say.
+    ///
+    /// Kept as a number rather than a list because that is what a caller asks: whether a
+    /// firing happened, and how many before this one.
+    pub async fn firings(&self, routine: &str) -> Result<usize> {
+        let answer = self
+            .store
+            .execute(&format!(
+                // Not `SELECT VALUE count()`: that answers `[N]`, and the row below is what
+                // reads a `count` field. Measured against the live server, not assumed.
+                "SELECT count() FROM routine_run WHERE routine = {} GROUP ALL;",
+                record_in("routine", routine)?
+            ))
+            .await?;
+        Ok(answer
+            .as_array()
+            .and_then(|rows| rows.first())
+            .and_then(|row| row.get("count"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize)
     }
 
     /// The routines that came due at or before `now`.

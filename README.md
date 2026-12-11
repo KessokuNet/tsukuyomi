@@ -23,6 +23,24 @@ is read from the environment only. `docker compose down` keeps the volumes and `
 them away. The stack publishes both ports on 127.0.0.1 only and its password is `root`, which
 is why only the credential needs to stay out of Git.
 
+## The image
+
+```sh
+scripts/build-image.sh              # -> tsukuyomi:latest
+```
+
+The `Containerfile` builds the bot and `tsukuyomi-toolserver` in one image: a Rust build stage
+and a slim runtime with the tools a coworker is expected to have. No configuration and no
+secret is in any layer; `tsukuyomi.toml` is mounted at `/etc/tsukuyomi/tsukuyomi.toml` and
+`/workspace` is where the bot folder goes.
+
+`scripts/build-image.sh` is the supported way to build it, because it wires up the three
+caches: sccache for compiled crates (the host-side directory survives between builds), the
+target directory bound from the host (a release build of this workspace is several gigabytes,
+and a container-size quota is otherwise enough to kill the build), and the layer cache through
+`--cache-from`/`--cache-to` — a registry cache when `TSUKUYOMI_BUILD_CACHE_REF` names one, so
+CI and other machines share it.
+
 ## The stack
 
 House rules, and what each one buys:

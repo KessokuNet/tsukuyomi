@@ -56,15 +56,16 @@ async fn a_timer_comes_due_makes_a_wake_and_is_settled() {
         .arm(place, due, "say hi", Some("request-1"))
         .await
         .expect("a timer");
-    assert!(timer.starts_with("timer:"), "{timer}");
+    assert!(timer.is_fresh(), "a fresh id arms a timer");
+    assert!(timer.id.starts_with("timer:"), "{}", timer.id);
+    let timer = timer.id;
     // Arming the same request twice is one timer, as pots' wakes are.
-    assert_eq!(
-        schedule
-            .arm(place, Utc::now(), "say hi", Some("request-1"))
-            .await
-            .expect("the same timer"),
-        timer
-    );
+    let again = schedule
+        .arm(place, Utc::now(), "say hi", Some("request-1"))
+        .await
+        .expect("the same timer");
+    assert_eq!(again.id, timer, "the id names the timer that exists");
+    assert!(!again.is_fresh(), "and this call did not arm it");
 
     let armed = schedule.armed(place).await.expect("what is armed");
     assert_eq!(armed.len(), 1, "{armed:?}");
@@ -114,44 +115,56 @@ async fn a_timer_comes_due_makes_a_wake_and_is_settled() {
         .await
         .expect("settled");
 
-    // `request_id` is freed when a timer fires: the index over it is unique whatever the
-    // state, so an id left behind could never be armed again.
-    let again = schedule
+    // The id is the reservation for ever. A retried call after the timer fired finds that
+    // timer and arms nothing: a second reminder is exactly what the id exists to prevent.
+    let second = schedule
         .arm(place, Utc::now() + TimeDelta::minutes(5), "again", Some("request-2"))
         .await
         .expect("a second timer");
+    let fired = second.id.clone();
     schedule
-        .fire(&again, place, "again")
+        .fire(&fired, place, "again")
         .await
         .expect("fired twice");
-    let reused = schedule
+    let retried = schedule
         .arm(place, Utc::now() + TimeDelta::minutes(5), "again", Some("request-2"))
         .await
-        .expect("the id is free again");
-    assert_ne!(reused, again, "a fired timer's id may be armed again");
+        .expect("the id still names it");
+    assert_eq!(retried.id, fired, "the fired timer is what the id names");
+    assert_eq!(retried.state, "fired");
+    assert!(
+        !schedule
+            .due_timers(Utc::now() + TimeDelta::minutes(10), 10)
+            .await
+            .expect("a read")
+            .iter()
+            .any(|due| due.id == fired),
+        "and it did not arm a second one"
+    );
 
     // A third timer, cancelled before it comes due.
     let other = schedule
-        .arm(place, Utc::now() + TimeDelta::hours(1), "later", None)
+        .arm(place, Utc::now() + TimeDelta::hours(1), "later", Some("request-3"))
         .await
         .expect("a timer");
+    let other = other.id;
     assert!(schedule.cancel(&other).await.expect("cancelled"));
     assert!(!schedule.cancel(&other).await.expect("cancelled twice"));
-    // The id armed again is the only one left; cancelling it empties the list.
-    let armed = schedule.armed(place).await.expect("a read");
-    assert_eq!(
-        armed.iter().map(|armed| armed.id.as_str()).collect::<Vec<_>>(),
-        [reused.as_str()],
-        "{armed:?}"
-    );
-    assert!(schedule.cancel(&reused).await.expect("cancelled"));
+    // A cancelled timer keeps its id too: a retry finds the cancelled one, not a new one.
+    let again = schedule
+        .arm(place, Utc::now() + TimeDelta::hours(2), "later", Some("request-3"))
+        .await
+        .expect("the id still names it");
+    assert_eq!(again.id, other);
+    assert_eq!(again.state, "cancelled");
     assert!(schedule.armed(place).await.expect("a read").is_empty());
 
     // A timer with no note still wakes with something a person can read.
     let blank = schedule
         .arm(place, Utc::now() - TimeDelta::seconds(1), "   ", None)
         .await
-        .expect("a timer");
+        .expect("a timer")
+        .id;
     let due = schedule.due_timers(Utc::now(), 10).await.expect("due");
     let blank = due
         .iter()

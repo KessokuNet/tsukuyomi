@@ -33,6 +33,26 @@
 # here. A newer one would work, and would be a different image.
 FROM docker.io/library/rust:1.100-bookworm AS build
 
+# sccache, built once in its own layer. It caches each crate's compiled output, which is what
+# makes a rebuild after a source change cost the changed crate and its dependents rather than
+# the three hundred that did not change — the layer cache cannot do that for one big `RUN`, and
+# sccache can. Pinned, because a compiler wrapper is not a place to float.
+ARG SCCACHE_VERSION=0.21.0
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    cargo install sccache --locked --version "$SCCACHE_VERSION"
+
+# The wrapper and its cache. Disk is the default and needs nothing: a build with no credentials
+# and no cluster still caches, and cannot fail because a remote came up down.
+#
+# `SCCACHE_DIR` is a cache mount below; on a host that puts a size quota on build containers,
+# bind a host directory there instead (`scripts/build-image.sh` does), so the cache survives
+# and does not count against the container.
+ARG SCCACHE_DIR=/sccache
+ENV RUSTC_WRAPPER=sccache \
+    SCCACHE_DIR=${SCCACHE_DIR} \
+    SCCACHE_CACHE_SIZE=6G \
+    SCCACHE_IDLE_TIMEOUT=0
+
 WORKDIR /src
 
 # The whole workspace, because a crate's build depends on its siblings' sources, not only on
@@ -44,6 +64,23 @@ COPY crates ./crates
 # `migrate` works from an image with no checkout beside it. Without it the build fails.
 COPY database ./database
 
+# The opt-in remote cache. All empty unless the build passes them, so this costs nothing when
+# it is not used, and the switch is explicit rather than a fallback that silently degrades.
+#
+# Garage speaks S3 path-style (`http://host:3900/bucket/key`), and sccache's opendal client is
+# path-style unless `SCCACHE_S3_ENABLE_VIRTUAL_HOST_STYLE` is set — so the one thing not to do
+# is set that. A region that does not match Garage's fails the signature, not the lookup.
+#
+# Credentials are never ARGs or ENVs: they arrive as the `sccache_env` secret, mounted only for
+# the build step, holding `AWS_ACCESS_KEY_ID=…` and `AWS_SECRET_ACCESS_KEY=…`.
+#
+# `scripts/build-image.sh` fills these in from the environment.
+ARG SCCACHE_BUCKET=
+ARG SCCACHE_ENDPOINT=
+ARG SCCACHE_REGION=
+ARG SCCACHE_S3_USE_SSL=false
+ARG SCCACHE_S3_KEY_PREFIX=tsukuyomi
+
 # The registry is a cache mount: a rebuild re-downloads nothing, and the cache never ends up in
 # a layer. The target directory is not one, because a release build of this workspace is several
 # gigabytes and a cache mount lives inside the build container's own storage — on a host with a
@@ -53,9 +90,22 @@ COPY database ./database
 #
 # The binaries are copied out inside the same step, since a cache mount is not part of the image.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    cargo build --locked --release --bins -p tsukuyomi -p tsukuyomi-toolserver \
- && mkdir -p /out \
- && cp target/release/tsukuyomi target/release/tsukuyomi-toolserver /out/
+    --mount=type=cache,target=/sccache \
+    --mount=type=secret,id=sccache_env,required=false \
+    set -eu; \
+    if [ -f /run/secrets/sccache_env ]; then set -a; . /run/secrets/sccache_env; set +a; fi; \
+    if [ -n "$SCCACHE_BUCKET" ]; then \
+      echo "sccache: S3 bucket '$SCCACHE_BUCKET' at '${SCCACHE_ENDPOINT:-the AWS default}' \\
+            (region '${SCCACHE_REGION:-the client default}', prefix '$SCCACHE_S3_KEY_PREFIX')"; \
+      export SCCACHE_BUCKET SCCACHE_ENDPOINT SCCACHE_REGION SCCACHE_S3_USE_SSL \
+             SCCACHE_S3_KEY_PREFIX; \
+    else \
+      echo "sccache: disk cache in $SCCACHE_DIR"; \
+    fi; \
+    cargo build --locked --release --bins -p tsukuyomi -p tsukuyomi-toolserver; \
+    mkdir -p /out; \
+    cp target/release/tsukuyomi target/release/tsukuyomi-toolserver /out/; \
+    sccache --show-stats
 
 # The runtime. glibc, because the build is a glibc build and a musl image would need a second
 # toolchain rather than a second stage. Slim plus the tools a coworker is expected to have:
