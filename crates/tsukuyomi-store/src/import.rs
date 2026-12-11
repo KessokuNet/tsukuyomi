@@ -73,6 +73,16 @@ pub struct Report {
     pub messages_with_person: usize,
     /// `pi_entries` rows seen, none of them written.
     pub pi_entries: usize,
+    /// pots' `about` edges seen, and how many of them carried what a row needs.
+    pub journal_edges: usize,
+    /// Edges written to `pots_about`.
+    pub journal_edges_written: usize,
+    /// Edges that could not be read (no id, no `in`, no `out`) and were therefore not written.
+    pub journal_edges_lost: usize,
+    /// `pi_conversations` rows this slice could not read (no `rid`, or a `record` that is not
+    /// JSON). Counted so an unreadable row is a number in the report, never a row that
+    /// quietly vanished.
+    pub pi_conversations_unreadable: usize,
     /// The mark the run stopped at.
     pub mark: Option<String>,
     /// Conversations the mark already covered.
@@ -111,8 +121,24 @@ enum Field {
     Null,
     /// A record id, which may be backticked.
     Id(String),
+    /// A datetime literal, `d'2026-12-05T…Z'`.
+    At(String),
     /// Anything else, unread by this slice.
     Other,
+}
+
+/// One of pots' journal edges, as the export spells it.
+#[derive(Debug, Clone)]
+struct AboutRow {
+    /// pots' own key for the edge (`about:<ulid>`), kept so the row can be written under it.
+    key: String,
+    /// Its `in`, verbatim: `journal:<id>`, and in this export also decision/finding/note/person/
+    /// remediation/runbook.
+    from: String,
+    /// Its `out`, verbatim: `host:`, `task_ref:`, and also infra/journal/person/project/service.
+    to: String,
+    /// When pots wrote one. Five of this export's twenty-one rows carry it, so it is optional.
+    at: Option<String>,
 }
 
 /// Read `export` and write what the first slice converts.
@@ -125,6 +151,7 @@ where
     let mut report = Report::default();
     let mut logs: BTreeMap<String, Vec<LogRow>> = BTreeMap::new();
     let mut pis: Vec<PiRow> = Vec::new();
+    let mut about: Vec<AboutRow> = Vec::new();
 
     let mut table = String::new();
     for line in text.lines() {
@@ -132,10 +159,22 @@ where
             table = name.trim().to_string();
             continue;
         }
-        if !line.starts_with("INSERT [") {
+        // pots writes relation tables as `INSERT RELATION [`, and the export's `about` edges are
+        // one of those. Matching only `INSERT [` would read every row except the ones this pass
+        // exists for.
+        if !line.starts_with("INSERT [") && !line.starts_with("INSERT RELATION [") {
             continue;
         }
         match table.as_str() {
+            "about" => {
+                for row in rows(line, "about") {
+                    report.journal_edges += 1;
+                    match about_row(row) {
+                        Some(row) => about.push(row),
+                        None => report.journal_edges_lost += 1,
+                    }
+                }
+            }
             "pots_gw_messages" => {
                 for row in rows(line, "pots_gw_messages") {
                     report.messages += 1;
@@ -158,6 +197,8 @@ where
                     report.pi_conversations += 1;
                     if let Some(row) = pi_row(row) {
                         pis.push(row);
+                    } else {
+                        report.pi_conversations_unreadable += 1;
                     }
                 }
             }
@@ -169,11 +210,15 @@ where
     }
 
     report.conversations = logs.len();
-    report.parented = pis.iter().filter(|row| row.parent.is_some()).count();
-    if options.dry_run {
+    report.parented = pis.iter().filter(|row| row.parent.is_some()).count();    if options.dry_run {
         report.entries = logs.values().flatten().filter(|row| row.text.is_some()).count();
         return Ok(report);
     }
+
+    // Job 1 of the edges (docs/import.md): pots' own edges, verbatim, before anything that could
+    // resolve them into this schema's `about`. They are independent of the conversation walk and
+    // of its mark, because they are keyed by pots' own ids and a rerun rewrites them.
+    report.journal_edges_written = write_about(store, &about).await?;
 
     // One ordered walk over both kinds of conversation, so the mark is a single place and a run
     // that stops leaves a resume point that means something.
@@ -299,6 +344,67 @@ where
     Ok(report)
 }
 
+/// One of pots' edges: its key, its two addresses as strings, and its time when it has one.
+///
+/// Nothing here is resolved into this schema's `about`: that relation is `memory ->
+/// person|place|conversation`, its endpoints are enforced, and pots' `journal -> …` edges would be
+/// refused and would mean something else. They are kept verbatim (0012) so the provenance exists
+/// if someone later widens `about` or models the journal.
+fn about_row(row: &str) -> Option<AboutRow> {
+    let key = id_field(row, "about")?;
+    let key = key.strip_prefix("about:").unwrap_or(&key).to_string();
+    if key.is_empty() {
+        return None;
+    }
+    Some(AboutRow {
+        key,
+        from: string_field(row, "in")?,
+        to: string_field(row, "out")?,
+        at: match field(row, "at") {
+            Some(Field::At(at)) => Some(at),
+            Some(Field::Str(at)) => Some(at),
+            _ => None,
+        },
+    })
+}
+
+async fn write_about<C>(store: &TypedStore<C>, edges: &[AboutRow]) -> Result<usize>
+where
+    C: surrealdb::Connection,
+{
+    // UPSERT on pots' own key, so a rerun rewrites the same rows instead of adding new ones.
+    // Batched because the edges are provenance: one request per edge would make a large dump one
+    // round trip per row for rows nobody reads on the turn's path.
+    let mut written = 0;
+    for batch in edges.chunks(200) {
+        let mut body = String::new();
+        for edge in batch {
+            // The key is pots' ULID, and the two addresses are carried as strings: 0012 makes the
+            // table schemaless on purpose, and the reader returns `in`/`out` verbatim.
+            let at = edge
+                .at
+                .as_deref()
+                .map(|at| format!(", at = type::datetime({})", serde_json::json!(at)))
+                .unwrap_or_default();
+            body.push_str(&format!(
+                "UPSERT pots_about:{} SET in = {}, out = {}{at};\n",
+                edge.key,
+                serde_json::json!(edge.from),
+                serde_json::json!(edge.to),
+            ));
+        }
+        store
+            .client()
+            .query(body)
+            .await
+            .map_err(|error| Error::Store(format!("writing pots_about: {error}")))?
+            .check()
+            .map_err(|error| Error::Store(format!("writing pots_about: {error}")))?;
+        written += batch.len();
+    }
+    Ok(written)
+}
+
 /// `true` when the row's text is worth an entry.
 fn log_row(row: &str) -> Option<LogRow> {
     let place = string_field(row, "place")?;
@@ -402,6 +508,14 @@ fn read_value(text: &str) -> Field {
             Field::Id(rest[..end].to_string())
         }
         _ => {
+            // A datetime literal, `d'2026-12-05T12:06:05.77Z'`. Only the edges' `at` uses it here.
+            if let Some(inner) = text
+                .strip_prefix('d')
+                .and_then(|rest| rest.strip_prefix('\''))
+                .and_then(|rest| rest.split('\'').next())
+            {
+                return Field::At(inner.to_string());
+            }
             let token: String = text
                 .chars()
                 .take_while(|c| !matches!(c, ',' | '}' | '\n'))
@@ -421,10 +535,17 @@ fn read_value(text: &str) -> Field {
 }
 
 /// `rows` is every row of `table` on an INSERT line.
+///
+/// A row is a `{ … }` object; what identifies it is its `id` field, which is not the first field in
+/// either table this reads (`about` puts `at` before it, the log puts `synced_at` and `address`).
+/// So the scan records the last `{` seen outside a string and attributes the marker to that
+/// object: slicing from the marker would drop every field ahead of the id — which for `about` is
+/// its `at`, and 5 of the export's 21 edges would silently lose their time.
 fn rows<'a>(line: &'a str, table: &str) -> Vec<&'a str> {
     let marker = format!("id: {table}:");
     let bytes = line.as_bytes();
     let mut starts: Vec<usize> = Vec::new();
+    let mut open: Option<usize> = None;
     let mut i = 0;
     let mut quote: Option<u8> = None;
     while i < bytes.len() {
@@ -446,15 +567,14 @@ fn rows<'a>(line: &'a str, table: &str) -> Vec<&'a str> {
                     i += 1;
                     continue;
                 }
-                // The row begins at the `{` or `,` before the id field, with the spaces the
-                // export puts between them: `{ id: …,` and `, id: …` both occur.
-                let mut start = i;
-                while start > 0 && bytes[start - 1] == b' ' {
-                    start -= 1;
+                if byte == b'{' {
+                    open = Some(i);
+                    i += 1;
+                    continue;
                 }
-                let boundary = start > 0 && matches!(bytes[start - 1], b'{' | b',');
-                if boundary && line[i..].starts_with(&marker) {
-                    starts.push(start - 1);
+                if line[i..].starts_with(&marker) {
+                    // The object this marker belongs to, not the marker's own position.
+                    starts.push(open.unwrap_or_else(|| i.saturating_sub(1)));
                     i += marker.len();
                     continue;
                 }
@@ -462,6 +582,7 @@ fn rows<'a>(line: &'a str, table: &str) -> Vec<&'a str> {
             }
         }
     }
+    starts.dedup();
     let mut out = Vec::with_capacity(starts.len());
     for (position, start) in starts.iter().enumerate() {
         let end = starts.get(position + 1).copied().unwrap_or(line.len());
@@ -695,6 +816,26 @@ mod tests {
         let row = r#"{ id: pots_gw_messages:`x:1`, at: 1, channel: 'x', from_me: 0, place: 'x', reply_to: NULL, seq: 1, text: "" }"#;
         let read = log_row(row).expect("a log row");
         assert!(read.text.is_none());
+    }
+
+    /// pots' edges: its own key, both addresses verbatim, and a time only when pots wrote one.
+    #[test]
+    fn an_about_row_keeps_its_addresses_and_its_optional_time() {
+        let timed = r#"{ at: d'2026-12-05T12:06:05.771918333Z', id: about:1we7, in: journal:wp3c, out: task_ref:239 }"#;
+        let read = about_row(timed).expect("an edge");
+        assert_eq!(read.key, "1we7");
+        assert_eq!(read.from, "journal:wp3c");
+        assert_eq!(read.to, "task_ref:239");
+        assert_eq!(read.at.as_deref(), Some("2026-12-05T12:06:05.771918333Z"));
+
+        // Five of the export's twenty-one edges carry no `at`; one of these two must survive.
+        let untimed = r#"{ id: about:3f5y, in: journal:fx4a, out: host:kaguya }"#;
+        let read = about_row(untimed).expect("an edge with no time");
+        assert_eq!(read.at, None);
+
+        // A row with no `out` is not an edge: counted lost, never written as a half edge.
+        assert!(about_row(r#"{ id: about:c2jq, in: person:q7 }"#).is_none());
+        assert!(about_row(r#"{ in: journal:a, out: host:b }"#).is_none());
     }
 
     /// `pi_conversations` in this export names an owner and never a parent.

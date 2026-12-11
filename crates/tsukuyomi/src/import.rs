@@ -60,10 +60,14 @@ fn print(report: &Report, dry_run: bool, namespace: &str, database: &str) {
     println!("    naming a sender (not converted here): {}", report.messages_with_person);
     println!("    entries written:            {}", report.entries);
     println!("  pi_conversations:             {}", report.pi_conversations);
+    println!("    unreadable (not converted): {}", report.pi_conversations_unreadable);
     println!("    written as pots:<rid>:      {}", report.pi_conversations_written);
     println!("    naming a parent:            {}", report.parented);
     println!("    parent not in the export:   {}", report.parent_lost);
     println!("  pi_entries (counted only):    {}", report.pi_entries);
+    println!("  pots_about edges:             {}", report.journal_edges);
+    println!("    written verbatim:           {}", report.journal_edges_written);
+    println!("    unreadable (not written):   {}", report.journal_edges_lost);
     println!("  already past the mark:        {}", report.resumed_past);
     match &report.mark {
         Some(mark) => println!("  sweep:import mark:            {mark}"),

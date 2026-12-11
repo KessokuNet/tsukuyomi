@@ -22,8 +22,12 @@ Verified in this checkout, not assumed:
 
 There are **two graphs**, and they are not the same one:
 
-* pots has `about` with about 3,100 edges, and they are `journal -> task_ref|host` — journal
-  provenance. It has no `cited` table at all.
+* pots has `about`: 21 edges in the export this document is measured against, and they are not
+  only `journal -> task_ref|host` — the dump also holds `decision`, `finding`, `note`, `person`,
+  `remediation` and `runbook` on the `in` side and `infra`, `journal`, `person`, `project` and
+  `service` on the `out` side. Journal provenance, whatever the endpoints. It has no `cited`
+  table at all. (Earlier notes here said “about 3,100”: that was a count of a different database,
+  not of this dump, and it is corrected rather than repeated.)
 * this runtime's `about` is `IN memory OUT person|place|conversation`, and `cited` is
   `IN memory OUT entry` (`0005_knowledge.surql:47,52`).
 
@@ -101,8 +105,20 @@ millisecond.
 
 Three separate jobs, in this order:
 
-1. **pots' own edges, verbatim.** `pots_about` as described above. Nothing is rewritten and
-   nothing is dropped; the report counts them and says they are journal provenance.
+1. **pots' own edges, verbatim.** The source table is pots' `about`, a `RELATION` table written
+   as `INSERT RELATION [`. Each row becomes a `pots_about` row under pots' own key, with `in` and
+   `out` carried as strings — not as record links — and `at` kept when pots wrote one. Nothing is
+   rewritten and nothing is dropped: a row missing an id, an `in` or an `out` is not an edge, and
+   it is counted in the report rather than written as a half edge. The table is schemaless on
+   purpose (0012), so a wider `in`/`out` vocabulary does not need a schema change.
+
+   This pass is keyed by pots' ids rather than the conversation mark, so it runs on every import
+   and is idempotent by construction: a rerun `UPSERT`s the same keys.
+
+   Measured on the export (not remembered): 21 edges, `in` on journal, decision, finding, note,
+   person, remediation and runbook; `out` on host, task_ref, service, infra, journal, person and
+   project; 5 of the 21 carry an `at`. The reader returns that as it was, edges without a time
+   included.
 2. **`about` from `memory.user_id`.** One edge `memory -> person` per memory whose `user_id` is
    a real person, with the `person` row created on first sight and keyed by its handle plus its
    address list. A memory whose `user_id` is the bot itself gets no edge, and `agent_id` never
@@ -243,16 +259,21 @@ import: pots export on tsukuyomi_typetest/pots_import_real
     naming a sender (not converted here): 1000
     entries written:            995
   pi_conversations:             761
+    unreadable (not converted): 0
     written as pots:<rid>:      761
     naming a parent:            0
     parent not in the export:   0
   pi_entries (counted only):    1000
+  pots_about edges:             21
+    written verbatim:           21
+    unreadable (not written):   0
   already past the mark:        0
   sweep:import mark:            pots:99435
 ```
 
 Converted: 9 log conversations and their 995 messages with text, 761 `pots:<rid>` conversations,
-and the `place` rows those 9 conversations point at. Not converted, and why: 5 messages with no
+21 `pots_about` edges, and the `place` rows those 9 conversations point at. Not converted, and
+why: 5 messages with no
 `text` field at all (`discord:#1032599583668322314`'s 5 messages all lack it, so that conversation
 exists with 0 entries and the report counts them as `with no text`), 1,000 messages naming a
 sender (the `person` table is its own conversion; a `sender` link without it would point at

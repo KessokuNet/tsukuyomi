@@ -1,15 +1,20 @@
 //! What the pots import kept that this runtime does not otherwise model.
 //!
-//! `pots_about` (0012) holds pots' own edges — `journal -> task_ref|host`, about 3,100 of them —
-//! copied verbatim when the store was migrated. They are provenance, not memory edges: this
-//! runtime's `about` is `IN memory OUT person|place|conversation` and refuses them (measured, not
-//! assumed). Nothing here reads them to decide anything, and nothing should: they are pots'
-//! journal graph, and the runtime has no journal.
+//! `pots_about` (0012) holds pots' own edges, copied verbatim when the store was migrated. They
+//! are provenance, not memory edges: this runtime's `about` is `IN memory OUT
+//! person|place|conversation` and refuses them (measured, not assumed). Nothing here reads them
+//! to decide anything, and nothing should: they are pots' graph, and the runtime has no journal.
+//!
+//! What the export actually holds, measured rather than remembered: 21 edges, with `in` on
+//! `journal`, `decision`, `finding`, `note`, `person`, `remediation` and `runbook`, and `out` on
+//! `host`, `task_ref`, `service`, `infra`, `journal`, `person` and `project`. Five of the 21 carry
+//! an `at`; the rest do not, which is why [`JournalEdge::at`] is optional and why an edge with no
+//! time is not hidden behind those that have one.
 //!
 //! This module is the one door to them anyway, for two reasons. A table with no reader is a table
-//! nobody can check survived the move, and the report that says "3,100 edges preserved" is only
-//! worth something if a person can look. And a later decision — widen `about`, or model the
-//! journal — needs a typed way in rather than ad-hoc SQL.
+//! nobody can check survived the move, and a report that says "edges preserved" is only worth
+//! something if a person can look. And a later decision — widen `about`, or model the journal —
+//! needs a typed way in rather than ad-hoc SQL.
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
