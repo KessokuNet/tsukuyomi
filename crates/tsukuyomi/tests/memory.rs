@@ -544,3 +544,72 @@ async fn the_extraction_pass_files_what_the_turn_said() {
         "{hits:?}"
     );
 }
+
+#[tokio::test]
+async fn a_turn_is_given_what_the_bot_knows_not_the_conversation_log() {
+    const KNOWN: &str = "recall_known";
+    let Some(memories) = live(KNOWN, "recall of what is known").await else {
+        return;
+    };
+    memories
+        .remember(
+            "Cappy deploys from the release branch, never from main.",
+            "preference",
+            false,
+            None,
+        )
+        .await
+        .expect("a fact");
+    // A line of some conversation, with the vector the sweep would have made of it. The
+    // question is that same vector, so it is the nearest thing in the store.
+    let vector: Vec<f32> = vec![0.01; DIMENSIONS];
+    let made = memories
+        .sql(
+            "CREATE conversation:test SET key = 'discord:#test';\n\
+             CREATE entry:test SET conversation = conversation:test, seq = 0, \
+               role = 'user', text = 'the release branch is a secret handshake';\n\
+             CREATE embedding CONTENT { source: entry:test, column: 'text', \
+               document: '{}', embedded_text: 'the release branch is a secret handshake', \
+               embedding: $v, hash: 'test', model: 'test' };",
+            &[("v".to_string(), json!(vector))],
+        )
+        .await
+        .expect("the rows");
+    for answer in &made {
+        assert!(answer.ok(), "a row was refused: {}", answer.result);
+    }
+
+    // The bot asking searches the log: it may want what was said.
+    let on_log = memories
+        .recall(
+            "the release branch is a secret handshake",
+            None,
+            6,
+            Some(&vector),
+        )
+        .await
+        .expect("a search");
+    assert!(
+        on_log.iter().any(|hit| hit.id == "entry:test"),
+        "the log is the bot's to search: {on_log:?}"
+    );
+
+    // A turn does not: what it is given is what the bot knows.
+    let known = memories
+        .recall_known(
+            "the release branch is a secret handshake",
+            None,
+            6,
+            Some(&vector),
+        )
+        .await
+        .expect("a search");
+    assert!(
+        !known.iter().any(|hit| hit.id == "entry:test"),
+        "a conversation line must not be pushed into a turn: {known:?}"
+    );
+    assert!(
+        known.iter().any(|hit| hit.text.contains("release branch")),
+        "the memory is what a turn is given: {known:?}"
+    );
+}

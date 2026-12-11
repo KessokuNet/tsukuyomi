@@ -114,7 +114,7 @@ impl Recall {
             },
         };
         self.memories
-            .recall(question, None, FACTS, vector.as_deref())
+            .recall_known(question, None, FACTS, vector.as_deref())
             .await
     }
 

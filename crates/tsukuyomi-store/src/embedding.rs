@@ -215,7 +215,7 @@ impl Memories {
     /// The `limit` kept texts nearest `vector`, nearest first, as recall's vector pass: a
     /// superseded memory is left out, and with `about` only memories about that address are
     /// kept.
-    pub(crate) fn nearest_query(vector: &[f32], about: bool, limit: usize) -> String {
+    pub(crate) fn nearest_query(vector: &[f32], about: bool, limit: usize, logs: bool) -> String {
         // The index is approximate and the filters come after it, so it is asked for more
         // than is kept.
         let k = (limit * 4).max(40);
@@ -223,6 +223,11 @@ impl Memories {
         let mut filter = String::from(
             "record::exists(source) AND (record::tb(source) != 'memory' OR source.superseded_by IS NONE)",
         );
+        if !logs {
+            // `source` is what the inner select projects; `kind` is not, and a filter on a
+            // field the subquery does not carry matches NONE and drops nothing.
+            filter.push_str(" AND record::tb(source) != 'entry'");
+        }
         if about {
             filter.push_str(
                 " AND source INSIDE (SELECT VALUE in FROM about WHERE out.address = $about)",
@@ -299,12 +304,18 @@ mod tests {
 
     #[test]
     fn the_nearest_pass_asks_for_more_than_it_keeps_and_filters_after() {
-        let query = Memories::nearest_query(&[0.5, 0.25], false, 8);
+        let query = Memories::nearest_query(&[0.5, 0.25], false, 8, true);
         assert!(query.contains("<|40,64|> [0.5,0.25]"), "{query}");
         assert!(query.contains("source.superseded_by IS NONE"), "{query}");
         assert!(!query.contains("$about"), "{query}");
         assert!(query.ends_with("ORDER BY distance LIMIT 8;"), "{query}");
-        let about = Memories::nearest_query(&[0.5], true, 20);
+        // What a turn is given leaves the conversation log out; what the bot asks for does
+        // not.
+        let known = Memories::nearest_query(&[0.5], false, 8, false);
+        assert!(known.contains("record::tb(source) != 'entry'"), "{known}");
+        assert!(!query.contains("record::tb(source) != 'entry'"), "{query}");
+
+        let about = Memories::nearest_query(&[0.5], true, 20, true);
         assert!(about.contains("<|80,64|>"), "{about}");
         assert!(about.contains("out.address = $about"), "{about}");
     }

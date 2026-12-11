@@ -25,7 +25,10 @@ use tsukuyomi_core::{Error, Result};
 
 use crate::{StatementResult, SurrealRunStore};
 
-/// The runtime's history, which recall leaves out: the bot reads it with SQL when it wants it.
+/// Tables recall never searches by words: the loop's own bookkeeping, and the conversation
+/// log, whose lines are reachable through the vector pass alone (and, for a turn, not at
+/// all: `recall_known` keeps them out of that pass too). The bot reads the log with SQL when
+/// it wants it.
 const UNSEARCHED: &[&str] = &["entry", "span", "trace", "step", "tool_call"];
 
 /// Reciprocal rank fusion's constant, pots' and the literature's.
@@ -211,6 +214,35 @@ impl Memories {
         limit: usize,
         vector: Option<&[f32]>,
     ) -> Result<Vec<Hit>> {
+        self.recall_over(question, about, limit, vector, true).await
+    }
+
+    /// The same search over what the bot *knows* — its memories and the tables it made —
+    /// leaving the conversation log out. This is what a turn is given before it runs: a
+    /// transcript is where the bot is, and another channel's messages pushed into this one's
+    /// prompt are not recall, they are eavesdropping. `recall` still searches the log, because
+    /// the bot may ask what was said.
+    pub async fn recall_known(
+        &self,
+        question: &str,
+        about: Option<&str>,
+        limit: usize,
+        vector: Option<&[f32]>,
+    ) -> Result<Vec<Hit>> {
+        self.recall_over(question, about, limit, vector, false)
+            .await
+    }
+
+    /// The search both forms share; `logs` says whether the conversation's own entries are
+    /// part of what may match.
+    async fn recall_over(
+        &self,
+        question: &str,
+        about: Option<&str>,
+        limit: usize,
+        vector: Option<&[f32]>,
+        logs: bool,
+    ) -> Result<Vec<Hit>> {
         let terms = terms(question);
         let mut passes = if terms.is_empty() {
             Vec::new()
@@ -239,7 +271,7 @@ impl Memories {
             .map(|(table, column)| pass(table, column, terms.len(), about.is_some(), limit))
             .collect();
         if let Some(vector) = vector {
-            query.push(Self::nearest_query(vector, about.is_some(), limit));
+            query.push(Self::nearest_query(vector, about.is_some(), limit, logs));
         }
         span.record("passes", passes.len());
         let answers = self.sql(&query.join("\n"), &vars).await?;
