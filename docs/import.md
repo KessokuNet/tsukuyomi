@@ -113,7 +113,9 @@ Three separate jobs, in this order:
    purpose (0012), so a wider `in`/`out` vocabulary does not need a schema change.
 
    This pass is keyed by pots' ids rather than the conversation mark, so it runs on every import
-   and is idempotent by construction: a rerun `UPSERT`s the same keys.
+   and is idempotent by construction: a rerun `UPSERT`s the same keys, and `at` is written *and
+   cleared* — an edge whose time pots dropped loses it here too, rather than keeping a value its
+   source no longer has (`tests/import.rs`, “an edge that loses its time”).
 
    Measured on the export (not remembered): 21 edges, `in` on journal, decision, finding, note,
    person, remediation and runbook; `out` on host, task_ref, service, infra, journal, person and

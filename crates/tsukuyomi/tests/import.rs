@@ -304,3 +304,59 @@ async fn a_limited_run_stops_on_a_mark_and_the_next_one_continues() {
     assert_eq!(second.conversations_written, 1, "{second:?}");
     assert_eq!(second.pi_conversations_written, 2, "{second:?}");
 }
+
+/// A rerun over a changed export must not keep a time the source no longer has: the upsert is on
+/// pots' key and `at` is set *and cleared*, so an edge that loses its `at` loses it here too.
+#[tokio::test]
+async fn an_edge_that_loses_its_time_loses_it_on_reimport() {
+    let Some((config, _dir)) = scratch("pots_import_changed").await else { return };
+    let db = typed::connect(&config).await.expect("a connection");
+    let store = typed::TypedStore::new(db);
+    let dir = tempfile::tempdir().expect("a temporary directory");
+
+    // The export as it first was: one edge, with pots' time on it.
+    let first = dir.path().join("first.surql");
+    std::fs::write(
+        &first,
+        "-- TABLE DATA: about\nINSERT RELATION [ { at: d'2026-12-05T12:06:05.771918333Z', \
+         id: about:staleTime0000000000000, in: journal:wp3c, out: host:kaguya } ]\n",
+    )
+    .expect("the first export");
+    let written = import::run(&store, &first, &Options::default())
+        .await
+        .expect("the first import");
+    assert_eq!(written.journal_edges_written, 1, "{written:?}");
+
+    let kept = tsukuyomi_store::KeptEdges::new(SurrealRunStore::new(config.clone()));
+    let edges = kept.journal_edges(10).await.expect("the kept edge");
+    assert_eq!(edges.len(), 1, "{edges:?}");
+    assert!(
+        edges[0].at.is_some(),
+        "the first import keeps pots' time: {edges:?}"
+    );
+
+    // The same edge, in an export where pots dropped the time.
+    let second = dir.path().join("second.surql");
+    std::fs::write(
+        &second,
+        "-- TABLE DATA: about\nINSERT RELATION [ { id: about:staleTime0000000000000, \
+         in: journal:wp3c, out: host:kaguya } ]\n",
+    )
+    .expect("the second export");
+    let rewritten = import::run(&store, &second, &Options::default())
+        .await
+        .expect("the reimport");
+    assert_eq!(rewritten.journal_edges_written, 1, "{rewritten:?}");
+
+    let edges = kept.journal_edges(10).await.expect("the rewritten edge");
+    assert_eq!(edges.len(), 1, "still one edge: {edges:?}");
+    assert_eq!(
+        edges[0].at, None,
+        "the time the source no longer has is gone, not kept: {edges:?}"
+    );
+    assert_eq!(
+        kept.journal_edge_count().await.expect("the edge count"),
+        1,
+        "the rerun rewrote the row rather than adding one"
+    );
+}

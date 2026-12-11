@@ -400,11 +400,15 @@ where
         for edge in batch {
             // The key is pots' ULID, and the two addresses are carried as strings: 0012 makes the
             // table schemaless on purpose, and the reader returns `in`/`out` verbatim.
-            let at = edge
-                .at
-                .as_deref()
-                .map(|at| format!(", at = type::datetime({})", serde_json::json!(at)))
-                .unwrap_or_default();
+            //
+            // `at` is set *and cleared*: a rerun over an export where pots dropped an edge's time
+            // must leave the row without one, or the row keeps a time its source no longer has
+            // and the import is only idempotent on the fields that happened to be present both
+            // times. In a schemaless row `at = NONE` removes the field.
+            let at = match edge.at.as_deref() {
+                Some(at) => format!(", at = type::datetime({})", serde_json::json!(at)),
+                None => ", at = NONE".to_string(),
+            };
             body.push_str(&format!(
                 "UPSERT pots_about:{} SET in = {}, out = {}{at};\n",
                 edge.key,
