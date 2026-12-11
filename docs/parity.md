@@ -130,7 +130,7 @@ And one working rule, in `AGENTS.md`: one cargo job at a time, through pueue.
 | pots | tsukuyomi | status |
 | --- | --- | --- |
 | terminal, `pots chat` | `platforms/terminal.rs` | Runs |
-| Discord: gateway, DM and mention, send, edit, react, threads | `platforms/discord.rs`, `send`/`react`/`call` over the platform's own API | Runs |
+| Discord: gateway, DM and mention, send, edit, react, threads, typing | `platforms/discord.rs`, `send`/`react`/`call` over the platform's own API; the turn's answer posted plainly (a reply is the bot's `send` to a message); the channel shows the bot typing while its turn works | Runs |
 | Discord: buttons, menus and forms | components posted with `call`; a click, a choice or a submission is acknowledged within Discord's 3 seconds and arrives in words at `#<channel>/<message>?interaction=<id>`; a `form:<name>` button opens the bot folder's `forms/<name>.json` at once (pots stores forms in `gw_forms`; here they are files the agent writes) | Runs; components on a reply are the replied-to person's, and anyone else's click is refused privately without a wake and `[agent].admins` may use any (pots records this in `gw_component_gates`; tsukuyomi reads it from the reply); pots' admin slash commands (`/compact`, `/page-turn`) are absent; no slash commands, no `pots form post` shorthand |
 | A2A in: `message/send` answered with a `Message` | `wire.rs`, `platforms/a2a.rs`, bearer token, generated card | Runs; `message/stream` streams the turn as a stream-only task's artifact chunks and ends `completed` with the answer `Message`; task methods say not-found |
 | A2A out: calling another agent | `src/a2a/client.ts` in pots | Absent |

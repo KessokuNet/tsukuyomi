@@ -172,6 +172,7 @@ impl Platform for Discord {
             | EventTypeFlags::INTERACTION_CREATE;
 
         let seen = Arc::new(Mutex::new(Seen::default()));
+        let typing = Arc::new(Typing::default());
         let mut sends = JoinSet::new();
         let mut me: Option<Id<UserMarker>> = None;
         loop {
@@ -207,6 +208,7 @@ impl Platform for Discord {
                         Arc::clone(&wire),
                         Arc::clone(http),
                         Arc::clone(&seen),
+                        Arc::clone(&typing),
                         &created.message,
                         text,
                     ));
@@ -216,6 +218,7 @@ impl Platform for Discord {
                         Arc::clone(&wire),
                         Arc::clone(http),
                         Arc::clone(&seen),
+                        Arc::clone(&typing),
                         self.forms.clone(),
                         Arc::clone(&self.admins),
                         created.0,
@@ -409,6 +412,7 @@ fn answer(
     wire: Arc<Wire>,
     http: Arc<Client>,
     seen: Arc<Mutex<Seen>>,
+    typing: Arc<Typing>,
     message: &DiscordMessage,
     text: String,
 ) -> impl Future<Output = ()> + Send + 'static {
@@ -420,19 +424,24 @@ fn answer(
         &text,
     );
     sent.message.message_id = format!("#{channel}/{woke}");
-    deliver(wire, http, seen, channel, sent)
+    deliver(wire, http, seen, typing, channel, sent)
 }
 
 /// Send `sent` through the wire, and post the answer in `channel` the first time it is seen.
+/// The channel shows the bot typing for as long as the turn works.
 async fn deliver(
     wire: Arc<Wire>,
     http: Arc<Client>,
     seen: Arc<Mutex<Seen>>,
+    typing: Arc<Typing>,
     channel: Id<ChannelMarker>,
     sent: SendMessageRequest,
 ) {
     let params = a2a_server::ServiceParams::new();
-    let answer = match wire.send_message(&params, sent).await {
+    let working = Typing::start(&typing, &http, channel);
+    let answered = wire.send_message(&params, sent).await;
+    drop(working);
+    let answer = match answered {
         Ok(SendMessageResponse::Message(answer)) => answer,
         Ok(SendMessageResponse::Task(task)) => {
             tracing::warn!(task = %task.id, "a Discord message was answered with a task");
@@ -464,12 +473,88 @@ async fn deliver(
     }
 }
 
+/// How often the typing sign is renewed: Discord shows it for 10 seconds, or until the bot
+/// posts in the channel.
+const TYPING_EVERY: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// The channels a turn is working in, each with how many: while any is, the channel shows the
+/// bot typing, from one loop per channel however many turns wait there.
+#[derive(Default)]
+struct Typing {
+    working: Mutex<HashMap<Id<ChannelMarker>, usize>>,
+}
+
+/// One turn working in a channel; dropping it says the turn is done.
+struct Working {
+    typing: Arc<Typing>,
+    channel: Id<ChannelMarker>,
+}
+
+impl Typing {
+    /// A turn starts working in `channel`. The first one starts the loop that keeps the sign
+    /// up; the loop ends on its own when the last one is dropped.
+    fn start(typing: &Arc<Typing>, http: &Arc<Client>, channel: Id<ChannelMarker>) -> Working {
+        // A loop runs for as long as the channel has an entry, even at 0 while it sleeps, so
+        // only a channel with none needs a new one.
+        let first = {
+            let mut working = typing.lock();
+            match working.get_mut(&channel) {
+                Some(count) => {
+                    *count += 1;
+                    false
+                }
+                None => {
+                    working.insert(channel, 1);
+                    true
+                }
+            }
+        };
+        if first {
+            let (typing, http) = (Arc::clone(typing), Arc::clone(http));
+            tokio::spawn(async move {
+                loop {
+                    {
+                        let mut working = typing.lock();
+                        if working.get(&channel).is_none_or(|count| *count == 0) {
+                            working.remove(&channel);
+                            return;
+                        }
+                    }
+                    if let Err(error) = http.create_typing_trigger(channel).await {
+                        tracing::debug!(%error, %channel, "the typing sign could not be shown");
+                    }
+                    tokio::time::sleep(TYPING_EVERY).await;
+                }
+            });
+        }
+        Working {
+            typing: Arc::clone(typing),
+            channel,
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<Id<ChannelMarker>, usize>> {
+        self.working
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+impl Drop for Working {
+    fn drop(&mut self) {
+        if let Some(count) = self.typing.lock().get_mut(&self.channel) {
+            *count = count.saturating_sub(1);
+        }
+    }
+}
+
 /// Answer an interaction within Discord's 3 seconds, then send what it says through the wire:
 /// a click or a choice, a form's submission, or a form that would not open.
 async fn interaction(
     wire: Arc<Wire>,
     http: Arc<Client>,
     seen: Arc<Mutex<Seen>>,
+    typing: Arc<Typing>,
     forms: Option<PathBuf>,
     admins: Arc<[String]>,
     interaction: Interaction,
@@ -530,7 +615,7 @@ async fn interaction(
         Some(message) => format!("#{channel}/{message}?interaction={}", interaction.id),
         None => format!("#{channel}?interaction={}", interaction.id),
     };
-    deliver(wire, http, seen, channel, sent).await;
+    deliver(wire, http, seen, typing, channel, sent).await;
 }
 
 /// Whose components a message holds: the person it replies to, or anyone (`None`) when it
