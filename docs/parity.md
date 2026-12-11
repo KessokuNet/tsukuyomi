@@ -177,7 +177,7 @@ And one working rule, in `AGENTS.md`: one cargo job at a time, through pueue.
 | Transcript and checkpoint saved as one atomic step | `TypedRunStore::save`: one `BEGIN … COMMIT` request for the run, the new entries, the count and the cursor, guarded by a compare that what was read is unchanged (`transaction.rs`, `tests/typed_runs.rs`) | Runs |
 | The typed `conversation`/`run`/`entry` store behind the loop | `bot::run` drives the loop on `TypedRunStore`; append-only, a rewrite is refused; the old pair store remains only for `place` | Runs |
 | Outbox: every send has an id, so a crash does not send twice | none | Absent |
-| Recovery by scanning for pending work | none | Absent |
+| Recovery by scanning for pending work | wakes a stopped process left `running` go back to `pending` at start (`Schedule::requeue`); timers and routines need no recovery because the query is the queue | Partial — arrivals and the outbox are still not rows |
 | Bus | configured, nothing publishes or reads | Absent |
 | TLA+ models of inbox, outbox and debounce | none | Absent |
 
@@ -187,7 +187,7 @@ And one working rule, in `AGENTS.md`: one cargo job at a time, through pueue.
 | --- | --- | --- |
 | Children: `task` hands over a brief, a cap (50 by default), a result wake, a stop | `children.rs`, 17 lines | Stub |
 | A2A tasks: a task is a child, with status, history and artifact | task methods answer not-found | Stub |
-| Timers and routines: `next_at`, `routine_run`, failing suppression | schema only | Absent |
+| Timers and routines: `next_at`, `routine_run`, failing suppression | `timer`/`routine`/`routine_run`/`wake` as rows (`tsukuyomi-store/src/schedule.rs`), the `wake` and `routine` tools (pots' `pots__wake`/`pots__routine` shapes, plus a `place` because a tool has no context), and a clock (`clock.rs`) that every second turns what came due into a pending `wake` row and hands pending wakes to the hub; a wake is `running` while its turn runs and `done`/`skipped` after, and `running` wakes are requeued at start (`tests/schedule.rs`) | Partial — interval routines only (cron is refused), routines wake with a note (no command, child or timeout), and a wake's text is what the turn is told rather than a synthetic event |
 | Cancellation at a step boundary | `Stop::AfterFirstToolBatch` is a test seam | Absent |
 
 ### Memory and recall
@@ -259,8 +259,9 @@ depend on each other.
 2. **Inbox on the bus, then the gate.** Publish the arrival, write the entry,
    apply the cheap rule, ask the judge, and let a wake be refused. A turn that
    decides to say nothing is the normal case, not an error.
-3. **The wake queue, timers and routines.** The same JetStream stream carries
-   wakes; a due timer records the wake it made; recovery scans for pending work.
+3. **The wake queue, timers and routines.** *Timers, routines and the `wake` row run
+   (`schedule.rs`, `clock.rs`); a due timer records the wake it made, and wakes left
+   `running` are requeued at start. Left: the bus as the wake path, and cron.*
 4. **Children, and with them A2A tasks.** The cap, the brief, the result wake and
    a stop that reaches descendants. This is also the answer to `message/send`
    outliving its request.

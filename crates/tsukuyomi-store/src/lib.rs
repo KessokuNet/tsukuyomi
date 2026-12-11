@@ -30,6 +30,7 @@
 
 pub mod embedding;
 pub mod memory;
+pub mod schedule;
 pub mod model;
 pub mod runs;
 pub mod transaction;
@@ -46,6 +47,7 @@ use tsukuyomi_core::{Checkpoint, Error, Result, RunStore, Stored, TurnState};
 
 pub use embedding::{DIMENSIONS, Pending};
 pub use memory::{Hit, Kept, Memories};
+pub use schedule::Schedule;
 pub use runs::TypedRunStore;
 pub use transaction::{Committed, Slot, Transaction, transaction};
 pub use typed::TypedStore;

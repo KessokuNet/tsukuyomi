@@ -53,6 +53,7 @@
 pub mod agent;
 pub mod bot;
 pub mod channels;
+pub mod clock;
 pub mod children;
 pub mod config;
 pub mod embed;
@@ -68,6 +69,7 @@ pub mod recall;
 pub mod provider;
 pub mod schema;
 mod text;
+pub mod wake_tools;
 pub mod wakes;
 pub mod wire;
 pub mod wiring;

@@ -1,0 +1,196 @@
+//! The timetable against the live server: a timer armed, come due, fired into a wake, taken and
+//! settled, and a routine that repeats.
+//!
+//! Prints `schedule: SKIPPED` without `SURREALDB_AUTH`; a skip is not a pass.
+
+use chrono::{TimeDelta, Utc};
+use tsukuyomi::schema;
+use tsukuyomi_store::{SurrealConfig, SurrealRunStore, Schedule, typed};
+
+const NAMESPACE: &str = "tsukuyomi_typetest";
+const DATABASE: &str = "schedule_timer";
+
+fn address() -> Option<SurrealConfig> {
+    tsukuyomi::env::load().expect("the .env, when there is one, is readable");
+    let secret = std::env::var("SURREALDB_AUTH")
+        .or_else(|_| std::env::var("SURREAL_AUTH"))
+        .ok()?;
+    let file = tsukuyomi::config::Config::load().expect("the configuration file, when there is one");
+    let mut config = file.store().expect("a store configuration");
+    config.namespace = NAMESPACE.to_string();
+    config.database = DATABASE.to_string();
+    config.auth = tsukuyomi_store::Auth::from_secret(&secret);
+    Some(config)
+}
+
+/// The live timetable, its scratch database made and on the schema.
+///
+/// Each test takes its own database: they run in parallel, and one `REMOVE DATABASE` under
+/// another test's feet is a write conflict, not a test.
+async fn live(database: &str) -> Option<Schedule> {
+    let Some(mut config) = address() else {
+        println!("schedule: SKIPPED — no SURREALDB_AUTH/SURREAL_AUTH in the environment");
+        return None;
+    };
+    config.database = database.to_string();
+    println!("schedule: {} on {NAMESPACE}/{database}", config.url);
+    let db = typed::connect(&config).await.expect("a connection");
+    db.query(format!("REMOVE DATABASE IF EXISTS {database};"))
+        .await
+        .and_then(|response| response.check())
+        .expect("removing the scratch database");
+    schema::bootstrap(&db, database).await.expect("a database");
+    schema::sync(&db).await.expect("applying the schema");
+    Some(Schedule::new(SurrealRunStore::new(config)))
+}
+
+#[tokio::test]
+async fn a_timer_comes_due_makes_a_wake_and_is_settled() {
+    let Some(schedule) = live(DATABASE).await else {
+        return;
+    };
+    let place = "discord:#test";
+    let due = Utc::now() - TimeDelta::seconds(1);
+    let timer = schedule
+        .arm(place, due, "say hi", Some("request-1"))
+        .await
+        .expect("a timer");
+    assert!(timer.starts_with("timer:"), "{timer}");
+    // Arming the same request twice is one timer, as pots' wakes are.
+    assert_eq!(
+        schedule
+            .arm(place, Utc::now(), "say hi", Some("request-1"))
+            .await
+            .expect("the same timer"),
+        timer
+    );
+
+    let armed = schedule.armed(place).await.expect("what is armed");
+    assert_eq!(armed.len(), 1, "{armed:?}");
+    assert_eq!(armed[0].note.as_deref(), Some("say hi"));
+    // Another place's armed timers are its own.
+    assert!(schedule.armed("discord:#other").await.expect("a read").is_empty());
+
+    let due_now = schedule.due_timers(Utc::now(), 10).await.expect("what is due");
+    assert!(due_now.iter().any(|due| due.id == timer), "{due_now:?}");
+
+    let wake = schedule
+        .fire(&timer, place, "say hi")
+        .await
+        .expect("a wake");
+    assert!(wake.starts_with("wake:"), "{wake}");
+    assert!(
+        !schedule
+            .due_timers(Utc::now(), 10)
+            .await
+            .expect("a read")
+            .iter()
+            .any(|due| due.id == timer),
+        "a fired timer is not due again"
+    );
+
+    let pending = schedule.pending(10).await.expect("the queue");
+    let made = pending
+        .iter()
+        .find(|pending| pending.id == wake)
+        .expect("the wake it made");
+    assert_eq!(made.place, place);
+    assert_eq!(made.text, "say hi");
+    assert_eq!(made.reason, "timer");
+
+    schedule.running(&wake).await.expect("taken");
+    assert!(
+        !schedule
+            .pending(10)
+            .await
+            .expect("a read")
+            .iter()
+            .any(|pending| pending.id == wake),
+        "a wake being run is not handed out again"
+    );
+    schedule.finished(&wake, true).await.expect("settled");
+
+    // A second timer, cancelled before it comes due.
+    let other = schedule
+        .arm(place, Utc::now() + TimeDelta::hours(1), "later", None)
+        .await
+        .expect("a timer");
+    assert!(schedule.cancel(&other).await.expect("cancelled"));
+    assert!(!schedule.cancel(&other).await.expect("cancelled twice"));
+    assert!(schedule.armed(place).await.expect("a read").is_empty());
+}
+
+#[tokio::test]
+async fn a_routine_repeats_and_keeps_its_firings() {
+    let Some(schedule) = live("schedule_routine").await else {
+        return;
+    };
+    let place = "discord:#test";
+    let id = schedule
+        .set_routine(
+            "standup",
+            Some(place),
+            Some(60_000),
+            None,
+            Some("standup time"),
+            Some(Utc::now() - TimeDelta::seconds(1)),
+        )
+        .await
+        .expect("a routine");
+    assert!(id.starts_with("routine:"), "{id}");
+
+    let due = schedule.due_routines(Utc::now(), 10).await.expect("what is due");
+    assert_eq!(due.len(), 1, "{due:?}");
+    assert_eq!(due[0].name, "standup");
+    assert_eq!(due[0].place.as_deref(), Some(place));
+
+    let wake = schedule
+        .wake(place, "standup time", "timer", None)
+        .await
+        .expect("a wake");
+    schedule.routine_ran(&id, &wake).await.expect("a run row");
+    let next = Utc::now() + TimeDelta::minutes(1);
+    schedule
+        .advance_routine(&id, Some(next))
+        .await
+        .expect("advanced");
+    assert!(
+        schedule
+            .due_routines(Utc::now(), 10)
+            .await
+            .expect("a read")
+            .is_empty(),
+        "a routine whose next firing is ahead is not due"
+    );
+
+    let routines = schedule.routines().await.expect("the routines");
+    assert_eq!(routines.len(), 1, "{routines:?}");
+    assert_eq!(routines[0].every_ms, Some(60_000));
+    assert!(routines[0].next_at.expect("a next time") > Utc::now());
+
+    assert!(schedule.remove_routine("standup").await.expect("removed"));
+    assert!(!schedule.remove_routine("standup").await.expect("removed twice"));
+    assert!(schedule.routines().await.expect("a read").is_empty());
+}
+
+#[tokio::test]
+async fn wakes_a_dead_process_was_running_are_requeued() {
+    let Some(schedule) = live("schedule_requeue").await else {
+        return;
+    };
+    let wake = schedule
+        .wake("discord:#test", "after the crash", "timer", None)
+        .await
+        .expect("a wake");
+    schedule.running(&wake).await.expect("taken");
+    assert_eq!(schedule.requeue().await.expect("requeued"), 1);
+    assert!(
+        schedule
+            .pending(10)
+            .await
+            .expect("a read")
+            .iter()
+            .any(|pending| pending.id == wake),
+        "the wake is back in the queue"
+    );
+}

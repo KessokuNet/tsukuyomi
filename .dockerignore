@@ -1,0 +1,11 @@
+# What must not enter the image.
+#
+# `.env` is the one that matters: it holds the credentials a checkout runs with, and a layer
+# cannot be un-happened. `.git`, `target` and `.delta` are only size.
+.env
+.env.*
+!.env.example
+.git
+.delta
+target
+**/*.log

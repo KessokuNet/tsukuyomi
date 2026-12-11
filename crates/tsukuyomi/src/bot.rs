@@ -37,6 +37,7 @@ use tsukuyomi_toolhost::{Hello, SocketToolHost};
 
 use crate::agent::Agent;
 use crate::channels::{Debounce, Hub, Inbox};
+use crate::clock::Scheduler;
 use crate::config::{ApiType, Config, ExtractSetting, JudgeSetting};
 use crate::embed::{Embed, Embedder, sweep};
 use crate::extract::Extractor;
@@ -50,6 +51,7 @@ use crate::platforms::terminal::Terminal;
 use crate::platforms::{Actions, Platform};
 use crate::provider::Provider;
 use crate::recall::Recall;
+use crate::wake_tools::WakeTools;
 use crate::wire::Wire;
 
 /// The longest one memory tool waits on the database: a slow query must not hold a turn.
@@ -77,13 +79,14 @@ pub async fn run(config: &Config) -> Result<()> {
     let spec = RunSpec::default();
     let actions = Arc::new(Actions::new(&platforms, tools(config).await?));
     let memories = Memories::new(store.as_ref().clone(), MEMORY_WAIT);
+    let schedule = tsukuyomi_store::Schedule::new(store.as_ref().clone());
     let written = Arc::new(tokio::sync::Notify::new());
     let embedder = embedder(config)?;
     let mut tools = MemoryTools::new(memories.clone(), actions);
     if let Some(embedder) = &embedder {
         tools = tools.with_embedder(Arc::clone(embedder), Arc::clone(&written));
     }
-    let tools = Arc::new(tools);
+    let tools = Arc::new(WakeTools::new(schedule.clone(), Arc::new(tools)));
     let model = model(config)?;
     let mut agent = Agent::new(Arc::clone(&model), tools, Arc::new(runs), spec)
         .await
@@ -108,6 +111,9 @@ pub async fn run(config: &Config) -> Result<()> {
     let hub = Arc::new(Hub::new(agent).with_debounce(Debounce::POTS));
 
     let (stop, stopping) = tokio::sync::watch::channel(false);
+    let clock = tokio::spawn(
+        Scheduler::new(schedule, Arc::clone(&hub) as Arc<dyn Inbox>).run(stopping.clone()),
+    );
     let sweeping =
         embedder.map(|embedder| tokio::spawn(sweep(memories, embedder, written, stopping.clone())));
     let mut running = JoinSet::new();
@@ -146,6 +152,7 @@ pub async fn run(config: &Config) -> Result<()> {
         report(ended);
     }
     hub.shutdown().await;
+    let _ = clock.await;
     Ok(())
 }
 

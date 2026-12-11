@@ -48,10 +48,13 @@ bindings, with OpenAI's `/v1` (models, Chat Completions, Responses) on the same 
 A turn that someone watches streams from the model: rig's provider stream, its fragments
 out on A2A `message/stream` and `/v1` SSE as they are produced. The agent has pots' channel
 actions — `send`, `react` and `call` into a platform's own API — and the tool server's tools
-over one socket connection that every context's calls share at once. Still absent: the gate
-(Discord's DM-or-mention rule stands in), wakes and children (so no A2A tasks), the outbox
-(so a send after a crash can repeat), Slack and the chat page, the `/v1` session API and a
-client's own tools, KV cache implementation, and a working JavaScript sandbox.
+over one socket connection that every context's calls share at once. The gate runs (the
+judge, the debounce, kept verdicts), and so does the clock: `wake`/`routine` tools arm rows,
+and `clock.rs` turns what came due into a pending `wake` and hands it to the conversation's
+turn. Still absent: children (so no A2A tasks), the outbox (so a send after a crash can
+repeat), arrivals as rows (the unread delta is still in memory), Slack and the chat page, the
+`/v1` session API and a client's own tools, KV cache implementation, and a working
+JavaScript sandbox.
 A profile's model is reached through rig's own client for its `api_type`
 (`crates/tsukuyomi/src/provider.rs`). The ACP bridge is a
 transitional window on pots, not evidence that tsukuyomi already runs an editor's turn itself.
