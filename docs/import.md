@@ -118,7 +118,9 @@ Three separate jobs, in this order:
    Measured on the export (not remembered): 21 edges, `in` on journal, decision, finding, note,
    person, remediation and runbook; `out` on host, task_ref, service, infra, journal, person and
    project; 5 of the 21 carry an `at`. The reader returns that as it was, edges without a time
-   included.
+   included. A row whose `at` is *present but not a datetime* is refused by name instead of read
+   as timeless: an absent time and a damaged one are different facts, and reporting the second as
+   the first would hide damage (`tests/pots.rs`).
 2. **`about` from `memory.user_id`.** One edge `memory -> person` per memory whose `user_id` is
    a real person. The `person` row is the one 0002 keys: by `address`, unique — the sender pass
    above already writes those for the log's senders, so this job reuses them and creates only the
@@ -221,7 +223,7 @@ fails to parse**.
 
 Two numbers matter beyond the headline: the **3,046 `[wake]` prompts with no `Place:` line** are
 model context that names no conversation at all, and the **4 whose `Place:` line names a
-conversation the log does not have** are the only ones where text and log disagree. Both belongin the import report by count, so a change in pots' prompt format shows up as a number rather
+conversation the log does not have** are the only ones where text and log disagree. Both belong in the import report by count, so a change in pots' prompt format shows up as a number rather
 than a quietly smaller history.
 
 The counter needs two passes: the export writes `pi_entries` before `pots_gw_messages`, so a

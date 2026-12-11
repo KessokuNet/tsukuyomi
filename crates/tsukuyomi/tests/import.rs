@@ -232,6 +232,7 @@ async fn a_slice_of_the_export_becomes_conversations_and_entries_that_read_back(
         .expect("a count");
     assert_eq!(still_people[0]["people"], 2, "{still_people:?}");
 
+
     let count = store
         .client()
         .query("SELECT count() FROM entry GROUP ALL;")
@@ -239,10 +240,44 @@ async fn a_slice_of_the_export_becomes_conversations_and_entries_that_read_back(
         .expect("counting entries")
         .take::<Vec<serde_json::Value>>(0)
         .expect("a count");
-    // Three: the two the log wrote, plus the turn the save appended over them. The second import
+    // Five: the four the log wrote, plus the turn the save appended over them. The second import
     // adds none of its own.
     assert_eq!(count[0]["count"], before[0]["count"], "the second run added nothing");
     assert_eq!(count[0]["count"], 5, "four imported and one appended");
+
+    // The run above resumed past the mark, so it never looked a person up — the branch that finds
+    // an existing `person` went unexercised. Dropping the mark forces a rewrite of every
+    // conversation, which resolves every sender again: each must be *found*, not created.
+    store
+        .client()
+        .query("DELETE sweep:import;")
+        .await
+        .expect("dropping the mark");
+    let reimport = import::run(&store, &export, &Options::default())
+        .await
+        .expect("the reimport");
+    assert_eq!(reimport.resumed_past, 0, "{reimport:?}");
+    assert_eq!(reimport.entries, 4, "every conversation was rewritten");
+    assert_eq!(reimport.entries_with_a_sender, 3, "{reimport:?}");
+    assert_eq!(reimport.persons, 2, "two addresses, both found");
+    assert_eq!(reimport.persons_new, 0, "{reimport:?}");
+    assert_eq!(reimport.journal_edges_written, 3, "{reimport:?}");
+    let after = store
+        .client()
+        .query("SELECT count() AS people FROM person GROUP ALL;")
+        .await
+        .expect("the people")
+        .take::<Vec<serde_json::Value>>(0)
+        .expect("a count");
+    assert_eq!(after[0]["people"], 2, "{after:?}");
+    let unlinked = store
+        .client()
+        .query("SELECT count() AS n FROM entry WHERE role = 'user' AND sender = NONE GROUP ALL;")
+        .await
+        .expect("counting unlinked entries")
+        .take::<Vec<serde_json::Value>>(0)
+        .expect("a count");
+    assert_eq!(unlinked[0]["n"], 0, "a rewritten entry keeps its sender");
 }
 
 #[tokio::test]
