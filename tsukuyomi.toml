@@ -50,6 +50,7 @@ url = "nats://127.0.0.1:4222"
 # name = "Kaguya"                   # what the prompt's first line calls the bot
 # folder = "bots/kaguya"            # its AGENTS.md, skills/, forms/ and optional prompt.md.tera,
 #                                   # relative to this file; without it, only the core prompt
+# admins = ["discord:@254542844197470209"]  # may use components meant for someone else
 
 # --- the A2A wire ------------------------------------------------------------------
 #

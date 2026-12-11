@@ -38,6 +38,11 @@
 //! turn runs after. Its address is the message's with `?interaction=<id>`: a second click on
 //! the same message is a second arrival, and a redelivered one is the same.
 //!
+//! Components on a message that replies to someone are that person's: another person's click
+//! is answered with a note only they see ("This one is not for you.") and does not wake the
+//! bot. A message that replies to nobody is anyone's, and `[agent].admins` may use any. pots
+//! keeps this in a table; here the reply on Discord is the record.
+//!
 //! A modal has to be Discord's first answer to the click, so a form cannot wait for a turn
 //! either. A button whose `custom_id` is `form:<name>` (or `form:<name>:<extra>`) opens the
 //! modal in the bot folder's `forms/<name>.json` — Discord's modal data, a `title` and
@@ -82,6 +87,8 @@ pub struct Discord {
     dms: Mutex<HashMap<String, String>>,
     /// Where the forms a `form:<name>` button opens are kept: the bot folder's `forms/`.
     forms: Option<PathBuf>,
+    /// `[agent].admins`: people whose clicks go through on anyone's components.
+    admins: Arc<[String]>,
 }
 
 impl Discord {
@@ -96,7 +103,14 @@ impl Discord {
             http,
             dms: Mutex::default(),
             forms: None,
+            admins: Arc::from([]),
         }
+    }
+
+    /// The same connection, letting `admins` use components meant for someone else.
+    pub fn with_admins(mut self, admins: Vec<String>) -> Self {
+        self.admins = admins.into();
+        self
     }
 
     /// The same connection, opening the forms kept in `folder` when their button is clicked.
@@ -201,6 +215,7 @@ impl Platform for Discord {
                         Arc::clone(http),
                         Arc::clone(&seen),
                         self.forms.clone(),
+                        Arc::clone(&self.admins),
                         created.0,
                     ));
                 }
@@ -461,6 +476,7 @@ async fn interaction(
     http: Arc<Client>,
     seen: Arc<Mutex<Seen>>,
     forms: Option<PathBuf>,
+    admins: Arc<[String]>,
     interaction: Interaction,
 ) {
     let Some(channel) = interaction.channel.as_ref().map(|channel| channel.id) else {
@@ -469,6 +485,12 @@ async fn interaction(
     let message = interaction.message.as_ref().map(|message| message.id);
     let text = match (&interaction.kind, &interaction.data) {
         (InteractionType::MessageComponent, Some(InteractionData::MessageComponent(data))) => {
+            let meant_for = interaction.message.as_ref().and_then(meant_for);
+            let by = interaction.author_id();
+            if !allowed(meant_for, by) && !admin(&admins, by) {
+                refuse(&http, &interaction).await;
+                return;
+            }
             let components = interaction
                 .message
                 .as_ref()
@@ -514,6 +536,40 @@ async fn interaction(
         None => format!("#{channel}?interaction={}", interaction.id),
     };
     deliver(wire, http, seen, channel, message, sent).await;
+}
+
+/// Whose components a message holds: the person it replies to, or anyone (`None`) when it
+/// replies to nobody, to a bot, or to a message that is gone.
+fn meant_for(message: &DiscordMessage) -> Option<Id<UserMarker>> {
+    let asked = message.referenced_message.as_deref()?;
+    (!asked.author.bot).then_some(asked.author.id)
+}
+
+/// Whether a click by `by` on components `meant_for` someone goes through.
+fn allowed(meant_for: Option<Id<UserMarker>>, by: Option<Id<UserMarker>>) -> bool {
+    meant_for.is_none() || meant_for == by
+}
+
+/// Whether `user` is one of `admins`: by person address, or by bare user id.
+fn admin(admins: &[String], user: Option<Id<UserMarker>>) -> bool {
+    let Some(user) = user else { return false };
+    let (id, address) = (user.to_string(), format!("discord:@{user}"));
+    admins.iter().any(|admin| *admin == id || *admin == address)
+}
+
+/// Tell someone, and only them, that the components they used are another person's. The bot is
+/// not woken: it is a click nobody asked it to weigh.
+async fn refuse(http: &Client, interaction: &Interaction) {
+    tracing::info!(
+        interaction = %interaction.id,
+        by = ?interaction.author_id(),
+        "a click on components meant for someone else was refused"
+    );
+    // 4: CHANNEL_MESSAGE_WITH_SOURCE; flag 64: EPHEMERAL, seen only by the person who clicked.
+    let body = json!({ "type": 4, "data": { "content": "This one is not for you.", "flags": 64 } });
+    if let Err(error) = respond(http, interaction, &body).await {
+        tracing::warn!(%error, interaction = %interaction.id, "a refused click was not answered");
+    }
 }
 
 /// Discord's first answer to an interaction: `body`, sent without the bot's token, which the
@@ -707,6 +763,29 @@ fn chunks(text: &str, limit: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn components_on_a_reply_are_for_the_person_replied_to() {
+        let asker = Some(Id::new(1));
+        let other = Some(Id::new(2));
+        assert!(allowed(asker, asker));
+        assert!(!allowed(asker, other));
+        assert!(!allowed(asker, None));
+        assert!(
+            allowed(None, other),
+            "a message that replies to nobody is anyone's"
+        );
+    }
+
+    #[test]
+    fn an_admin_is_named_by_address_or_by_bare_id() {
+        let admins = ["discord:@7".to_string(), "8".to_string()];
+        assert!(admin(&admins, Some(Id::new(7))));
+        assert!(admin(&admins, Some(Id::new(8))));
+        assert!(!admin(&admins, Some(Id::new(9))));
+        assert!(!admin(&admins, None));
+        assert!(!admin(&["discord:@".to_string()], Some(Id::new(7))));
+    }
 
     #[test]
     fn a_form_button_names_a_form_a_file_can_have() {

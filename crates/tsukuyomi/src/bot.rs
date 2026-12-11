@@ -120,7 +120,7 @@ async fn platforms(config: &Config, store: Arc<SurrealRunStore>) -> Result<Vec<A
         platforms.push(Arc::new(A2a::bind(listener).await?));
     }
     if let Some(token) = config.discord()? {
-        let mut discord = Discord::new(token);
+        let mut discord = Discord::new(token).with_admins(config.admins().to_vec());
         if let Some(folder) = config.folder() {
             discord = discord.with_forms(folder.join("forms"));
         }

@@ -154,6 +154,10 @@ struct Agent {
     folder: Option<PathBuf>,
     /// Which entry of `[profiles]` this bot runs on.
     profile: Option<String>,
+    /// The bot's admins, each a person address (`discord:@254542844197470209`) or, as pots
+    /// allows, a platform's own user id. They may use components meant for someone else.
+    #[serde(default)]
+    admins: Vec<String>,
 }
 
 /// `[provider.<name>]`: one model endpoint, and where the token that reaches it lives.
@@ -325,6 +329,11 @@ impl Config {
                 })?);
         }
         Ok(Prompt::new(self.agent.name.clone(), self.folder(), scopes)?)
+    }
+
+    /// The people `[agent].admins` names.
+    pub fn admins(&self) -> &[String] {
+        &self.agent.admins
     }
 
     /// The bot folder, `[agent].folder`, a relative one resolved against this file's folder.

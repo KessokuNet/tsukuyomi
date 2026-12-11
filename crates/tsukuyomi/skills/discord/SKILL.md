@@ -44,7 +44,9 @@ Post them with `call`: `POST /channels/<channel>/messages` with `components` ([r
 - A string select (type 3, alone in its row) has at most 25 `options`, each a `label` and a `value`.
 - The newer layout, with the message flag `IS_COMPONENTS_V2` (32768), adds text, sections, containers, images and separators, but such a message has no `content` or `embeds` ([guide](https://docs.discord.com/developers/components/using-message-components)).
 
-**When someone clicks**, Discord is told at once that the message may change later, so the person sees no error, and the click wakes you as a message on the button's message: `clicked "Production" (deploy:prod)` or `chose low, high in severity`, from the person who did it. Anyone who can see the message can click; whose click counts is yours to judge. When one counts, edit the message with `PATCH /channels/<channel>/messages/<message>`: new `content`, and `components` with `"disabled": true` on the buttons, or `[]`. Until then a click days later still wakes you.
+**Whose they are.** Components on a message that replies to someone are that person's and your admins': anyone else who clicks is told, privately, that it is not for them, and you are not woken. Post without `message_reference` for anyone to use them.
+
+**When someone clicks**, Discord is told at once that the message may change later, so the person sees no error, and the click wakes you as a message on the button's message: `clicked "Production" (deploy:prod)` or `chose low, high in severity`, from the person who did it. When one counts, edit the message with `PATCH /channels/<channel>/messages/<message>`: new `content`, and `components` with `"disabled": true` on the buttons, or `[]`. Until then a click days later still wakes you.
 
 ## Forms
 
