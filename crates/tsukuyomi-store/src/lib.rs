@@ -30,6 +30,7 @@
 
 pub mod embedding;
 pub mod memory;
+pub mod pots;
 pub mod schedule;
 pub mod sweep;
 pub mod model;
@@ -48,6 +49,7 @@ use tsukuyomi_core::{Checkpoint, Error, Result, RunStore, Stored, TurnState};
 
 pub use embedding::{DIMENSIONS, Pending};
 pub use memory::{Hit, Kept, Memories};
+pub use pots::Kept as KeptEdges;
 pub use schedule::Schedule;
 pub use sweep::Sweep;
 pub use runs::TypedRunStore;

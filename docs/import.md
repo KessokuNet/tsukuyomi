@@ -57,10 +57,31 @@ Per table:
 | `pots_bot_routines` | `routine` | `name`→`name`, `every_ms`→`every_ms`, `cron`→`cron`, `note`→`note`, `timeout_ms`→`timeout_ms`, `created_at`→`created_at`, `next_at`→`next_at`, `failing` (0/1)→bool, `run`/`child`→ no column: reported |
 | `pots_bot_routine_runs` | `routine_run` | `id`→id, `routine`→link, `started_at`/`ended_at`→datetimes, `result`→`result`, `exit_code`→`exit_code`, `output`→`output` |
 | `pots_gw_messages`/`events` | `entry` (and `conversation`) | read from the export: a row carries `address`, `place`, `channel`, `person`, `at` (epoch ms), `from_me` (0/1), `id`, `mentions_me`, `components_public`. `place` is the conversation key — the one place a real address exists — so the conversation's `key` should come from here, not from the numeric `pi_conversations` id; `at` → datetime; `from_me` → `role` (`assistant` when 1, `user` when 0); the message `id` keeps its pots string as the entry's `message_id` so redelivery still dedupes |
-| `pi_conversations` | `conversation` | `rid` (number) → the record id's key; `record.parent.conversationId` (not `owner_conversation_id`, which is the owner, not the parent) → `parent`; `kind` keeps its default. **No `key` exists in the source**, so it is synthesized: `pots:<rid>`, counted as synthesized. `parent_at` has no column here and is reported as lost |
-| `pi_entries` | `entry` | `rid` → record key, `conversation_id` → conversation link, `commit_seq` → `seq`, `record` (JSON text) → `role`, `text`, `content`, `at` |
+| `pi_conversations` | `conversation` | `rid` (number) → the record id's key; `kind` keeps its default. **No `key` exists in the source**, so it is synthesized as `pots:<rid>` and counted. `record.parent.conversationId` is a *number in pi-durable's id space* (`record` is `{"id":…,"owner":{"conversationId":…,"taskId":…}}`), so it reaches `parent` (`option<record<conversation>>`) only through the `rid → conversation` map built by this same import: an edge is written when the parent's conversation is in the export, and counted as **lost** when it is not. `owner_conversation_id` is the owner, not the parent, and is not used. `parent_at` has no column and is reported as lost |
+| `pi_entries` | `entry` | `rid` → record key, `conversation_id` → conversation link (through the id map), `record` (JSON text) → `role`, `text`, `content`, `at`. `commit_seq` is **not** `seq`: it is pi-durable's own sequence and this runtime's `seq` is assigned per conversation (below) |
 | `pi_tasks` | — | `abort_requested` and `background` are the numeric-flag case; they have no target column today |
 | `pi_submissions`, `pi_documents`, `pi_document_revisions`, `pi_record_ids`, `pi_meta:*` | — | pi-durable's own bookkeeping: id minting, drafts, documents. Not a transcript; counted in the report |
+
+## Which source owns conversation identity
+
+Two paths can create a conversation row, and they must not both own the same one:
+
+1. **The log owns identity.** `pots_gw_messages.place` is the only real address in either source,
+   so a conversation that the log names gets its `key` from that place and its `existence` from
+   there. This is the path live traffic will join, because the runtime keys conversations by
+   context id (`discord:#123`).
+2. **`pi_*` supplies history only where it can be attached.** An `pi_entries` row has a numeric
+   `conversation_id` and its `record` does not name a place. When an entry's record carries a
+   message id or address that the log also has, it attaches to that log conversation; when it
+   does not, it goes to a conversation of its own keyed `pots:<conversation rid>`. The report
+   counts both, per conversation, so a split history is a number rather than a surprise.
+
+The precedence is therefore: log first, `pi_*` second, synthesized only for what neither names.
+Nothing merges on a guessed join.
+
+`entry.seq` has no source in either table — `pi_entries.commit_seq` is pi-durable's own sequence,
+not this runtime's — so it is assigned by the converter in `at` order within each conversation,
+starting at 0, which is what `0002_conversation.surql` requires (unique per conversation).
 
 ## The edges built during the import
 
@@ -101,10 +122,10 @@ imported transcript — which is what a conversation with history and no checkpo
 - **The converter is not written.** It needs the mapping above, and it needs the preserved-data
   check before it can be called finished: a real slice of `pots_gw_*` and `pi_*` run through
   it, then a resumed turn reading that history back.
-- **The export is not reachable from here.** cappy pointed at
-  `kaguya-20261211T182700Z.surql.gz` (625 MB) under `/var/lib/kaguya/.pots/...`; that path,
-  `/home/kaguya/.pots` and any `*.surql.gz` under `/home`, `/srv`, `/data` and `/mnt` do not
-  exist on this machine. The mapping above is read off pots' code until it is copied here.
+- **The restore has not run.** The export is on this host
+  (`/home/kaguya/tsukuyomi-migration-backup/kaguya-20261211T182700Z.surql.gz`, 654 MB, gzip
+  verified, `OPTION IMPORT` dump) and its row shapes above were read out of it with `zcat`; the
+  scratch-namespace restore and the preserved-data check are still to do.
 
 ## Idempotency and resuming
 
