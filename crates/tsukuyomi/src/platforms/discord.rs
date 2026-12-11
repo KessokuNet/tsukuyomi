@@ -14,8 +14,10 @@
 //!
 //! # What an answer looks like
 //!
-//! A reply to the message that woke it, split at Discord's 2000-character limit (on a line
-//! break when there is one), with **no mentions allowed**: what a model writes is not an
+//! A plain message in the channel the turn was woken in, split at Discord's 2000-character
+//! limit (on a line break when there is one). Not a reply: whether a message answers another
+//! one is the agent's to decide, as a person decides it, by `send`ing to that message's
+//! address. **No mentions are allowed**: what a model writes is not an
 //! instruction to ping `@everyone`, and the platform's limits are the platform's to keep.
 //!
 //! # What the agent does itself
@@ -32,7 +34,7 @@
 //!
 //! The agent posts components with `call`. A click on a button, a choice in a menu and a form's
 //! submission come back as arrivals in the channel, said in words (what was clicked, its
-//! `custom_id`, who did it), and the turn's answer is a reply to the message the button is on.
+//! `custom_id`, who did it), and the turn's answer is posted in that channel.
 //! Discord shows the person an error unless an interaction is answered within 3 seconds, far
 //! less than a turn, so each one is acknowledged first ("the message may change later") and the
 //! turn runs after. Its address is the message's with `?interaction=<id>`: a second click on
@@ -411,24 +413,22 @@ fn answer(
     text: String,
 ) -> impl Future<Output = ()> + Send + 'static {
     let channel: Id<ChannelMarker> = message.channel_id;
-    let replying_to: Id<MessageMarker> = message.id;
+    let woke: Id<MessageMarker> = message.id;
     let mut sent = request(
         &format!("#{channel}"),
         &format!("discord:@{}", message.author.id),
         &text,
     );
-    sent.message.message_id = format!("#{channel}/{replying_to}");
-    deliver(wire, http, seen, channel, Some(replying_to), sent)
+    sent.message.message_id = format!("#{channel}/{woke}");
+    deliver(wire, http, seen, channel, sent)
 }
 
-/// Send `sent` through the wire, and post the answer in `channel` the first time it is seen,
-/// as a reply to `replying_to` when there is one.
+/// Send `sent` through the wire, and post the answer in `channel` the first time it is seen.
 async fn deliver(
     wire: Arc<Wire>,
     http: Arc<Client>,
     seen: Arc<Mutex<Seen>>,
     channel: Id<ChannelMarker>,
-    replying_to: Option<Id<MessageMarker>>,
     sent: SendMessageRequest,
 ) {
     let params = a2a_server::ServiceParams::new();
@@ -452,16 +452,11 @@ async fn deliver(
         return;
     }
     let nobody = AllowedMentions::default();
-    for (index, part) in chunks(text, LIMIT).iter().enumerate() {
-        let mut post = http
+    for part in chunks(text, LIMIT) {
+        let post = http
             .create_message(channel)
-            .content(part)
+            .content(&part)
             .allowed_mentions(Some(&nobody));
-        if index == 0
-            && let Some(message) = replying_to
-        {
-            post = post.reply(message).fail_if_not_exists(false);
-        }
         if let Err(error) = post.await {
             tracing::error!(%error, %channel, "an answer could not be posted to Discord");
             return;
@@ -535,7 +530,7 @@ async fn interaction(
         Some(message) => format!("#{channel}/{message}?interaction={}", interaction.id),
         None => format!("#{channel}?interaction={}", interaction.id),
     };
-    deliver(wire, http, seen, channel, message, sent).await;
+    deliver(wire, http, seen, channel, sent).await;
 }
 
 /// Whose components a message holds: the person it replies to, or anyone (`None`) when it

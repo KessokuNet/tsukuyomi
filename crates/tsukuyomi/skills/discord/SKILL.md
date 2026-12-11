@@ -11,7 +11,7 @@ metadata:
 
 A channel is `discord:#<channel>`. A message is `discord:#<channel>/<message>`, and a message in a thread is `discord:#<channel>/<thread>/<message>`. A person is `discord:@<user>`. A click is its message's address with `?interaction=<id>`; send or react to it as you would to the message. The ids in an address are the ids Discord's API takes.
 
-`send` to a channel posts there, to a message replies to it, to a person DMs them. `<discord:@123>` in your text mentions that person, and `<discord:#123>` links that channel. Your final answer in a turn is a reply to the message that woke you.
+`send` to a channel posts there, to a message replies to it, to a person DMs them. `<discord:@123>` in your text mentions that person, and `<discord:#123>` links that channel. Your final answer in a turn is posted in the channel as a plain message; to reply to a message instead, `send` to that message's address and end the turn with nothing.
 
 ## call
 
