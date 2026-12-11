@@ -5,6 +5,7 @@
 
 use chrono::{TimeDelta, Utc};
 use tsukuyomi::schema;
+use tsukuyomi_store::schedule::Outcome;
 use tsukuyomi_store::{SurrealConfig, SurrealRunStore, Schedule, typed};
 
 const NAMESPACE: &str = "tsukuyomi_typetest";
@@ -108,16 +109,59 @@ async fn a_timer_comes_due_makes_a_wake_and_is_settled() {
             .any(|pending| pending.id == wake),
         "a wake being run is not handed out again"
     );
-    schedule.finished(&wake, true).await.expect("settled");
+    schedule
+        .finished(&wake, Outcome::Answered)
+        .await
+        .expect("settled");
 
-    // A second timer, cancelled before it comes due.
+    // `request_id` is freed when a timer fires: the index over it is unique whatever the
+    // state, so an id left behind could never be armed again.
+    let again = schedule
+        .arm(place, Utc::now() + TimeDelta::minutes(5), "again", Some("request-2"))
+        .await
+        .expect("a second timer");
+    schedule
+        .fire(&again, place, "again")
+        .await
+        .expect("fired twice");
+    let reused = schedule
+        .arm(place, Utc::now() + TimeDelta::minutes(5), "again", Some("request-2"))
+        .await
+        .expect("the id is free again");
+    assert_ne!(reused, again, "a fired timer's id may be armed again");
+
+    // A third timer, cancelled before it comes due.
     let other = schedule
         .arm(place, Utc::now() + TimeDelta::hours(1), "later", None)
         .await
         .expect("a timer");
     assert!(schedule.cancel(&other).await.expect("cancelled"));
     assert!(!schedule.cancel(&other).await.expect("cancelled twice"));
+    // The id armed again is the only one left; cancelling it empties the list.
+    let armed = schedule.armed(place).await.expect("a read");
+    assert_eq!(
+        armed.iter().map(|armed| armed.id.as_str()).collect::<Vec<_>>(),
+        [reused.as_str()],
+        "{armed:?}"
+    );
+    assert!(schedule.cancel(&reused).await.expect("cancelled"));
     assert!(schedule.armed(place).await.expect("a read").is_empty());
+
+    // A timer with no note still wakes with something a person can read.
+    let blank = schedule
+        .arm(place, Utc::now() - TimeDelta::seconds(1), "   ", None)
+        .await
+        .expect("a timer");
+    let due = schedule.due_timers(Utc::now(), 10).await.expect("due");
+    let blank = due
+        .iter()
+        .find(|pending| pending.id == blank)
+        .expect("it came due");
+    assert_eq!(blank.text, "the timer came due");
+    schedule
+        .fire(&blank.id, place, &blank.text)
+        .await
+        .expect("fired");
 }
 
 #[tokio::test]
@@ -144,16 +188,26 @@ async fn a_routine_repeats_and_keeps_its_firings() {
     assert_eq!(due[0].name, "standup");
     assert_eq!(due[0].place.as_deref(), Some(place));
 
-    let wake = schedule
-        .wake(place, "standup time", "timer", None)
-        .await
-        .expect("a wake");
-    schedule.routine_ran(&id, &wake).await.expect("a run row");
+    // One firing: the wake, the run row and the next time are written together.
     let next = Utc::now() + TimeDelta::minutes(1);
-    schedule
-        .advance_routine(&id, Some(next))
+    let wake = schedule
+        .fire_routine(&id, place, "standup time", Some(next))
         .await
-        .expect("advanced");
+        .expect("a firing");
+    assert!(wake.starts_with("wake:"), "{wake}");
+    // While that wake has not run, the routine is busy and does not fire again.
+    assert!(
+        schedule.routine_busy(&id).await.expect("a read"),
+        "a pending wake means the routine has not finished"
+    );
+    schedule
+        .finished(&wake, Outcome::Answered)
+        .await
+        .expect("settled");
+    assert!(
+        !schedule.routine_busy(&id).await.expect("a read"),
+        "a settled wake leaves the routine free"
+    );
     assert!(
         schedule
             .due_routines(Utc::now(), 10)

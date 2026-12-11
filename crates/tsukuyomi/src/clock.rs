@@ -11,16 +11,17 @@
 //! Its answer is what settles the row — `done` when it said something, `skipped` when it chose
 //! silence — which is the same distinction the gate makes, kept where the wake is.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
 use tokio::time::{MissedTickBehavior, interval};
 use tsukuyomi_core::Error;
-use tsukuyomi_store::schedule::{Pending, Routine, Schedule};
+use tsukuyomi_store::schedule::{Outcome, Pending, Routine, Schedule};
 
 use crate::channels::{Arrival, ContextId, Inbox};
-use crate::platforms::{Stop, stopped};
+use crate::platforms::{Platform, Stop, stopped};
 
 /// How often the clock looks. A timer is late by at most this, which is under what anyone
 /// asking for a reminder can tell, and one query per second is nothing beside a turn.
@@ -30,17 +31,73 @@ const TICK: Duration = Duration::from_secs(1);
 const BATCH: usize = 32;
 /// The least a routine may repeat by: a zero or negative interval would spin.
 const SHORTEST: i64 = 1_000;
+/// How late a firing may be and still be made up.
+///
+/// A process that was down for an hour has not missed an hour of work it should now do in a
+/// burst: the firings that came due while nobody was listening are settled, not replayed, as
+/// pots settles them. A tick that is a second or two late still fires.
+const LATE: TimeDelta = TimeDelta::seconds(60);
 
-/// The timetable, and the inbox its wakes run through.
+/// Where a wake's answer is said, when the turn ended.
+///
+/// A turn's answer reaches Discord because the Discord wire answers the request it sent. A
+/// wake has no such request: the clock asked, not a person. So the answer is posted to the
+/// place by the platform that owns it — the part of `discord:#123` before the colon — which is
+/// what makes a reminder a reminder rather than a sentence written to nobody.
+pub struct Poster {
+    platforms: BTreeMap<String, Arc<dyn Platform>>,
+}
+
+impl Poster {
+    /// The platforms a wake may speak on.
+    pub fn new(platforms: &[Arc<dyn Platform>]) -> Self {
+        Self {
+            platforms: platforms
+                .iter()
+                .map(|platform| (platform.name().to_string(), Arc::clone(platform)))
+                .collect(),
+        }
+    }
+
+    /// `place` as the platform and the address it answers to.
+    fn route<'a>(&self, place: &'a str) -> Result<(&'a str, &'a str), String> {
+        let (name, to) = place
+            .split_once(':')
+            .ok_or_else(|| format!("`{place}` is not a place address"))?;
+        if !self.platforms.contains_key(name) {
+            return Err(format!("no platform named `{name}` is plugged in"));
+        }
+        Ok((name, to))
+    }
+
+    /// Say `text` at `place`. A platform that cannot speak there says why, and the wake's
+    /// answer is lost rather than the runtime being taken down for it.
+    pub async fn post(&self, place: &str, text: &str) -> Result<String, String> {
+        let (name, to) = self.route(place)?;
+        let platform = &self.platforms[name];
+        platform
+            .send(to, text)
+            .await
+            .map_err(|error| format!("`{name}` could not say it at `{to}`: {error}"))
+    }
+}
+
+/// The timetable, the inbox its wakes run through, and the places their answers go.
 pub struct Scheduler {
     schedule: Schedule,
     inbox: Arc<dyn Inbox>,
+    poster: Arc<Poster>,
 }
 
 impl Scheduler {
-    /// A clock over `schedule`, delivering wakes to `inbox`.
-    pub fn new(schedule: Schedule, inbox: Arc<dyn Inbox>) -> Self {
-        Self { schedule, inbox }
+    /// A clock over `schedule`, delivering wakes to `inbox` and posting answers through
+    /// `poster`.
+    pub fn new(schedule: Schedule, inbox: Arc<dyn Inbox>, poster: Arc<Poster>) -> Self {
+        Self {
+            schedule,
+            inbox,
+            poster,
+        }
     }
 
     /// Run until `stop` turns true.
@@ -105,64 +162,148 @@ impl Scheduler {
             (None, Some(every)) => next_after(routine.next_at.unwrap_or(now), every, now),
             (None, None) => None,
         };
+        // A firing that came due while nobody was listening is settled, not made up.
+        let due = routine.next_at.unwrap_or(now);
+        if !should_fire(due, now) {
+            tracing::info!(
+                routine = %routine.name,
+                late_seconds = (now - due).num_seconds(),
+                "a routine's missed firing was settled rather than replayed"
+            );
+            self.advance(routine, next).await;
+            return;
+        }
+        match self.schedule.routine_busy(&routine.id).await {
+            Ok(true) => {
+                tracing::info!(
+                    routine = %routine.name,
+                    "a routine's last firing has not finished; this one waits"
+                );
+                self.advance(routine, next).await;
+                return;
+            }
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(%error, routine = %routine.name, "a routine's last firing could not be read");
+            }
+        }
         match (&routine.place, &routine.note) {
-            (Some(place), Some(note)) => match self.schedule.wake(place, note, "timer", None).await
-            {
-                Ok(wake) => {
-                    if let Err(error) = self.schedule.routine_ran(&routine.id, &wake).await {
-                        tracing::warn!(%error, routine = %routine.name, "a routine ran and its run was not kept");
+            (Some(place), Some(note)) => {
+                match self
+                    .schedule
+                    .fire_routine(&routine.id, place, note, next)
+                    .await
+                {
+                    Ok(_) => {}
+                    Err(error) => {
+                        // One complaint per failure streak: the flag is what makes the second
+                        // failure of the same run quiet, and a successful firing clears it.
+                        if routine.failing {
+                            tracing::debug!(%error, routine = %routine.name, "a routine failed again");
+                        } else {
+                            tracing::warn!(%error, routine = %routine.name, "a routine came due and made no wake");
+                        }
+                        if let Err(error) = self.schedule.routine_failed(&routine.id, None).await {
+                            tracing::warn!(%error, routine = %routine.name, "a routine's failure was not kept");
+                        }
+                        self.advance(routine, next).await;
                     }
                 }
-                Err(error) => {
-                    tracing::warn!(%error, routine = %routine.name, "a routine came due and made no wake")
+            }
+            _ => {
+                if !routine.failing {
+                    tracing::warn!(
+                        routine = %routine.name,
+                        "a routine needs a place and a note to wake anyone; this one has not both"
+                    );
                 }
-            },
-            _ => tracing::warn!(
-                routine = %routine.name,
-                "a routine needs a place and a note to wake anyone; this one has not both"
-            ),
+                self.advance(routine, next).await;
+            }
         }
+    }
+
+    /// Move a routine on without a wake, saying so if the write fails.
+    async fn advance(&self, routine: &Routine, next: Option<DateTime<Utc>>) {
         if let Err(error) = self.schedule.advance_routine(&routine.id, next).await {
             tracing::warn!(%error, routine = %routine.name, "a routine's next time was not kept");
         }
     }
 
     /// Hand one wake to its conversation, and settle it when the turn ends.
+    ///
+    /// The ask is spawned rather than awaited: a conversation whose queue is full would
+    /// otherwise hold every other timer in the database behind it. `running` is written first,
+    /// so the next tick does not hand the same wake out again while it waits.
     async fn dispatch(&self, wake: Pending) {
         if let Err(error) = self.schedule.running(&wake.id).await {
             tracing::warn!(%error, wake = %wake.id, "a wake could not be taken");
             return;
         }
-        let arrival = Arrival {
-            message_id: None,
-            person: None,
-            text: wake.text.clone(),
-            addressed: true,
-        };
-        let asked = self
-            .inbox
-            .ask(ContextId::from(wake.place.clone()), arrival)
-            .await;
-        let reply = match asked {
-            Ok(reply) => reply,
-            Err(error) => {
-                tracing::warn!(%error, %wake.place, "a wake found no open context");
-                let _ = self.schedule.finished(&wake.id, false).await;
-                return;
-            }
-        };
         let schedule = self.schedule.clone();
-        let id = wake.id.clone();
+        let inbox = Arc::clone(&self.inbox);
+        let poster = Arc::clone(&self.poster);
         tokio::spawn(async move {
-            let answered = match reply.await {
-                Ok(Ok(answer)) => !answer.text.trim().is_empty(),
-                _ => false,
+            let arrival = Arrival {
+                message_id: None,
+                person: None,
+                text: wake.text.clone(),
+                addressed: true,
             };
-            if let Err(error) = schedule.finished(&id, answered).await {
-                tracing::warn!(%error, wake = %id, "a wake's end was not kept");
-            }
+            let asked = inbox.ask(ContextId::from(wake.place.clone()), arrival).await;
+            let reply = match asked {
+                Ok(reply) => reply,
+                Err(error) => {
+                    tracing::warn!(%error, place = %wake.place, "a wake found no open context");
+                    settle(&schedule, &wake.id, Outcome::Failed).await;
+                    return;
+                }
+            };
+            let outcome = match reply.await {
+                Ok(Ok(answer)) => {
+                    let text = answer.text.trim();
+                    if text.is_empty() {
+                        Outcome::Silent
+                    } else {
+                        match poster.post(&wake.place, &answer.text).await {
+                            Ok(_) => {}
+                            Err(error) => tracing::warn!(
+                                %error,
+                                place = %wake.place,
+                                wake = %wake.id,
+                                "a wake was answered and the answer could not be said"
+                            ),
+                        }
+                        Outcome::Answered
+                    }
+                }
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, wake = %wake.id, "a wake's turn failed");
+                    Outcome::Failed
+                }
+                Err(_) => {
+                    tracing::warn!(wake = %wake.id, "a wake's turn went away without an answer");
+                    Outcome::Failed
+                }
+            };
+            settle(&schedule, &wake.id, outcome).await;
         });
     }
+}
+
+/// Record a wake's outcome, saying so if the write fails.
+async fn settle(schedule: &Schedule, wake: &str, outcome: Outcome) {
+    if let Err(error) = schedule.finished(wake, outcome).await {
+        tracing::warn!(%error, %wake, "a wake's end was not kept");
+    }
+}
+
+/// Whether a firing that came due at `due` is still worth making at `now`.
+///
+/// A tick that is a second late makes up the firing; one that is a minute late, because the
+/// process was not running, settles it instead. The rule is a function so it can be tested
+/// without a clock.
+fn should_fire(due: DateTime<Utc>, now: DateTime<Utc>) -> bool {
+    now - due <= LATE
 }
 
 /// The first firing after `now`, stepping `every_ms` from `at`.
@@ -186,6 +327,8 @@ fn next_after(at: DateTime<Utc>, every_ms: i64, now: DateTime<Utc>) -> Option<Da
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use super::*;
 
     fn at(text: &str) -> DateTime<Utc> {
@@ -205,6 +348,74 @@ mod tests {
             next_after(at("2026-12-11T11:50:00Z"), 60_000, now),
             Some(at("2026-12-11T12:01:00Z"))
         );
+    }
+
+    /// A platform that records what it was asked to say.
+    struct Echo {
+        said: Mutex<Vec<(String, String)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Platform for Echo {
+        fn name(&self) -> &'static str {
+            "discord"
+        }
+
+        async fn run(
+            &self,
+            _wire: Arc<crate::wire::Wire>,
+            _stop: Stop,
+        ) -> Result<(), crate::platforms::Error> {
+            Ok(())
+        }
+
+        async fn send(&self, to: &str, text: &str) -> Result<String, crate::platforms::Error> {
+            self.said
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push((to.to_string(), text.to_string()));
+            Ok(format!("{to}/1"))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_wakes_answer_is_posted_by_the_platform_that_owns_the_place() {
+        let echo = Arc::new(Echo {
+            said: Mutex::new(Vec::new()),
+        });
+        let platforms: Vec<Arc<dyn Platform>> = vec![Arc::clone(&echo) as Arc<dyn Platform>];
+        let poster = Poster::new(&platforms);
+        poster
+            .post("discord:#123", "standup time")
+            .await
+            .expect("the platform says it");
+        assert_eq!(
+            echo.said.lock().unwrap().clone(),
+            [("#123".to_string(), "standup time".to_string())],
+            "the address loses its platform prefix and the text is posted as the answer"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_place_no_platform_owns_says_so() {
+        let platforms: Vec<Arc<dyn Platform>> = Vec::new();
+        let poster = Poster::new(&platforms);
+        let error = poster
+            .post("discord:#123", "hi")
+            .await
+            .expect_err("no platform");
+        assert!(error.contains("discord"), "{error}");
+        let error = poster.post("room", "hi").await.expect_err("not an address");
+        assert!(error.contains("address"), "{error}");
+    }
+
+    #[test]
+    fn a_firing_that_is_very_late_is_settled_not_replayed() {
+        let now = at("2026-12-11T12:00:00Z");
+        // A tick a few seconds late still fires.
+        assert!(should_fire(at("2026-12-11T11:59:30Z"), now));
+        // A process that was down for two minutes does not replay it.
+        assert!(!should_fire(at("2026-12-11T11:58:00Z"), now));
     }
 
     #[test]

@@ -37,7 +37,7 @@ use tsukuyomi_toolhost::{Hello, SocketToolHost};
 
 use crate::agent::Agent;
 use crate::channels::{Debounce, Hub, Inbox};
-use crate::clock::Scheduler;
+use crate::clock::{Poster, Scheduler};
 use crate::config::{ApiType, Config, ExtractSetting, JudgeSetting};
 use crate::embed::{Embed, Embedder, sweep};
 use crate::extract::Extractor;
@@ -112,7 +112,12 @@ pub async fn run(config: &Config) -> Result<()> {
 
     let (stop, stopping) = tokio::sync::watch::channel(false);
     let clock = tokio::spawn(
-        Scheduler::new(schedule, Arc::clone(&hub) as Arc<dyn Inbox>).run(stopping.clone()),
+        Scheduler::new(
+            schedule,
+            Arc::clone(&hub) as Arc<dyn Inbox>,
+            Arc::new(Poster::new(&platforms)),
+        )
+        .run(stopping.clone()),
     );
     let sweeping =
         embedder.map(|embedder| tokio::spawn(sweep(memories, embedder, written, stopping.clone())));

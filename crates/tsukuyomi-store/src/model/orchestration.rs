@@ -127,6 +127,8 @@ pub struct Routine {
     pub cron: Option<String>,
     /// The wake text, for a routine that wakes the agent.
     pub note: Option<String>,
+    /// Where it wakes: the conversation key (an address such as `discord:#123`).
+    pub place: Option<String>,
     /// The program or script to run, for a routine that runs one.
     pub command: Option<String>,
     /// How long a run may take; 0 means no limit.

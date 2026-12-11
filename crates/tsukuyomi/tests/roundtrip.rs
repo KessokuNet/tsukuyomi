@@ -432,6 +432,7 @@ async fn every_table_round_trips_through_its_type() {
                 every_ms: None,
                 cron: Some("0 2 * * *".to_string()),
                 note: None,
+                place: Some("discord:#123".to_string()),
                 command: Some("/opt/tsukuyomi/queue-sync.sh".to_string()),
                 timeout_ms: 300_000,
                 next_at: Some(now()),

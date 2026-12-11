@@ -1,3 +1,5 @@
+# syntax=docker/dockerfile:1
+
 # An OCI image for tsukuyomi: the bot, and the tool server it talks to over a unix socket.
 #
 # ```sh
@@ -27,8 +29,6 @@
 # `--locked` is not decoration: the image must be the dependency set the repository tested, and
 # `Cargo.lock` is the only record of it.
 
-# syntax=docker/dockerfile:1
-
 # The workspace's `rust-version` is 1.97.1; this is the toolchain it was built and tested with
 # here. A newer one would work, and would be a different image.
 FROM docker.io/library/rust:1.100-bookworm AS build
@@ -40,6 +40,9 @@ WORKDIR /src
 # lock file fails rather than quietly upgrading a crate.
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
+# The schema is compiled in (`surrealkit::embed_schema!` in crates/tsukuyomi/src/schema.rs), so
+# `migrate` works from an image with no checkout beside it. Without it the build fails.
+COPY database ./database
 
 # The registry and the target directory are cache mounts: a rebuild after a code change
 # recompiles the crates that changed and not the three hundred that did not, and neither cache

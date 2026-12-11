@@ -43,8 +43,21 @@ pub struct Routine {
     pub every_ms: Option<i64>,
     /// When it fires next.
     pub next_at: Option<DateTime<Utc>>,
+    /// True while its last firing failed: the same complaint is not repeated until one works.
+    pub failing: bool,
     /// Its cron expression, when it uses one.
     pub cron: Option<String>,
+}
+
+/// How a wake's turn ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    /// The turn said something.
+    Answered,
+    /// The turn chose to say nothing, which is a decision, not a failure.
+    Silent,
+    /// The turn could not run: no context, or a turn that failed.
+    Failed,
 }
 
 /// A wake waiting to be run, with the conversation it runs in.
@@ -137,7 +150,7 @@ impl Schedule {
                  due_at: {due}, note: {note}, state: 'armed', set_by: 'agent', request_id: {request} \
                  }} RETURN VALUE <string> id;",
                 due = instant(due),
-                note = json!(note),
+                note = optional((!note.trim().is_empty()).then_some(note)),
                 request = optional(request_id),
             ))
             .await?;
@@ -161,12 +174,16 @@ impl Schedule {
     }
 
     /// Disarm a timer. Answers whether there was one armed.
+    ///
+    /// The `request_id` is cleared with it: the index over that field is unique whatever the
+    /// state, so an id left on a cancelled timer could never be armed again.
     pub async fn cancel(&self, id: &str) -> Result<bool> {
         let answer = self
             .store
             .execute(&format!(
-                "UPDATE {} SET state = 'cancelled' WHERE state = 'armed' RETURN BEFORE;",
-                record(id)?
+                "UPDATE {} SET state = 'cancelled', request_id = NONE WHERE state = 'armed' \
+                 RETURN BEFORE;",
+                record_in("timer", id)?
             ))
             .await?;
         Ok(answer.as_array().is_some_and(|rows| !rows.is_empty()))
@@ -199,25 +216,40 @@ impl Schedule {
                 now = instant(now),
             ))
             .await?;
-        Ok(answer
-            .as_array()
-            .map(|rows| {
-                rows.iter()
-                    .filter_map(|row| {
-                        Some(Pending {
-                            id: row.get("id")?.as_str()?.to_string(),
-                            place: row.get("place")?.as_str()?.to_string(),
-                            text: row
-                                .get("note")
-                                .and_then(Value::as_str)
-                                .unwrap_or("the timer came due")
-                                .to_string(),
-                            reason: "timer".to_string(),
-                        })
-                    })
-                    .collect()
+        let rows = answer.as_array().cloned().unwrap_or_default();
+        // A timer whose conversation row is gone cannot run, and would sort first for ever.
+        // It is failed here, once, rather than skipped every tick.
+        let lost: Vec<Value> = rows
+            .iter()
+            .filter(|row| row.get("place").and_then(Value::as_str).is_none())
+            .filter_map(|row| row.get("id").cloned())
+            .collect();
+        if !lost.is_empty() {
+            tracing::warn!(timers = lost.len(), "timers with no conversation were failed");
+            let _ = self
+                .store
+                .execute(&format!(
+                    "UPDATE timer SET state = 'failed' WHERE id IN {} RETURN NONE;",
+                    Value::Array(lost)
+                ))
+                .await;
+        }
+        Ok(rows
+            .iter()
+            .filter_map(|row| {
+                Some(Pending {
+                    id: row.get("id")?.as_str()?.to_string(),
+                    place: row.get("place")?.as_str()?.to_string(),
+                    text: row
+                        .get("note")
+                        .and_then(Value::as_str)
+                        .filter(|note| !note.trim().is_empty())
+                        .unwrap_or("the timer came due")
+                        .to_string(),
+                    reason: "timer".to_string(),
+                })
             })
-            .unwrap_or_default())
+            .collect())
     }
 
     /// Write a wake waiting to run in `place`.
@@ -249,33 +281,58 @@ impl Schedule {
         created(&wake).ok_or_else(|| Error::Store("the database made no wake".into()))
     }
 
-    /// Keep one firing of `routine`, with the wake it made.
-    pub async fn routine_ran(&self, routine: &str, wake: &str) -> Result<()> {
-        self.store
+    /// Write the wake a firing made, and mark the timer fired — of one piece.
+    ///
+    /// One request, and the endpoint runs a request as one transaction, so a tick that fails
+    /// half way leaves neither a wake without a fired timer (which would fire again next
+    /// second) nor a fired timer without its wake. `request_id` goes with it: the unique index
+    /// over that field does not care about state, and an id nobody can arm again is a trap.
+    pub async fn fire(&self, timer: &str, place: &str, text: &str) -> Result<String> {
+        let conversation = self.conversation(place).await?;
+        let answer = self
+            .store
             .execute(&format!(
-                "CREATE type::record('routine_run', rand::ulid()) CONTENT {{ routine: {routine}, \
-                 result: 'woke', wake: {wake}, ended_at: time::now() }} RETURN NONE;",
-                routine = record(routine)?,
-                wake = record(wake)?,
+                "LET $w = CREATE ONLY type::record('wake', rand::ulid()) CONTENT {{ \
+                   conversation: {conversation}, reason: 'timer', trigger: {timer}, \
+                   text: {text}, state: 'pending' }};\n\
+                 UPDATE {timer} SET state = 'fired', fired_at = time::now(), wake = $w.id, \
+                   request_id = NONE;\n\
+                 RETURN <string> $w.id;",
+                timer = record_in("timer", timer)?,
+                text = json!(text),
             ))
             .await?;
-        Ok(())
+        created(&answer).ok_or_else(|| Error::Store("the database made no wake".into()))
     }
 
-    /// Write the wake a firing made, and mark the timer fired.
+    /// The same for a routine: its wake, its run row and its next time, of one piece.
     ///
-    /// Two requests, because the query door answers with the last statement's result only: the
-    /// wake is made first, so its id is the answer, and the timer then points at it.
-    pub async fn fire(&self, timer: &str, place: &str, text: &str) -> Result<String> {
-        let id = self.wake(place, text, "timer", Some(timer)).await?;
-        self.store
+    /// Written together for the same reason a timer is, and so a wake can always be traced to
+    /// the routine that made it. `next_at` NONE stops it (a cron this build cannot compute).
+    pub async fn fire_routine(
+        &self,
+        routine: &str,
+        place: &str,
+        text: &str,
+        next_at: Option<DateTime<Utc>>,
+    ) -> Result<String> {
+        let conversation = self.conversation(place).await?;
+        let next = next_at.map_or_else(|| "NONE".to_string(), instant);
+        let answer = self
+            .store
             .execute(&format!(
-                "UPDATE {} SET state = 'fired', fired_at = time::now(), wake = {} RETURN NONE;",
-                record(timer)?,
-                record(&id)?
+                "LET $w = CREATE ONLY type::record('wake', rand::ulid()) CONTENT {{ \
+                   conversation: {conversation}, reason: 'timer', text: {text}, \
+                   state: 'pending' }};\n\
+                 LET $run = CREATE ONLY type::record('routine_run', rand::ulid()) CONTENT {{ \
+                   routine: {routine}, result: 'woke', wake: $w.id, ended_at: time::now() }};\n\
+                 UPDATE {routine} SET next_at = {next}, failing = false;\n\
+                 RETURN <string> $w.id;",
+                routine = record_in("routine", routine)?,
+                text = json!(text),
             ))
             .await?;
-        Ok(id)
+        created(&answer).ok_or_else(|| Error::Store("the database made no wake".into()))
     }
 
     /// The wakes waiting to run, oldest first.
@@ -320,16 +377,67 @@ impl Schedule {
         Ok(())
     }
 
-    /// Record how a wake's turn ended: `done` when it answered, `skipped` when it chose not to.
-    pub async fn finished(&self, wake: &str, answered: bool) -> Result<()> {
-        let state = if answered { "done" } else { "skipped" };
+    /// Record how a wake's turn ended.
+    ///
+    /// `Failed` is not `Silent`: a turn that chose silence consumed its wake, and one that
+    /// could not run did not. Keeping them apart is what lets a later look tell a bug from a
+    /// decision.
+    pub async fn finished(&self, wake: &str, outcome: Outcome) -> Result<()> {
+        let state = match outcome {
+            Outcome::Answered => "done",
+            Outcome::Silent => "skipped",
+            Outcome::Failed => "failed",
+        };
         self.store
             .execute(&format!(
                 "UPDATE {} SET state = '{state}', finished_at = time::now() RETURN NONE;",
-                record(wake)?
+                record_in("wake", wake)?
             ))
             .await?;
         Ok(())
+    }
+
+    /// Record that a routine came due and nobody could run it: its wake is failed and the
+    /// routine says so until one succeeds, which keeps a broken routine from repeating the
+    /// same complaint every tick.
+    pub async fn routine_failed(&self, routine: &str, wake: Option<&str>) -> Result<()> {
+        if let Some(wake) = wake
+            && let Ok(wake) = record_in("wake", wake)
+        {
+            self.store
+                .execute(&format!(
+                    "UPDATE {wake} SET state = 'failed', finished_at = time::now() RETURN NONE;"
+                ))
+                .await?;
+        }
+        self.store
+            .execute(&format!(
+                "UPDATE {} SET failing = true RETURN NONE;",
+                record_in("routine", routine)?
+            ))
+            .await?;
+        Ok(())
+    }
+
+    /// Whether a routine's previous firing is still waiting to be run.
+    ///
+    /// A routine whose last wake is pending or running has not finished what it started, and
+    /// firing it again would queue a second turn behind the first.
+    pub async fn routine_busy(&self, routine: &str) -> Result<bool> {
+        let answer = self
+            .store
+            .execute(&format!(
+                "SELECT VALUE state FROM wake WHERE id IN (\
+                   SELECT VALUE wake FROM routine_run WHERE routine = {} \
+                   ORDER BY started_at DESC LIMIT 1);",
+                record_in("routine", routine)?
+            ))
+            .await?;
+        Ok(answer.as_array().is_some_and(|states| {
+            states.iter().any(|state| {
+                matches!(state.as_str(), Some("pending" | "running"))
+            })
+        }))
     }
 
     /// Put wakes a dead process left `running` back in the queue. Called once, at start.
@@ -419,7 +527,7 @@ impl Schedule {
         let answer = self
             .store
             .execute(
-                "SELECT <string> id AS id, name, place, note, every_ms, next_at, cron \
+                "SELECT <string> id AS id, name, place, note, every_ms, next_at, cron, failing \
                  FROM routine ORDER BY name;",
             )
             .await?;
@@ -434,7 +542,7 @@ impl Schedule {
         let answer = self
             .store
             .execute(&format!(
-                "SELECT <string> id AS id, name, place, note, every_ms, next_at, cron \
+                "SELECT <string> id AS id, name, place, note, every_ms, next_at, cron, failing \
                  FROM routine WHERE next_at != NONE AND next_at <= {now} \
                  ORDER BY next_at LIMIT {limit};",
                 now = instant(now)
@@ -446,17 +554,30 @@ impl Schedule {
             .unwrap_or_default())
     }
 
-    /// Move a routine's next firing on, and clear its failing flag.
+    /// Move a routine's next firing on.
+    ///
+    /// `failing` is left alone: only a firing that worked clears it (`fire_routine`), so a
+    /// routine that keeps failing does not look healthy between attempts.
     pub async fn advance_routine(&self, id: &str, next_at: Option<DateTime<Utc>>) -> Result<()> {
         let next = next_at.map_or_else(|| "NONE".to_string(), instant);
         self.store
             .execute(&format!(
-                "UPDATE {} SET next_at = {next}, failing = false RETURN NONE;",
-                record(id)?
+                "UPDATE {} SET next_at = {next} RETURN NONE;",
+                record_in("routine", id)?
             ))
             .await?;
         Ok(())
     }
+}
+
+/// The same, restricted to one table: an id the model handed back is not a licence to name
+/// any row in the database.
+fn record_in(table: &str, id: &str) -> Result<String> {
+    let id = record(id)?;
+    if !id.starts_with(&format!("{table}:")) {
+        return Err(Error::Store(format!("`{id}` is not a {table}")));
+    }
+    Ok(id)
 }
 
 /// `record` is `<table>:<key>`: refused unless it is exactly that, since it is written into
@@ -539,5 +660,6 @@ fn routine(row: &Value) -> Option<Routine> {
             .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
             .map(|at| at.with_timezone(&Utc)),
         cron: row.get("cron").and_then(Value::as_str).map(str::to_string),
+        failing: row.get("failing").and_then(Value::as_bool).unwrap_or(false),
     })
 }
