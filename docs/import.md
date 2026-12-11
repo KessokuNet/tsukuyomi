@@ -18,7 +18,7 @@ Verified in this checkout, not assumed:
 | `pots_bot_routines`, `pots_bot_routine_runs` (`:54`, `:61`) | routines and their firings | `routine`, `routine_run` |
 | `pots_memory` (`src/core/surreal-memory.ts:419`) | facts, schemaless | `memory`, **as-is** |
 | `pots_artifact` (`src/core/artifacts.ts:89`) | artifact rows | `artifact`, **as-is** |
-| `pi_*` (`src/agent/durable-migration.ts`) | pi-durable's conversation and harness state | `conversation`, `entry` (nothing for `run`/`step`/`tool_call` — see below) |
+| `pi_*` (`src/agent/durable-migration.ts`) | pi-durable's conversation and harness state | `conversation` only — its entries are the model's context, not the chat (see below) |
 
 There are **two graphs**, and they are not the same one:
 
@@ -56,9 +56,9 @@ Per table:
 | `pots_bot_timers` | `timer` | `id`→id, `due_at`→`due_at`, `note`→`note`, `state`→`state`, `set_by`→`set_by`, `created_at`→`created_at`, `fired_at`→`fired_at`, `source`→`source`, `request_id`→`request_id`, `run_id`/`child`→ links |
 | `pots_bot_routines` | `routine` | `name`→`name`, `every_ms`→`every_ms`, `cron`→`cron`, `note`→`note`, `timeout_ms`→`timeout_ms`, `created_at`→`created_at`, `next_at`→`next_at`, `failing` (0/1)→bool, `run`/`child`→ no column: reported |
 | `pots_bot_routine_runs` | `routine_run` | `id`→id, `routine`→link, `started_at`/`ended_at`→datetimes, `result`→`result`, `exit_code`→`exit_code`, `output`→`output` |
-| `pots_gw_messages`/`events` | `entry` (and `conversation`) | read from the export: a row carries `address`, `place`, `channel`, `person`, `at` (epoch ms), `from_me` (0/1), `id`, `mentions_me`, `components_public`. `place` is the conversation key — the one place a real address exists — so the conversation's `key` should come from here, not from the numeric `pi_conversations` id; `at` → datetime; `from_me` → `role` (`assistant` when 1, `user` when 0); the message `id` keeps its pots string as the entry's `message_id` so redelivery still dedupes |
+| `pots_gw_messages`/`events` | `entry` and `conversation` (the only source of entries) | read from the export: a row carries `address`, `place`, `channel`, `person`, `at` (epoch ms), `from_me` (0/1), `id`, `mentions_me`, `components_public`. `place` is the conversation key — the one place a real address exists — so the conversation's `key` should come from here, not from the numeric `pi_conversations` id; `at` → datetime; `from_me` → `role` (`assistant` when 1, `user` when 0); the message `id` keeps its pots string as the entry's `message_id` so redelivery still dedupes |
 | `pi_conversations` | `conversation` | `rid` (number) → the record id's key; `kind` keeps its default. **No `key` exists in the source**, so it is synthesized as `pots:<rid>` and counted. `record.parent.conversationId` is a *number in pi-durable's id space* (`record` is `{"id":…,"owner":{"conversationId":…,"taskId":…}}`), so it reaches `parent` (`option<record<conversation>>`) only through the `rid → conversation` map built by this same import: an edge is written when the parent's conversation is in the export, and counted as **lost** when it is not. `owner_conversation_id` is the owner, not the parent, and is not used. `parent_at` has no column and is reported as lost |
-| `pi_entries` | **nothing** | it is the *model's* context, not the chat: `record.model[]` holds user turns (often a compaction summary), assistant tool calls and tool results. Sampled from the export, a user turn's text is the message body with no id and no address, and the only address found in a record was incidental text inside a tool result (`"sent: discord:#…/…"`). There is no field to join it to `pots_gw_messages`, so it is not a source of `entry` rows and is counted, not converted |
+| `pi_entries` | **not `entry`**; a wake prompt may *name* its conversation | `record.model[]` is the model's context: user turns, assistant tool calls, tool results. There is no id or address **field**. Measured over the export's 75,655 entry records (24 unparseable): 4,417 user turns, of which 2,272 are `[wake]` prompts and **1,127 carry a parseable `Place: <name> (<address>, <kind>)` line — 1,127 of 1,127 resolve** (392 channel, 735 DM). The other 2,145 are `[message from …]`, `[brief from …]`, `[new events]` and child results. So a wake prompt can name the conversation it was for, and that is a *text header*, not a key: it attaches 1,127 turns and cannot attach the rest. Entries themselves still come from the log |
 | `pi_tasks` | — | `abort_requested` and `background` are the numeric-flag case; they have no target column today |
 | `pi_submissions`, `pi_documents`, `pi_document_revisions`, `pi_record_ids`, `pi_meta:*` | — | pi-durable's own bookkeeping: id minting, drafts, documents. Not a transcript; counted in the report |
 
@@ -70,17 +70,24 @@ Two paths can create a conversation row, and they must not both own the same one
    so a conversation that the log names gets its `key` from that place and its `existence` from
    there. This is the path live traffic will join, because the runtime keys conversations by
    context id (`discord:#123`).
-2. **`pi_*` supplies lineage, not entries.** Measured on the export rather than assumed:
-   `pi_entries.record.model` is the model's own context — a compaction summary as a user turn, a
-   `toolCall`, a `toolResult` whose text happens to mention an address. There is no message id
-   or address field, so there is nothing to join on and **`pi_*` never attaches to a log
-   conversation**. A `pi_conversations` row that the log does not name keeps a synthesized
-   `pots:<rid>` key and carries its `parent` lineage; its `pi_entries` are not migrated.
+2. **`pi_*` supplies lineage, and one text-derived attach.** `pi_entries.record.model` is the
+   model's own context. There is no id or address field on it, but 1,127 of its 4,417 user turns
+   are `[wake]` prompts whose header names the place: `Place: Test guild #general
+   (discord:#1435971910830915708, channel)`. Those attach to the log conversation at that
+   address. It is parsed text, not a key, so the boundary is exact and counted: **1,127 attach,
+   2,145 user turns name nothing and never do**, and the 55,578 `toolResult` items are not turns
+   at all. A `pi_conversations` row that the log does not name keeps a synthesized `pots:<rid>`
+   key and carries its `parent` lineage.
 
 The precedence is therefore: the log owns conversations *and* entries; `pi_*` contributes a
-conversation row only for lineage, and nothing merges on a guessed join. A `pi_entries` row that
-looks like a chat message is still not one: it is what the model was shown, and the log has the
-message it came from.
+conversation row for lineage and, for a wake prompt, the conversation its text names. Nothing
+merges on a guessed join.
+
+`parent` resolves to a **pi-created `pots:<rid>` conversation**, never to a log conversation
+(there is no cross-space id to join on). Every `pi_conversations` row whose `record.parent`
+names another row in the export gets a parent edge to that row's `pots:<rid>`; a parent outside
+the export is counted as lost. Every `pi_conversations` row is created, not only the referenced
+ones, so a parent edge always has a target.
 
 `entry.seq` has no source in either table — `pi_entries.commit_seq` is pi-durable's own sequence,
 not this runtime's — so it is assigned by the converter in `at` order within each conversation,
@@ -105,6 +112,26 @@ Three separate jobs, in this order:
 
 Ordering matters and is why this is one migration rather than three: `about` needs the person
 index, `cited` needs the entry index, and both need the runtime id map first.
+
+## How those counts were taken
+
+The numbers above come from the export itself, not from a sample of conversations: the file is
+the data. Each `pi_entries` row's `record` was parsed as JSON and its `model[]` items classified
+by role and by `content` part type, with a `Place:` line matched on the user turns:
+
+```python
+# for every record: '...' in the pi_entries TABLE DATA block
+doc = json.loads(unescaped_record)
+for item in doc.get("model") or []:
+    role = item.get("role")
+    text = item.get("content") if isinstance(item.get("content"), str) else joined_parts(item)
+    if role == "user" and "[wake]" in text:
+        m = re.search(r"^Place: .*?\((\S+), (\w+)\)", text, re.M)
+```
+
+75,655 entry records parsed; 24 did not parse and are counted as unparseable rather than
+skipped silently. That 24 is itself a finding: whatever those rows hold, no converter will see
+it, and the report must name them.
 
 ## `run`, `step` and `tool_call` have no source
 
