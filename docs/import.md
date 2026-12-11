@@ -18,7 +18,7 @@ Verified in this checkout, not assumed:
 | `pots_bot_routines`, `pots_bot_routine_runs` (`:54`, `:61`) | routines and their firings | `routine`, `routine_run` |
 | `pots_memory` (`src/core/surreal-memory.ts:419`) | facts, schemaless | `memory`, **as-is** |
 | `pots_artifact` (`src/core/artifacts.ts:89`) | artifact rows | `artifact`, **as-is** |
-| `pi_*` (`src/agent/durable-migration.ts`) | pi-durable's conversation and harness state | `conversation`, `run`, `entry`, `step`, `tool_call` |
+| `pi_*` (`src/agent/durable-migration.ts`) | pi-durable's conversation and harness state | `conversation`, `entry` (nothing for `run`/`step`/`tool_call` — see below) |
 
 There are **two graphs**, and they are not the same one:
 
@@ -57,7 +57,10 @@ Per table:
 | `pots_bot_routines` | `routine` | `name`→`name`, `every_ms`→`every_ms`, `cron`→`cron`, `note`→`note`, `timeout_ms`→`timeout_ms`, `created_at`→`created_at`, `next_at`→`next_at`, `failing` (0/1)→bool, `run`/`child`→ no column: reported |
 | `pots_bot_routine_runs` | `routine_run` | `id`→id, `routine`→link, `started_at`/`ended_at`→datetimes, `result`→`result`, `exit_code`→`exit_code`, `output`→`output` |
 | `pots_gw_messages`/`events` | `entry` | `rid`→id, `conversation`→conversation link, `seq`→`seq`, `role`→`role`, `text`→`text`, time→`at` |
-| `pi_*` | `conversation`, `run`, `step`, `tool_call` | not written down yet: `src/agent/durable-migration.ts` defines the shape and has not been read here |
+| `pi_conversations` | `conversation` | `rid` (number) → record key, `record` (JSON text) → `key` and `kind`, `owner_conversation_id`/`owner_task_id` → `parent` where they name one, `parent_at` (epoch ms) → datetime |
+| `pi_entries` | `entry` | `rid` → record key, `conversation_id` → conversation link, `commit_seq` → `seq`, `record` (JSON text) → `role`, `text`, `content`, `at` |
+| `pi_tasks` | — | `abort_requested` and `background` are the numeric-flag case; they have no target column today |
+| `pi_submissions`, `pi_documents`, `pi_document_revisions`, `pi_record_ids`, `pi_meta:*` | — | pi-durable's own bookkeeping: id minting, drafts, documents. Not a transcript; counted in the report |
 
 ## The edges built during the import
 
@@ -79,22 +82,36 @@ Three separate jobs, in this order:
 Ordering matters and is why this is one migration rather than three: `about` needs the person
 index, `cited` needs the entry index, and both need the runtime id map first.
 
+## `run`, `step` and `tool_call` have no source
+
+Read end to end, `src/agent/durable-migration.ts` migrates seven pi-durable tables —
+`record_ids`, `conversations`, `entries`, `tasks`, `submissions`, `documents`,
+`document_revisions` — and none of them is a run, a step or a tool call. pots does not keep
+those as rows: a turn is rebuilt from its transcript, and a model call lives in the span tables
+if it lives anywhere.
+
+So the import writes `conversation` and `entry` and leaves `run`, `step` and `tool_call` empty.
+That is not a gap to paper over: inventing a `run` per conversation would invent a checkpoint
+this runtime never took, and `tests/resume.rs` would then resume from a fiction. The report
+says so with counts, and the first turn in an imported conversation starts a fresh run from the
+imported transcript — which is what a conversation with history and no checkpoint means here.
+
 ## What is not done, and why
 
-- **The `pi_*` mapping** (conversation/run/step/tool_call) is not in this page yet. Those are
-the rows that make a resumed turn read its history back, so guessing them would produce an
-import that looks right and is not. They need `src/agent/durable-migration.ts` read end to end.
-- **The converter is not written.** It needs the mapping above completed, and it needs the
-preserved-data check before it can be called finished: a real slice of `pots_gw_*` run through
-it, then a resumed turn reading that history back.
-- **No real data here.** This checkout has no pots export and no pots database; `~/.pots` does
-not exist on this machine. Everything on this page is read off pots' code.
+- **The converter is not written.** It needs the mapping above, and it needs the preserved-data
+  check before it can be called finished: a real slice of `pots_gw_*` and `pi_*` run through
+  it, then a resumed turn reading that history back.
+- **The export is not reachable from here.** cappy pointed at
+  `kaguya-20261211T182700Z.surql.gz` (625 MB) under `/var/lib/kaguya/.pots/...`; that path,
+  `/home/kaguya/.pots` and any `*.surql.gz` under `/home`, `/srv`, `/data` and `/mnt` do not
+  exist on this machine. The mapping above is read off pots' code until it is copied here.
 
 ## Idempotency and resuming
 
 A row is keyed by its pots id, so importing the same export twice updates rather than
-duplicates. Progress is a `sweep:import` row (0011) holding the last pots id committed; a run
-that stops resumes after it. The report lists converted, skipped, and lost fields with the row
+duplicates. Progress is a `sweep:import` row holding the last source id committed — its `mark`
+column, which 0013 adds because 0011's `at` is a datetime and an import walks ids, not time. A
+run that stops resumes after that id. The report lists converted, skipped, and lost fields with the row
 ids.
 
 ## Non-runtime tables

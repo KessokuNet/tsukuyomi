@@ -12,4 +12,4 @@
 -- reads this table; it exists so provenance is not lost in the move.
 
 DEFINE TABLE IF NOT EXISTS pots_about SCHEMALESS
-  COMMENT 'pots'' journal -> task_ref|host edges, copied verbatim. Not read by the runtime.';
+  COMMENT 'The journal -> task_ref|host edges pots kept, copied verbatim. Not read by the runtime.';
