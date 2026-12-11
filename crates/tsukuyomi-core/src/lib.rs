@@ -50,10 +50,10 @@ pub mod store;
 pub mod tool;
 
 pub use compact::{ContextBudget, Trimmed, soft};
-pub use driver::{Driver, Outcome, Status, Stop};
+pub use driver::{Driver, Events, Fragment, Outcome, Status, Stop};
 pub use error::{Error, Result};
 pub use host::ToolHost;
-pub use model::{Model, ModelReply};
+pub use model::{Delta, Model, ModelReply, Sink};
 pub use rig_agent::run::RunSpec;
 pub use run::{Checkpoint, Run, RunConfig, Settled, Step, ToolBatch, Unsettled};
 pub use store::{FileRunStore, RunStore, Stored, TurnState};

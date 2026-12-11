@@ -15,17 +15,22 @@
 //! OpenAI's legacy `/completions` (`openai_completions`) is a wire rig does not speak, so a
 //! profile that names it is refused with that reason rather than sent somewhere else.
 //!
-//! This is the complete-reply path. The streaming the `/v1` listener needs is the same model's
-//! [`DynModel::stream`], and arrives with that listener.
+//! Both paths are rig's: [`Model::complete`] is [`DynModel::call`], and [`Model::stream`] is
+//! [`DynModel::stream`] — the same wire with the provider's own streaming, whose fragments are
+//! handed on as they are read and whose fold ([`Streamed::finish`](rig_core::streaming::Streamed::finish))
+//! is the reply, exactly what the complete call would have returned.
 
 use async_trait::async_trait;
+use futures::StreamExt;
 use rig_core::DynModel;
-use rig_core::completion::{CompletionRequest, CompletionResponse};
+use rig_core::completion::{AssistantContent, CompletionRequest, CompletionResponse};
+use rig_core::error::ProviderError;
 use rig_core::operation::Completion;
 use rig_core::providers::anthropic::AnthropicConfig;
 use rig_core::providers::openai::OpenAIConfig;
+use rig_core::streaming::{Item, PartKind, StreamEvent};
 use stable_eyre::eyre::{Result, bail};
-use tsukuyomi_core::{Model, ModelReply};
+use tsukuyomi_core::{Delta, Model, ModelReply, Sink};
 
 use crate::config::{ApiType, Resolved};
 
@@ -82,13 +87,65 @@ impl Provider {
 #[async_trait]
 impl Model for Provider {
     async fn complete(&self, request: CompletionRequest) -> tsukuyomi_core::Result<ModelReply> {
-        let response = self
-            .model
-            .call(request)
-            .await
-            .map_err(|error| tsukuyomi_core::Error::Model(error.to_string()))?;
+        let response = self.model.call(request).await.map_err(failed)?;
         Ok(reply(response))
     }
+
+    /// rig's stream of the same call: each fragment is handed on as it is read, and rig's own
+    /// fold of the stream — the response a complete call would have returned — is the reply.
+    async fn stream(
+        &self,
+        request: CompletionRequest,
+        deltas: Sink<'_>,
+    ) -> tsukuyomi_core::Result<ModelReply> {
+        let mut stream = self.model.stream(request).map_err(failed)?;
+        while let Some(item) = stream.next().await {
+            if let Some(delta) = delta(item.map_err(failed)?) {
+                deltas(delta);
+            }
+        }
+        Ok(reply(stream.finish().await.map_err(failed)?))
+    }
+}
+
+/// A provider's failure as the loop's.
+fn failed(error: ProviderError) -> tsukuyomi_core::Error {
+    tsukuyomi_core::Error::Model(error.to_string())
+}
+
+/// One item of rig's stream as a fragment, when it is one: text, reasoning, a call opening,
+/// its arguments growing, or its end. A part's start is only news for a call (its name); a
+/// payload rig did not model is the provider's business, not the turn's.
+fn delta(item: Item<StreamEvent>) -> Option<Delta> {
+    let Item::Event(event) = item else {
+        return None;
+    };
+    Some(match event {
+        StreamEvent::Text { text, .. } => Delta::Text(text),
+        StreamEvent::Reasoning { text, .. } => Delta::Reasoning(text),
+        StreamEvent::Start {
+            part,
+            kind: PartKind::ToolCall,
+            name,
+        } => Delta::ToolCall {
+            part: part.index(),
+            name: name.map(|name| name.to_string()).unwrap_or_default(),
+        },
+        StreamEvent::Arguments { part, json } => Delta::Arguments {
+            part: part.index(),
+            json,
+        },
+        StreamEvent::End {
+            part,
+            content: AssistantContent::ToolCall(call),
+        } => Delta::ToolCalled {
+            part: part.index(),
+            id: call.id.to_string(),
+            name: call.function.name.to_string(),
+            arguments: call.function.raw_arguments(),
+        },
+        _ => return None,
+    })
 }
 
 /// rig's response as the loop's reply: its head (origin and stop), what it said and called,
@@ -134,6 +191,62 @@ mod tests {
             .to_string();
         assert!(legacy.contains("openai_chat"), "{legacy}");
         assert!(Provider::new(&resolved(ApiType::Dummy, None), "t".into()).is_err());
+    }
+
+    /// rig's scripted model behind the same erasure a real client goes through: what a stream
+    /// hands on, and what it settles, without a network.
+    #[tokio::test]
+    async fn a_stream_hands_on_each_fragment_and_settles_rigs_own_fold() {
+        use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+        use std::sync::Mutex;
+
+        let scripted = MockCompletionModel::from_stream_turns([vec![
+            MockStreamEvent::reasoning("thinking"),
+            MockStreamEvent::text("hel"),
+            MockStreamEvent::text("lo"),
+            MockStreamEvent::tool_call("call_1", "lookup", serde_json::json!({ "q": 1 })),
+            MockStreamEvent::final_response(rig_core::completion::Usage::default()),
+        ]]);
+        let provider = Provider {
+            model: scripted.erase(),
+            name: "mock/mock".to_string(),
+        };
+        let seen = Mutex::new(Vec::new());
+        let sink = |delta: Delta| seen.lock().expect("not poisoned").push(delta);
+        let reply = provider
+            .stream(CompletionRequest::new("hi"), &sink)
+            .await
+            .expect("the scripted stream ends");
+        let seen = seen.into_inner().expect("not poisoned");
+
+        let text: String = seen
+            .iter()
+            .filter_map(|delta| match delta {
+                Delta::Text(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, "hello");
+        assert_eq!(text, AssistantContent::concat_text(&reply.content));
+        assert!(
+            seen.iter()
+                .any(|delta| matches!(delta, Delta::Reasoning(text) if text == "thinking")),
+            "{seen:?}"
+        );
+        assert!(
+            seen.iter().any(|delta| matches!(
+                delta,
+                Delta::ToolCalled { id, name, .. } if id == "call_1" && name == "lookup"
+            )),
+            "the finished call is identifiable beside its fragments: {seen:?}"
+        );
+        assert!(
+            reply
+                .content
+                .iter()
+                .any(|part| matches!(part, AssistantContent::ToolCall(_))),
+            "the settled reply holds the call"
+        );
     }
 
     #[tokio::test]

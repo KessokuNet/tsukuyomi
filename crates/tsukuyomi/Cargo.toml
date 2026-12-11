@@ -40,6 +40,7 @@ rig-agent.workspace = true
 rig-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 surrealdb.workspace = true
 surrealkit.workspace = true
 toml.workspace = true
@@ -48,6 +49,8 @@ ulid.workspace = true
 
 [dev-dependencies]
 reqwest.workspace = true
+# rig's scripted model, so the provider's stream is tested through rig's own erasure.
+rig-core = { workspace = true, features = ["test-utils"] }
 tempfile.workspace = true
 # The shard's tests bound every wait, so a broken hub fails instead of hanging.
 tokio = { workspace = true, features = ["time"] }

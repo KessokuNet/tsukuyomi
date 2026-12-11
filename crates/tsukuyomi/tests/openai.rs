@@ -1,0 +1,479 @@
+//! OpenAI's `/v1`, end to end: a real socket, the routes, the hub, a streamed turn, the store.
+//!
+//! The model is scripted and offline: its first call asks for the `note` tool, and its second
+//! answers [`ANSWER`] in pieces, paced so that a stream visibly carries them one at a time.
+//! What this pins:
+//!
+//! * both wires stream the model's own fragments, in order, and what they add up to is the
+//!   settled answer — the same text a request that did not stream is answered with;
+//! * the SSE framing each wire's clients parse: `chat.completion.chunk`s and `[DONE]`, the
+//!   Responses API's named, numbered events, and a keepalive comment while a turn is quiet;
+//! * a request maps to a conversation under `openai:`, and a later request finds it again;
+//! * one turn per conversation (409 and `Retry-After`), and the endpoint's token.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use rig_agent::run::RunSpec;
+use rig_core::completion::CompletionRequest;
+use serde_json::{Value, json};
+use tsukuyomi::agent::Agent;
+use tsukuyomi::channels::Hub;
+use tsukuyomi::offline::{ANSWER, NoteToolHost, OfflineModel};
+use tsukuyomi::platforms::a2a::{card, router_with};
+use tsukuyomi::wire::Wire;
+use tsukuyomi_core::model::has_tool_result;
+use tsukuyomi_core::{Delta, FileRunStore, Model, ModelReply, RunStore, Sink};
+
+const TIMEOUT: Duration = Duration::from_secs(20);
+
+/// The offline model, streaming its answer a word at a time with `pace` between words.
+struct Paced {
+    pace: Duration,
+}
+
+#[async_trait]
+impl Model for Paced {
+    async fn complete(&self, request: CompletionRequest) -> tsukuyomi_core::Result<ModelReply> {
+        OfflineModel.complete(request).await
+    }
+
+    async fn stream(
+        &self,
+        request: CompletionRequest,
+        deltas: Sink<'_>,
+    ) -> tsukuyomi_core::Result<ModelReply> {
+        if has_tool_result(&request) {
+            let words: Vec<&str> = ANSWER.split_inclusive(' ').collect();
+            for word in words {
+                tokio::time::sleep(self.pace).await;
+                deltas(Delta::Text(word.to_string()));
+            }
+            return self.complete(request).await;
+        }
+        let reply = self.complete(request).await?;
+        for delta in Delta::whole(&reply.content) {
+            deltas(delta);
+        }
+        Ok(reply)
+    }
+}
+
+struct Served {
+    base: String,
+    store: Arc<FileRunStore>,
+    _scratch: tempfile::TempDir,
+}
+
+async fn serve(token: Option<&str>, pace: Duration, keepalive: Duration) -> Served {
+    let scratch = tempfile::tempdir().expect("a scratch directory");
+    let store = Arc::new(FileRunStore::new(scratch.path().join("store")));
+    let agent = Agent::new(
+        Arc::new(Paced { pace }),
+        Arc::new(NoteToolHost::new(scratch.path().join("tools.log"))),
+        store.clone(),
+        RunSpec::default(),
+    )
+    .await
+    .expect("the host answers with its catalogue");
+    let hub = Arc::new(Hub::new(agent));
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a loopback port");
+    let base = format!("http://{}", socket.local_addr().expect("its address"));
+    let routes = router_with(
+        Arc::new(Wire::open(hub, "a2a")),
+        card(&base, token.is_some()),
+        token.map(str::to_string),
+        keepalive,
+    );
+    tokio::spawn(async move { axum::serve(socket, routes).await });
+    Served {
+        base,
+        store,
+        _scratch: scratch,
+    }
+}
+
+async fn quick() -> Served {
+    serve(None, Duration::from_millis(1), Duration::from_secs(15)).await
+}
+
+async fn post(
+    served: &Served,
+    path: &str,
+    token: Option<&str>,
+    headers: &[(&str, &str)],
+    body: Value,
+) -> reqwest::Response {
+    let mut post = reqwest::Client::new()
+        .post(format!("{}{path}", served.base))
+        .json(&body);
+    if let Some(token) = token {
+        post = post.bearer_auth(token);
+    }
+    for (name, value) in headers {
+        post = post.header(*name, *value);
+    }
+    tokio::time::timeout(TIMEOUT, post.send())
+        .await
+        .expect("the endpoint should answer")
+        .expect("the request should reach it")
+}
+
+async fn read(response: reqwest::Response) -> String {
+    tokio::time::timeout(TIMEOUT, response.text())
+        .await
+        .expect("the stream should end")
+        .expect("a body")
+}
+
+/// An SSE body as its frames: each one's `event:` name, its `data:`, and whether it was a
+/// comment.
+#[derive(Debug)]
+struct Frame {
+    event: Option<String>,
+    data: Option<String>,
+    comment: bool,
+}
+
+fn frames(body: &str) -> Vec<Frame> {
+    body.split("\n\n")
+        .filter(|block| !block.trim().is_empty())
+        .map(|block| {
+            let mut frame = Frame {
+                event: None,
+                data: None,
+                comment: false,
+            };
+            for line in block.lines() {
+                if let Some(event) = line.strip_prefix("event:") {
+                    frame.event = Some(event.trim().to_string());
+                } else if let Some(data) = line.strip_prefix("data:") {
+                    frame.data = Some(data.trim_start().to_string());
+                } else if line.starts_with(':') {
+                    frame.comment = true;
+                }
+            }
+            frame
+        })
+        .collect()
+}
+
+fn chat_body(stream: bool) -> Value {
+    json!({
+        "model": "tsukuyomi",
+        "stream": stream,
+        "stream_options": { "include_usage": true },
+        "messages": [
+            { "role": "system", "content": "be brief" },
+            { "role": "user", "content": "write one note" },
+        ],
+    })
+}
+
+#[tokio::test]
+async fn models_lists_the_agent() {
+    let served = quick().await;
+    let listed: Value = reqwest::get(format!("{}/v1/models", served.base))
+        .await
+        .expect("an answer")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(listed["object"], "list");
+    assert_eq!(listed["data"][0]["id"], "tsukuyomi");
+    assert_eq!(listed["data"][0]["object"], "model");
+
+    let unknown = post(
+        &served,
+        "/v1/chat/completions",
+        None,
+        &[],
+        json!({ "model": "gpt-4o", "messages": [{ "role": "user", "content": "hi" }] }),
+    )
+    .await;
+    assert_eq!(unknown.status(), reqwest::StatusCode::NOT_FOUND);
+    let error: Value = unknown.json().await.expect("an OpenAI error body");
+    assert_eq!(error["error"]["code"], "model_not_found");
+}
+
+#[tokio::test]
+async fn a_chat_completion_answers_with_the_turn_and_keeps_the_conversation() {
+    let served = quick().await;
+    let answered: Value = post(
+        &served,
+        "/v1/chat/completions",
+        None,
+        &[("x-tsukuyomi-conversation", "c1")],
+        chat_body(false),
+    )
+    .await
+    .json()
+    .await
+    .expect("a chat.completion");
+    assert_eq!(answered["object"], "chat.completion");
+    assert_eq!(answered["choices"][0]["message"]["role"], "assistant");
+    assert_eq!(answered["choices"][0]["message"]["content"], ANSWER);
+    assert_eq!(answered["choices"][0]["finish_reason"], "stop");
+    assert!(answered["usage"]["total_tokens"].as_u64().unwrap() > 0);
+
+    let kept = served.store.load("openai:c1").await.expect("the store");
+    assert!(
+        !kept.messages.is_empty(),
+        "the conversation is the wire's own"
+    );
+}
+
+#[tokio::test]
+async fn a_streamed_chat_completion_is_the_models_pieces_then_done() {
+    let served = quick().await;
+    let response = post(&served, "/v1/chat/completions", None, &[], chat_body(true)).await;
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    assert!(
+        response.headers()[reqwest::header::CONTENT_TYPE]
+            .to_str()
+            .unwrap()
+            .starts_with("text/event-stream")
+    );
+    let frames = frames(&read(response).await);
+    let data: Vec<&str> = frames.iter().filter_map(|f| f.data.as_deref()).collect();
+    assert_eq!(data.last(), Some(&"[DONE]"), "{data:?}");
+
+    let chunks: Vec<Value> = data[..data.len() - 1]
+        .iter()
+        .map(|data| serde_json::from_str(data).expect("a JSON chunk"))
+        .collect();
+    assert!(
+        chunks
+            .iter()
+            .all(|chunk| chunk["object"] == "chat.completion.chunk")
+    );
+    assert_eq!(chunks[0]["choices"][0]["delta"]["role"], "assistant");
+
+    let pieces: Vec<&str> = chunks
+        .iter()
+        .filter_map(|chunk| chunk["choices"][0]["delta"]["content"].as_str())
+        .filter(|piece| !piece.is_empty())
+        .collect();
+    assert_eq!(
+        pieces.len(),
+        ANSWER.split(' ').count(),
+        "one chunk a word: {pieces:?}"
+    );
+    assert_eq!(pieces.concat(), ANSWER, "the pieces add up to the answer");
+
+    let finish = chunks
+        .iter()
+        .position(|chunk| chunk["choices"][0]["finish_reason"] == "stop")
+        .expect("a finishing chunk");
+    let usage = chunks.last().expect("the usage chunk");
+    assert!(finish < chunks.len() - 1);
+    assert_eq!(usage["choices"], json!([]));
+    assert!(usage["usage"]["completion_tokens"].as_u64().unwrap() > 0);
+}
+
+#[tokio::test]
+async fn a_quiet_stream_says_it_is_alive() {
+    let served = serve(None, Duration::from_millis(150), Duration::from_millis(30)).await;
+    let body = read(post(&served, "/v1/chat/completions", None, &[], chat_body(true)).await).await;
+    let frames = frames(&body);
+    assert!(
+        frames.iter().any(|f| f.comment),
+        "a keepalive comment: {body}"
+    );
+    let pieces: String = frames
+        .iter()
+        .filter_map(|f| f.data.as_deref())
+        .filter(|data| *data != "[DONE]")
+        .filter_map(|data| {
+            let chunk = serde_json::from_str::<Value>(data).ok()?;
+            chunk["choices"][0]["delta"]["content"]
+                .as_str()
+                .map(str::to_string)
+        })
+        .collect();
+    assert_eq!(pieces, ANSWER, "a comment is not content");
+}
+
+#[tokio::test]
+async fn a_response_answers_with_its_items_and_a_later_one_continues_it() {
+    let served = quick().await;
+    let first: Value = post(
+        &served,
+        "/v1/responses",
+        None,
+        &[],
+        json!({ "model": "tsukuyomi", "input": "write one note", "instructions": "be brief" }),
+    )
+    .await
+    .json()
+    .await
+    .expect("a response");
+    assert_eq!(first["object"], "response");
+    assert_eq!(first["status"], "completed");
+    let output = first["output"].as_array().expect("output items");
+    let call = output
+        .iter()
+        .find(|item| item["type"] == "function_call")
+        .expect("the agent's own call, shown");
+    assert_eq!(call["name"], "tsukuyomi__note");
+    assert_eq!(call["namespace"], "tsukuyomi");
+    let message = output.last().expect("an item");
+    assert_eq!(message["type"], "message");
+    assert_eq!(message["content"][0]["text"], ANSWER);
+
+    let second: Value = post(
+        &served,
+        "/v1/responses",
+        None,
+        &[],
+        json!({ "model": "tsukuyomi", "input": "again", "previous_response_id": first["id"] }),
+    )
+    .await
+    .json()
+    .await
+    .expect("a response");
+    assert_eq!(second["previous_response_id"], first["id"]);
+    assert_eq!(second["status"], "completed");
+
+    let unknown = post(
+        &served,
+        "/v1/responses",
+        None,
+        &[],
+        json!({ "model": "tsukuyomi", "input": "x", "previous_response_id": "resp_nope" }),
+    )
+    .await;
+    assert_eq!(unknown.status(), reqwest::StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_streamed_response_is_named_numbered_events_that_add_up_to_the_answer() {
+    let served = quick().await;
+    let body = read(
+        post(
+            &served,
+            "/v1/responses",
+            None,
+            &[],
+            json!({ "model": "tsukuyomi", "input": "write one note", "stream": true,
+                    "conversation": "r1" }),
+        )
+        .await,
+    )
+    .await;
+    let events: Vec<(String, Value)> = frames(&body)
+        .into_iter()
+        .filter(|f| !f.comment)
+        .map(|f| {
+            let data: Value =
+                serde_json::from_str(f.data.as_deref().expect("data")).expect("a JSON event");
+            let name = f.event.expect("an event: line");
+            assert_eq!(data["type"], name.as_str(), "the name is the type");
+            (name, data)
+        })
+        .collect();
+    let names: Vec<&str> = events.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(names[..2], ["response.created", "response.in_progress"]);
+    assert_eq!(names.last(), Some(&"response.completed"));
+    assert!(!names.contains(&"[DONE]"));
+    for (index, (_, data)) in events.iter().enumerate() {
+        assert_eq!(data["sequence_number"], json!(index), "numbered in order");
+    }
+    assert!(names.contains(&"response.function_call_arguments.delta"));
+
+    let text: String = events
+        .iter()
+        .filter(|(name, _)| name == "response.output_text.delta")
+        .map(|(_, data)| data["delta"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(text, ANSWER);
+    let completed = &events.last().unwrap().1["response"];
+    assert_eq!(completed["status"], "completed");
+    assert_eq!(completed["conversation"]["id"], "r1");
+    assert_eq!(
+        completed["output"].as_array().unwrap().last().unwrap()["content"][0]["text"],
+        ANSWER
+    );
+    assert!(
+        !served
+            .store
+            .load("openai:r1")
+            .await
+            .expect("the store")
+            .messages
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn a_second_request_for_a_conversation_in_a_turn_is_refused_with_retry_after() {
+    let served = serve(None, Duration::from_millis(300), Duration::from_secs(15)).await;
+    let headers = [("x-tsukuyomi-conversation", "busy")];
+    let running = post(
+        &served,
+        "/v1/chat/completions",
+        None,
+        &headers,
+        chat_body(true),
+    )
+    .await;
+    assert_eq!(running.status(), reqwest::StatusCode::OK);
+
+    let refused = post(
+        &served,
+        "/v1/chat/completions",
+        None,
+        &headers,
+        chat_body(false),
+    )
+    .await;
+    assert_eq!(refused.status(), reqwest::StatusCode::CONFLICT);
+    assert!(refused.headers().contains_key(reqwest::header::RETRY_AFTER));
+
+    // Another conversation is not held up.
+    let other = post(
+        &served,
+        "/v1/chat/completions",
+        None,
+        &[("x-tsukuyomi-conversation", "free")],
+        chat_body(true),
+    )
+    .await;
+    assert_eq!(other.status(), reqwest::StatusCode::OK);
+    read(running).await;
+    read(other).await;
+}
+
+#[tokio::test]
+async fn with_a_token_v1_refuses_a_caller_without_it() {
+    let served = serve(
+        Some("t0ken"),
+        Duration::from_millis(1),
+        Duration::from_secs(15),
+    )
+    .await;
+    let models = reqwest::get(format!("{}/v1/models", served.base))
+        .await
+        .expect("an answer");
+    assert_eq!(models.status(), reqwest::StatusCode::UNAUTHORIZED);
+    let refused = post(&served, "/v1/chat/completions", None, &[], chat_body(false)).await;
+    assert_eq!(refused.status(), reqwest::StatusCode::UNAUTHORIZED);
+    let wrong = post(&served, "/v1/responses", Some("guess"), &[], json!({})).await;
+    assert_eq!(wrong.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    let answered: Value = post(
+        &served,
+        "/v1/chat/completions",
+        Some("t0ken"),
+        &[],
+        chat_body(false),
+    )
+    .await
+    .json()
+    .await
+    .expect("a chat.completion");
+    assert_eq!(answered["choices"][0]["message"]["content"], ANSWER);
+}

@@ -1,6 +1,7 @@
 //! The HTTP endpoint other agents call: the SDK's bindings in front of an open wire.
 //!
-//! JSON-RPC at `/`, REST beside it, the card at its well-known path. The bindings are the
+//! JSON-RPC at `/`, REST beside it, OpenAI's `/v1` beside both ([`super::openai`]), the card
+//! at its well-known path. The A2A bindings are the
 //! SDK's (`a2a_server::jsonrpc`, `a2a_server::rest`), so the wire format, the error taxonomy
 //! and SSE framing are never ours to get wrong; this module only mounts them, generates the
 //! card, and refuses callers without the token.
@@ -26,7 +27,7 @@ use axum::response::{IntoResponse, Response};
 use stable_eyre::eyre::{Context, Result};
 use tokio::net::TcpListener;
 
-use super::{Error, Platform, Stop, stopped};
+use super::{Error, Platform, Stop, openai, stopped};
 use crate::config::Listener;
 use crate::wire::Wire;
 
@@ -140,11 +141,28 @@ pub fn card(url: &str, secured: bool) -> AgentCard {
     }
 }
 
-/// The routes: JSON-RPC at `/`, REST beside it, the card at its well-known path, and the
-/// bearer check in front of everything but the card when there is a `token`.
+/// The routes: JSON-RPC at `/`, REST beside it, OpenAI's `/v1` beside both, the card at its
+/// well-known path, and the bearer check in front of everything but the card when there is a
+/// `token`.
 pub fn router(wire: Arc<Wire>, card: AgentCard, token: Option<String>) -> axum::Router {
+    router_with(wire, card, token, openai::KEEPALIVE)
+}
+
+/// [`router`], with `/v1` streams kept alive every `keepalive` (a test's is short).
+///
+/// `/v1` gets a wire of its own, `openai`, beside the A2A bindings' one: the same hub and the
+/// same token, and contexts that neither protocol can name in the other's namespace. The
+/// model it lists is the agent, by the card's name.
+pub fn router_with(
+    wire: Arc<Wire>,
+    card: AgentCard,
+    token: Option<String>,
+    keepalive: std::time::Duration,
+) -> axum::Router {
+    let v1 = openai::router_with(wire.sibling("openai"), card.name.clone(), keepalive);
     let api = a2a_server::jsonrpc::jsonrpc_router(Arc::clone(&wire))
-        .merge(a2a_server::rest::rest_router(wire));
+        .merge(a2a_server::rest::rest_router(wire))
+        .merge(v1);
     let api = match token {
         Some(token) => api.layer(axum::middleware::from_fn_with_state(
             Arc::<str>::from(token),

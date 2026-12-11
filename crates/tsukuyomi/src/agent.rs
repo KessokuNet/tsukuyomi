@@ -7,7 +7,8 @@
 //!
 //! 1. the batch becomes one message — the unread delta, with who said what — not one turn
 //!    per arrival;
-//! 2. the driver runs to `Done`, resuming whatever checkpoint the conversation has;
+//! 2. the driver runs to `Done`, resuming whatever checkpoint the conversation has — and,
+//!    when a waiter watches the turn, streaming each model call's fragments to it;
 //! 3. what the model finally said is the turn's answer, returned to the hub, which hands it to
 //!    whoever asked — over A2A, that is the `Message` the `message/send` resolves with.
 //!
@@ -18,9 +19,11 @@
 use std::sync::Arc;
 
 use rig_agent::run::RunSpec;
-use tsukuyomi_core::{ContextBudget, Driver, Model, RunConfig, RunStore, Stop, ToolDef, ToolHost};
+use tsukuyomi_core::{
+    ContextBudget, Driver, Fragment, Model, RunConfig, RunStore, Stop, ToolDef, ToolHost,
+};
 
-use crate::channels::{Arrival, ContextId, TurnError, Turns};
+use crate::channels::{Arrival, ContextId, TurnError, Turns, Watchers};
 
 /// A bot: the three parts a run needs.
 pub struct Agent {
@@ -88,13 +91,24 @@ impl Agent {
 }
 
 impl Turns for Agent {
-    async fn turn(&self, context: &ContextId, arrivals: &[Arrival]) -> Result<String, TurnError> {
+    async fn turn(
+        &self,
+        context: &ContextId,
+        arrivals: &[Arrival],
+        watchers: &Watchers,
+    ) -> Result<String, TurnError> {
         let config = RunConfig::new(self.spec.clone()).with_tools(&self.tools)?;
         let config = match self.budget {
             Some(budget) => config.with_budget(budget),
             None => config,
         };
-        let outcome = Driver::new(&*self.model, &*self.host, &*self.store)
+        let emit = |fragment: Fragment| watchers.emit(fragment);
+        let mut driver = Driver::new(&*self.model, &*self.host, &*self.store);
+        // Watched, the model is asked to stream; nobody watching, the turn is what it was.
+        if watchers.any() {
+            driver = driver.with_events(&emit);
+        }
+        let outcome = driver
             .drive(
                 context.as_str(),
                 &config,

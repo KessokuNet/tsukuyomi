@@ -36,21 +36,33 @@
 //! together resolve with the same `Message` and the same `messageId` — a messenger that
 //! renders answers keyed by that id shows the turn once. A send whose `messageId` the context
 //! already answered gets that answer again, and no turn: the platform's id is the dedupe key.
+//!
+//! # A stream is the one exception the protocol forces
+//!
+//! `message/stream` carries the turn as it happens — the model's text, reasoning and
+//! tool-argument fragments — and A2A lets a stream carry more than one event only as a task
+//! and its updates: a `Message` answer is exactly one `Message`, and then the stream closes.
+//! So a streamed turn is framed as a task that exists for that stream alone ([`framed`]):
+//! never stored, never a child, gone when the stream ends. A `message/send` is untouched by
+//! this and still answers with the `Message`.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use a2a::{
-    A2AError, AgentCard, CancelTaskRequest, DeleteTaskPushNotificationConfigRequest,
+    A2AError, AgentCard, Artifact, CancelTaskRequest, DeleteTaskPushNotificationConfigRequest,
     GetExtendedAgentCardRequest, GetTaskPushNotificationConfigRequest, GetTaskRequest,
     ListTaskPushNotificationConfigsRequest, ListTaskPushNotificationConfigsResponse,
     ListTasksRequest, ListTasksResponse, Message, Part, PartContent, Role, SendMessageRequest,
-    SendMessageResponse, StreamResponse, SubscribeToTaskRequest, Task, TaskPushNotificationConfig,
+    SendMessageResponse, StreamResponse, SubscribeToTaskRequest, Task, TaskArtifactUpdateEvent,
+    TaskPushNotificationConfig, TaskState, TaskStatus, TaskStatusUpdateEvent,
 };
 use a2a_server::{RequestHandler, ServiceParams};
 use async_trait::async_trait;
+use futures::StreamExt;
 use futures::stream::{self, BoxStream};
 
-use crate::channels::{Answer, Arrival, ContextId, Inbox};
+use crate::channels::{Answer, Arrival, ContextId, Delta, Fragment, Inbox, Watch};
 
 /// The metadata key a trusted wire reads the sender from: `{"from": "discord:@2545…"}`.
 ///
@@ -107,10 +119,27 @@ impl Wire {
         Ok(ContextId::new(format!("{}:{wire_context}", self.namespace)))
     }
 
-    /// One `message/send`: the message becomes an arrival in its context, and the turn that
-    /// consumes it is the answer.
-    async fn answer(&self, request: SendMessageRequest) -> Result<Message, A2AError> {
-        let message = request.message;
+    /// Another wire onto the same hub, under `namespace`, as open as this one is.
+    ///
+    /// How one listener serves two protocols without letting either name the other's
+    /// conversations: the HTTP endpoint's `/v1` routes take `openai:` contexts beside the
+    /// A2A bindings' `a2a:` ones.
+    pub fn sibling(&self, namespace: impl Into<Arc<str>>) -> Self {
+        Self::new(Arc::clone(&self.hub), namespace.into(), self.trusted)
+    }
+
+    /// Hand `arrival` to the context `wire_context` names on this wire, and watch its turn.
+    pub async fn watch(&self, wire_context: &str, arrival: Arrival) -> Result<Watch, A2AError> {
+        let context = self.context(wire_context)?;
+        self.hub.watch(context, arrival).await.map_err(|error| {
+            tracing::warn!(%error, "a send was refused");
+            A2AError::unsupported_operation("the agent is shutting down")
+        })
+    }
+
+    /// A send's message as an arrival in its context, checked: what `message/send` and
+    /// `message/stream` both start from.
+    fn arrival(&self, message: Message) -> Result<(String, Arrival), A2AError> {
         if message.role != Role::User {
             return Err(A2AError::invalid_params(
                 "a message sent to the agent has role ROLE_USER",
@@ -129,8 +158,8 @@ impl Wire {
             .context_id
             .clone()
             .unwrap_or_else(a2a::new_context_id);
-        let context = self.context(&wire_context)?;
-
+        // Checked here, so a stream is refused before it opens rather than after.
+        self.context(&wire_context)?;
         let arrival = Arrival {
             person: self.sender(&message),
             text: text(&message)?,
@@ -138,6 +167,26 @@ impl Wire {
             // to it, and two wires' ids never collide.
             message_id: Some(format!("{}:{}", self.namespace, message.message_id)),
         };
+        Ok((wire_context, arrival))
+    }
+
+    /// One `message/stream`: the same turn, watched, framed the way A2A lets a stream carry
+    /// more than one event — see [`framed`].
+    async fn stream(
+        &self,
+        request: SendMessageRequest,
+    ) -> Result<BoxStream<'static, Result<StreamResponse, A2AError>>, A2AError> {
+        let asked = request.message.clone();
+        let (wire_context, arrival) = self.arrival(request.message)?;
+        let watch = self.watch(&wire_context, arrival).await?;
+        Ok(framed(watch, wire_context, asked))
+    }
+
+    /// One `message/send`: the message becomes an arrival in its context, and the turn that
+    /// consumes it is the answer.
+    async fn answer(&self, request: SendMessageRequest) -> Result<Message, A2AError> {
+        let (wire_context, arrival) = self.arrival(request.message)?;
+        let context = self.context(&wire_context)?;
         let slot = self
             .hub
             .ask(context.clone(), arrival)
@@ -200,6 +249,246 @@ fn reply(answer: &Answer, wire_context: String) -> Message {
     message
 }
 
+/// The artifact a streamed turn's answer text grows in.
+pub const ANSWER: &str = "answer";
+
+/// The artifact a streamed turn's reasoning grows in.
+pub const REASONING: &str = "reasoning";
+
+/// A watched turn as an A2A stream.
+///
+/// A2A allows a stream exactly one shape besides a lone `Message`: a `Task`, then its status
+/// and artifact updates (§3.1.2 — "a Message answer is exactly one Message and then close";
+/// the SDK's own handler refuses anything after one). Fragments are therefore framed as the
+/// updates of a task that exists only for this stream:
+///
+/// * a `Task` in `working`, its id minted here, carrying the caller's message as history;
+/// * the answer text as chunks of the [`ANSWER`] artifact — each model call's first chunk
+///   replaces what an earlier call wrote (`append: false`), so text a model wrote before a
+///   tool batch does not stay glued to the answer that followed it;
+/// * reasoning as chunks of the [`REASONING`] artifact, and each tool call's arguments as an
+///   artifact of its own (`call-<model call>-<part>`, named after the tool), its last chunk
+///   the arguments the model settled on, with the call's id in its metadata. A call's
+///   artifact is the model writing; it says nothing about the tool having run;
+/// * then the answer whole, as the [`ANSWER`] artifact's last chunk, and a `completed` status
+///   whose message is the turn's answer — the same `Message`, `messageId` and text a
+///   `message/send` resolves with. A turn that failed ends `failed`, its reason the status
+///   message.
+///
+/// The task is not stored and is no child: `GetTask` on its id says there is no such task,
+/// as for any other id, because the work ended with the stream. The streamed answer is the
+/// settled answer, so a caller that reads only the last event has the whole reply.
+fn framed(
+    watch: Watch,
+    wire_context: String,
+    asked: Message,
+) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
+    let task_id = crate::id().to_string();
+    let Watch {
+        mut fragments,
+        reply: answered,
+    } = watch;
+    let opened = StreamResponse::Task(Task {
+        id: task_id.clone(),
+        context_id: wire_context.clone(),
+        status: status(TaskState::Working, None),
+        artifacts: None,
+        history: Some(vec![asked]),
+        metadata: None,
+    });
+
+    let mut framing = Framing {
+        task_id: task_id.clone(),
+        context_id: wire_context.clone(),
+        text_call: None,
+        reasoning: false,
+        calls: HashMap::new(),
+    };
+    let deltas = stream::poll_fn(move |cx| fragments.poll_recv(cx))
+        .flat_map(move |fragment| stream::iter(framing.frame(fragment).into_iter().map(Ok)));
+
+    let ended = stream::once(async move {
+        let update = |state, message| {
+            Ok(StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
+                task_id: task_id.clone(),
+                context_id: wire_context.clone(),
+                status: status(state, Some(message)),
+                metadata: None,
+            }))
+        };
+        match answered.await {
+            Ok(Ok(answer)) => {
+                let mut message = reply(&answer, wire_context.clone());
+                message.task_id = Some(task_id.clone());
+                let whole = artifact(
+                    &task_id,
+                    &wire_context,
+                    Artifact {
+                        artifact_id: ANSWER.to_string(),
+                        name: Some(ANSWER.to_string()),
+                        description: None,
+                        parts: vec![Part::text(answer.text.clone())],
+                        metadata: None,
+                        extensions: None,
+                    },
+                    false,
+                    true,
+                );
+                vec![Ok(whole), update(TaskState::Completed, message)]
+            }
+            Ok(Err(reason)) => {
+                let mut message = Message::new(Role::Agent, vec![Part::text(reason.to_string())]);
+                message.context_id = Some(wire_context.clone());
+                message.task_id = Some(task_id.clone());
+                vec![update(TaskState::Failed, message)]
+            }
+            Err(_) => {
+                tracing::error!(context = %wire_context, "a context's task ended before it answered");
+                vec![Err(A2AError::internal(
+                    "the context ended before it answered",
+                ))]
+            }
+        }
+    })
+    .flat_map(stream::iter);
+
+    Box::pin(
+        stream::once(async move { Ok(opened) })
+            .chain(deltas)
+            .chain(ended),
+    )
+}
+
+/// A task status at `state`, saying `message`.
+fn status(state: TaskState, message: Option<Message>) -> TaskStatus {
+    TaskStatus {
+        state,
+        message,
+        timestamp: None,
+    }
+}
+
+/// An artifact update of the stream's task.
+fn artifact(
+    task_id: &str,
+    context_id: &str,
+    artifact: Artifact,
+    append: bool,
+    last_chunk: bool,
+) -> StreamResponse {
+    StreamResponse::ArtifactUpdate(TaskArtifactUpdateEvent {
+        task_id: task_id.to_string(),
+        context_id: context_id.to_string(),
+        artifact,
+        append: Some(append),
+        last_chunk: Some(last_chunk),
+        metadata: None,
+    })
+}
+
+/// What a stream remembers between fragments: which artifacts it has opened.
+struct Framing {
+    task_id: String,
+    context_id: String,
+    /// The model call whose text the answer artifact holds now.
+    text_call: Option<usize>,
+    /// Whether the reasoning artifact has been opened.
+    reasoning: bool,
+    /// The calls opened so far, by `(model call, part)`: the tool each names, and whether its
+    /// artifact has had a chunk.
+    calls: HashMap<(usize, usize), (String, bool)>,
+}
+
+impl Framing {
+    /// The updates one fragment makes.
+    fn frame(&mut self, fragment: Fragment) -> Option<StreamResponse> {
+        let Fragment { call, delta } = fragment;
+        let (artifact_id, name, parts, append, last, metadata) = match delta {
+            Delta::Text(text) => {
+                let append = self.text_call == Some(call);
+                self.text_call = Some(call);
+                (
+                    ANSWER.to_string(),
+                    ANSWER.to_string(),
+                    text,
+                    append,
+                    false,
+                    None,
+                )
+            }
+            Delta::Reasoning(text) => {
+                let append = std::mem::replace(&mut self.reasoning, true);
+                (
+                    REASONING.to_string(),
+                    REASONING.to_string(),
+                    text,
+                    append,
+                    false,
+                    None,
+                )
+            }
+            Delta::ToolCall { part, name } => {
+                self.calls.insert((call, part), (name, false));
+                return None;
+            }
+            Delta::Arguments { part, json } => {
+                let (name, opened) = self
+                    .calls
+                    .entry((call, part))
+                    .or_insert_with(|| (String::new(), false));
+                let append = std::mem::replace(opened, true);
+                (
+                    call_artifact(call, part),
+                    name.clone(),
+                    json,
+                    append,
+                    false,
+                    None,
+                )
+            }
+            Delta::ToolCalled {
+                part,
+                id,
+                name,
+                arguments,
+            } => {
+                self.calls.remove(&(call, part));
+                let metadata = HashMap::from([
+                    ("callId".to_string(), serde_json::Value::String(id)),
+                    ("tool".to_string(), serde_json::Value::String(name.clone())),
+                ]);
+                (
+                    call_artifact(call, part),
+                    name,
+                    arguments,
+                    false,
+                    true,
+                    Some(metadata),
+                )
+            }
+        };
+        Some(artifact(
+            &self.task_id,
+            &self.context_id,
+            Artifact {
+                artifact_id,
+                name: Some(name),
+                description: None,
+                parts: vec![Part::text(parts)],
+                metadata,
+                extensions: None,
+            },
+            append,
+            last,
+        ))
+    }
+}
+
+/// The artifact a tool call's arguments grow in.
+fn call_artifact(call: usize, part: usize) -> String {
+    format!("call-{call}-{part}")
+}
+
 #[async_trait]
 impl RequestHandler for Wire {
     async fn send_message(
@@ -210,17 +499,14 @@ impl RequestHandler for Wire {
         self.answer(request).await.map(SendMessageResponse::Message)
     }
 
-    /// The same turn, as a stream of one `Message`: an answer is one exchange, and only a
-    /// task — a child — has updates to stream.
+    /// The same turn, watched: its fragments as the model produces them, then its answer,
+    /// framed as [`framed`] says.
     async fn send_streaming_message(
         &self,
         _params: &ServiceParams,
         request: SendMessageRequest,
     ) -> Result<BoxStream<'static, Result<StreamResponse, A2AError>>, A2AError> {
-        let message = self.answer(request).await?;
-        Ok(Box::pin(stream::once(async move {
-            Ok(StreamResponse::Message(message))
-        })))
+        self.stream(request).await
     }
 
     async fn get_task(

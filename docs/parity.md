@@ -129,9 +129,9 @@ And one working rule, in `AGENTS.md`: one cargo job at a time, through pueue.
 | --- | --- | --- |
 | terminal, `pots chat` | `platforms/terminal.rs` | Runs |
 | Discord: gateway, DM and mention, send, edit, react, threads | `platforms/discord.rs`, `send`/`react`/`call` over the platform's own API | Runs |
-| A2A in: `message/send` answered with a `Message` | `wire.rs`, `platforms/a2a.rs`, bearer token, generated card | Runs; `message/stream` is one `Message`, task methods say not-found |
+| A2A in: `message/send` answered with a `Message` | `wire.rs`, `platforms/a2a.rs`, bearer token, generated card | Runs; `message/stream` streams the turn as a stream-only task's artifact chunks and ends `completed` with the answer `Message`; task methods say not-found |
 | A2A out: calling another agent | `src/a2a/client.ts` in pots | Absent |
-| OpenAI `/v1`, sessions, SSE | `src/channels/openai/*` in pots | Absent |
+| OpenAI `/v1`, sessions, SSE | `platforms/openai.rs` on the A2A listener and its token: models, Chat Completions, Responses, streamed or whole | Partial — no session API or `/v1/conversations`, no client tools, `previous_response_id` in memory only |
 | Delta threads | none — pots has no Delta | Runs (tsukuyomi only) |
 | Slack, Telegram, Teams, web page, pots pages | adapters in pots | Out of scope (decision 1) |
 
@@ -153,8 +153,8 @@ And one working rule, in `AGENTS.md`: one cargo job at a time, through pueue.
 | --- | --- | --- |
 | The loop and its checkpoint rule | `tsukuyomi-core`: `driver.rs`, `run.rs` | Runs |
 | Resumption across a process restart | `tests/resume.rs`: two processes, one tool call | Runs |
-| Model provider | rig's client per `api_type`: `openai_chat`, `anthropic_messages` | Runs, complete replies only |
-| Streaming | none | Absent (decision 5) |
+| Model provider | rig's client per `api_type`: `openai_chat`, `anthropic_messages` | Runs: complete replies, and rig's stream when a turn is watched |
+| Streaming | `Model::stream` (text, reasoning, tool-argument fragments, the call written whole) → driver `Fragment`s → `Hub::watch` → A2A `message/stream` and `/v1` SSE | Runs on A2A and `/v1`; the terminal and Discord do not render deltas (decision 5); no abort mid-stream |
 | Bot definition: persona, responsibilities, skills | a preamble string; two sentences by default | Partial |
 | Compaction when the context is full | soft: the oldest tool results are replaced | Runs |
 | Summary compaction, "turning the page" | none | Absent |
@@ -211,9 +211,9 @@ And one working rule, in `AGENTS.md`: one cargo job at a time, through pueue.
 
 | pots | tsukuyomi | status |
 | --- | --- | --- |
-| `/v1/models`, `/v1/conversations`, `/v1/chat/completions`, `/v1/responses`, `/v1/responses/compact` | none | Absent |
+| `/v1/models`, `/v1/conversations`, `/v1/chat/completions`, `/v1/responses`, `/v1/responses/compact` | `platforms/openai.rs`: models, chat completions, responses; a request is a conversation under `openai:`, keyed as pots keys it; a second request for a busy one is 409 with `Retry-After` | Partial — `/v1/conversations` and `/v1/responses/compact` absent; the busy check is the listener's, not the store's |
 | Session API: create, prompt, stream, tool result, cancel, delete | none | Absent |
-| SSE turn stream | none | Absent |
+| SSE turn stream | `chat.completion.chunk`s and `[DONE]`; the Responses API's named, numbered events; keepalive comments; A2A's own SSE | Runs |
 | ACP | `tsukuyomi-acp` bridges to a pots web place | Partial — transitional |
 
 ### Operations
@@ -259,9 +259,13 @@ depend on each other.
    recall tool over BM25 and the vector index.
 7. **Streaming.** `Model::stream` into driver events, then out on A2A
    `message/stream` and `/v1` SSE. `/v1` needs it; the terminal and Discord
-   benefit from it.
+   benefit from it. *Done for A2A and `/v1`; rendering deltas in a chat is the
+   later choice decision 5 leaves open.*
 8. **The `/v1` listener.** Chat Completions first, then Responses, then the
-   session API, on the same admission rule as every other surface.
+   session API, on the same admission rule as every other surface. *Chat
+   Completions and Responses run; the session API, `/v1/conversations` and a
+   client's own tools are what is left, and the busy check moves to the store's
+   ownership rule with step 1.*
 9. **Operations.** Service install, deploy, trace writing, retention.
 
 Steps 1-5 are the ones that make the bot safe to leave running. Steps 6-8 are

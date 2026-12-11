@@ -44,12 +44,14 @@ plugs every platform (`crates/tsukuyomi/src/platforms/`) into a wire of its own
 (`crates/tsukuyomi/src/wire.rs`), every `contextId` is a channel with its own task in the
 hub, and channels run their turns concurrently. The terminal and Discord (twilight; DMs and
 mentions) are in-process wires; `[a2a]` adds the HTTP wire on the SDK's JSON-RPC and REST
-bindings. The agent has pots' channel actions — `send`, `react` and `call` into a platform's
-own API — and the tool server's tools over one socket connection that every context's calls
-share at once. Still absent: the gate (Discord's DM-or-mention rule stands in), wakes and
-children (so no A2A tasks), the outbox (so a send after a crash can repeat), Slack and the
-web platform (the chat page and the OpenAI `/v1` listener), streaming from the model (the
-provider answers complete replies), KV cache implementation, and a working JavaScript sandbox.
+bindings, with OpenAI's `/v1` (models, Chat Completions, Responses) on the same listener.
+A turn that someone watches streams from the model: rig's provider stream, its fragments
+out on A2A `message/stream` and `/v1` SSE as they are produced. The agent has pots' channel
+actions — `send`, `react` and `call` into a platform's own API — and the tool server's tools
+over one socket connection that every context's calls share at once. Still absent: the gate
+(Discord's DM-or-mention rule stands in), wakes and children (so no A2A tasks), the outbox
+(so a send after a crash can repeat), Slack and the chat page, the `/v1` session API and a
+client's own tools, KV cache implementation, and a working JavaScript sandbox.
 A profile's model is reached through rig's own client for its `api_type`
 (`crates/tsukuyomi/src/provider.rs`). The ACP bridge is a
 transitional window on pots, not evidence that tsukuyomi already runs an editor's turn itself.
@@ -80,8 +82,9 @@ The loop must remain testable with a stub model and a counting tool, without a n
 Assembly belongs to `tsukuyomi`, because only the program should need to know all those
 parts at once. `Parts::open` currently opens the older SurrealDB store and a socket tool host
 behind `CodeModeHost`; it does not construct a model. A native surface should drive that
-same loop, not invent a second one. The eventual home of the A2A and `/v1` implementation
-within the workspace is not settled here.
+same loop, not invent a second one. The A2A and `/v1` implementation lives in `tsukuyomi`
+today (`wire.rs`, `platforms/a2a.rs`, `platforms/openai.rs`); whether it moves to a crate of
+its own is not settled here.
 
 ## The loop: arrival is not execution
 
@@ -203,7 +206,9 @@ the checkpoint. Tool definitions are supplied through `RunConfig`; the socket ho
 its catalogue. A fresh run currently defaults to a budget of 16 model calls.
 
 The machine then asks for a model call, a tool batch, or `Done`. A model call is one prepared
-request in and one complete `ModelReply` out today. A batch is every call that model turn
+request in and one complete `ModelReply` out; when the turn is watched, the same call is
+streamed (`Model::stream`) and its fragments leave as they arrive, while the reply that is
+settled is still the one complete `ModelReply`. A batch is every call that model turn
 asked for. The current driver executes them sequentially, not in parallel. A malformed call
 is not run; a tool error becomes a failed tool result the model can read, rather than killing
 the run merely because a tool failed. Unsupported Rig recovery/retry outcomes are returned
@@ -395,20 +400,31 @@ requirement, not a security property the present schema enforces.
 Task streaming follows child state updates and the final artifact, with SSE and task
 subscription/re-attachment. One final artifact per child is enough for the first pass;
 chunk streaming/coalescing is deferred. An ordinary `Message` exchange does not become a
-task just to acquire a stream. Unsolicited speech later is an `Outbound` into a known
+task just to acquire a stream — with one exception the protocol forces: a `message/stream`
+that carries the turn's fragments. A2A lets a stream hold either exactly one `Message` or a
+`Task` and its updates (§3.1.2), so the wire frames a streamed turn as a task that exists for
+that stream alone: `working`, then the answer, reasoning and each tool call's arguments as
+artifact chunks, then `completed` with the turn's answer `Message` as its status message. It
+is never stored and is no child; `GetTask` on its id says not found, and `message/send` is
+unchanged. Unsolicited speech later is an `Outbound` into a known
 conversation/place, not a continuation of an old A2A request or an A2A push notification.
 
 ### `/v1`: the model's stream, not a transcript approximation
 
-The OpenAI-compatible surface is a requirement from 2026-12-10, not a listener already in
-the repository. Chat Completions and Responses are the first usable wire target. Retain the
-earlier draft's proposed route set: `GET /v1/models`, `POST /v1/chat/completions`,
-`POST /v1/responses`, and the session API: `POST /v1/sessions`,
-`POST /v1/sessions/<id>/prompt`, `GET /v1/sessions/<id>/stream`,
-`POST /v1/sessions/<id>/tool_result`, `DELETE /v1/sessions/<id>`. These are a target contract,
-not routes implemented here or a settled first-pass order for every session operation. The
-precise supported fields and Responses/session lifecycle still need a compatibility contract.
-“Compatible” must not silently mean every OpenAI endpoint exists.
+The OpenAI-compatible surface is a requirement from 2026-12-10. Chat Completions and
+Responses are the first usable wire target, and they run: `GET /v1/models` (the agent, by
+the card's name), `POST /v1/chat/completions` and `POST /v1/responses`, streamed or not, on
+the A2A listener behind its token (`crates/tsukuyomi/src/platforms/openai.rs`). A request is
+an arrival in a conversation under `openai:`, chosen as pots chooses it: for Chat Completions
+the `x-tsukuyomi-conversation` (or `x-pots-conversation`) header, a `conversation` field,
+`prompt_cache_key`, else a hash of `user` and the first user message; for Responses
+`conversation`, `previous_response_id` (remembered in memory, the last 1024), else
+`prompt_cache_key`, else a conversation of its own. Retain the earlier draft's session API as
+the target for what is not here: `POST /v1/sessions`, `POST /v1/sessions/<id>/prompt`,
+`GET /v1/sessions/<id>/stream`, `POST /v1/sessions/<id>/tool_result`,
+`DELETE /v1/sessions/<id>`, and pots' `/v1/conversations`. A client's own tools are refused
+by name (`client_tools_unsupported`). “Compatible” must not silently mean every OpenAI
+endpoint exists.
 
 **Streaming is passthrough.** Reasoning deltas, text deltas and tool-call **argument
 fragments** go outward as the model produces them. The runtime may translate event envelopes
@@ -418,10 +434,15 @@ across fragments, and distinguish generation from actual tool execution. A termi
 and final usage/outcome must agree with the completed call; a partially emitted argument is
 not a tool that has run.
 
-This cannot be supplied by the present `Model::complete` alone, which returns one complete
-reply. The model/driver boundary needs a streaming path that can both emit deltas and settle
-the final assistant turn into Rig's run. Sending the finished `ModelReply` in artificially
-small pieces afterwards is not that path. Keepalives are a fallback for a quiet connection,
+`Model::complete` alone could not supply this, so the boundary has a second path:
+`Model::stream` takes a sink for `Delta`s (text, reasoning, a call opening, its argument
+fragments, the call written in full with its id) and still returns the one complete
+`ModelReply` that is settled into Rig's run. The provider implements it with rig's
+`DynModel::stream` and settles rig's own fold of that stream; the driver tags each delta
+with its model call (`Fragment`) and hands it to the watcher of the turn, and only then to a
+surface. A model with no stream of its own keeps the default, which completes and hands its
+parts over whole. Sending the finished `ModelReply` in artificially small pieces afterwards
+is not that path. Keepalives are a fallback for a quiet connection,
 not the streaming mechanism. Nor is a trace/work-feed line an acceptable replacement for a
 model argument fragment. This is the distinction from pots' coalesced transcript/work-feed
 path, not a requirement to expose unfiltered internal diagnostics or secrets.
@@ -437,14 +458,17 @@ alone creates caching.
 Client instructions ride **beside** the bot's own prompt, never replacing it. A client can
 supply instructions for its request; it cannot erase the runtime's identity, policy and
 context assembly by choosing a system/developer message or the Responses instructions
-field. Their exact assembly order needs to be documented when implemented, including resumed
-runs whose saved prompt must not be overwritten.
+field. Today they reach the turn as part of what the client said, headed as the client's,
+on the request that opens the conversation as the client sees it (no assistant message in
+its history, no `previous_response_id`); the bot's preamble is untouched. A resumed run's
+saved prompt is never overwritten.
 
 There is **one turn per conversation**. A concurrent `/v1` turn is refused with **409 and
-`Retry-After`**, not queued, not merged into the active prompt, and not started as a second
+`Retry-After: 1`**, not queued, not merged into the active prompt, and not started as a second
 run. The busy check belongs to admission and must be backed by the same ownership rule as
-the database's in-flight-run constraint, not just a lock local to one HTTP handler. The
-retry interval and how the client selects/continues a conversation remain questions.
+the database's in-flight-run constraint, not just a lock local to one HTTP handler — which
+is what it is today: the listener's own set of conversations it is answering. A client that
+disconnects mid-stream leaves its turn running to the end.
 
 The earlier draft also retains client-owned tools as a session requirement: stream the
 model's call to the client, wait for the client's result, and resume that same turn through
@@ -587,8 +611,9 @@ The earlier draft's next implementation order is retained: cut the loop onto the
 `conversation`/`run`/`entry` store with a real database resumption proof, bring a real model
 provider across the `Model` seam, then expose Chat Completions/Responses with passthrough
 streaming. Native inbox/children/A2A and the session continuation path still need their own
-end-to-end proofs; this ordering does not make them optional. No model provider is chosen
-here, and the current complete-reply trait alone does not satisfy the streaming requirement.
+end-to-end proofs; this ordering does not make them optional. The streaming path exists
+(`Model::stream`, the driver's fragments, the hub's watch, A2A and `/v1` SSE); the session
+continuation path and a client's own tools do not.
 
 The first pass proves a persisted native agent and its basic exchanges; it does not reproduce
 every surrounding pots service at once. Minimal A2A get/cancel and one child result, an
@@ -642,12 +667,15 @@ answer one with its reasoning and date, and update the corresponding requirement
   one conversation or an abandoned run blocking it forever?
 * **What closes the side-effect/save gap?** Which tools need idempotency keys or a durable
   call ledger, and how is an ambiguous tool outcome or outbound-send outcome reconciled?
-* **What is the exact `/v1` compatibility contract?** How is a conversation selected, which
-  fields/events are supported, what does `Retry-After` say, and what does a stream disconnect
-  cancel or leave running? Are resumable stream ids part of the first contract?
-* **How does streaming settle into the existing Rig boundary?** Which events are exposed,
-  how is final usage kept consistent, and what backpressure/reconnect policy avoids turning
-  deltas into another coalesced work feed?
+* **What is the exact `/v1` compatibility contract?** A conversation is selected as pots
+  selects it, `Retry-After` says one second, and a disconnect leaves the turn running. Open:
+  which further fields and events are supported, whether resumable stream ids are part of the
+  first contract, and whether `previous_response_id` must survive a restart.
+* **How does streaming settle into the existing Rig boundary?** Answered for the settle: the
+  streamed call returns the same complete reply, and only that is checkpointed. Usage on `/v1`
+  is the documented four-characters-a-token estimate in the caller's units, as in pots, not
+  the provider's count. Open: backpressure — a watcher's channel is unbounded, so a slow
+  client costs memory, never the turn — and reconnecting to a stream already running.
 * **What KV implementation honours the cache hint?** What is the Responses hint called,
   how are keys isolated, and what invalidates cached prompt state after instructions,
   tools, model or context change?
@@ -669,7 +697,7 @@ answer one with its reasoning and date, and update the corresponding requirement
 * **Which model provider lands first?** Answered: rig's provider-specific clients, one per
   `api_type` (`openai_chat`, `anthropic_messages`), erased to one `DynModel<Completion>`. rig
   has no client for OpenAI's legacy `/completions`, so `openai_completions` is refused. The
-  deltas come from the same model's `stream`, which the `/v1` listener has yet to use.
+  deltas come from the same model's `stream`, which a watched turn uses.
 * **What are codemode's resource and recovery limits, and how are host catalogues merged?**
   Which tool authority reaches a script, how are name collisions handled, and what survives
   a sandbox or host disconnect?

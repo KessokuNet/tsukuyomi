@@ -38,6 +38,12 @@
 //! answered. [`Hub::deliver`] is the same arrival with nobody waiting: a timer's note, a
 //! child's result.
 //!
+//! [`Hub::watch`] is an ask that also sees the turn as it happens: the [`Fragment`]s the model
+//! produces — text, reasoning, tool-argument fragments — reach the watcher while the turn runs,
+//! and then the same [`Answer`] every waiter gets. Watching changes what leaves early, never
+//! what is answered or saved, and a turn with no watcher asks the model for a complete reply
+//! exactly as before.
+//!
 //! The platform's `messageId` is the dedupe key. An arrival whose id the context already
 //! answered gets that answer again and starts no turn; one whose id is already in the batch
 //! being formed joins it. Only answers are remembered — a turn that failed leaves its ids
@@ -63,6 +69,7 @@ use std::collections::VecDeque;
 use async_trait::async_trait;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
+pub use tsukuyomi_core::{Delta, Fragment};
 
 /// How many arrivals one context may have waiting before its messenger is made to wait.
 pub const DEFAULT_CAPACITY: usize = 64;
@@ -166,6 +173,49 @@ pub struct Answer {
 /// what reaches a caller over a wire is the turn's business to word, not its internals.
 pub type Reply = Result<Arc<Answer>, Arc<str>>;
 
+/// Who is watching a turn's fragments: every waiter in its batch that asked to.
+///
+/// Empty for a turn nobody watches, which is how a turn knows to ask for a complete reply
+/// rather than a stream. A watcher that hung up is skipped, never waited for: a slow or gone
+/// client does not hold a turn.
+#[derive(Debug, Default)]
+pub struct Watchers(Vec<mpsc::UnboundedSender<Fragment>>);
+
+impl Watchers {
+    /// Nobody: the turn runs as it always did.
+    pub fn none() -> Self {
+        Self::default()
+    }
+
+    /// Whether anybody is watching.
+    pub fn any(&self) -> bool {
+        !self.0.is_empty()
+    }
+
+    /// Hand `fragment` to every watcher.
+    pub fn emit(&self, fragment: Fragment) {
+        if let Some((last, rest)) = self.0.split_last() {
+            for watcher in rest {
+                let _ = watcher.send(fragment.clone());
+            }
+            let _ = last.send(fragment);
+        }
+    }
+}
+
+/// A watched arrival: the turn's fragments as they come, then its answer.
+///
+/// `fragments` ends when the turn does — its sender is dropped before `reply` is sent — so a
+/// reader drains it and then awaits the answer. An arrival that is answered from the dedupe
+/// gets no fragments at all, only the answer it was given before.
+#[derive(Debug)]
+pub struct Watch {
+    /// The turn's fragments, in the order the model produced them.
+    pub fragments: mpsc::UnboundedReceiver<Fragment>,
+    /// The answer, as [`Hub::ask`] hands it.
+    pub reply: oneshot::Receiver<Reply>,
+}
+
 /// What a context's task does with its arrivals: run one turn.
 ///
 /// The return type is written out rather than left as `async fn` for one reason: the
@@ -177,7 +227,9 @@ pub trait Turns: Send + Sync + 'static {
     /// the bot answered.
     ///
     /// The batch is never empty. It is everything that queued while the previous turn ran,
-    /// which is the unread delta a turn carries, not one turn per message.
+    /// which is the unread delta a turn carries, not one turn per message. `watchers` are
+    /// the waiters that asked to see the turn as it happens; a turn hands them its fragments
+    /// and answers the same either way.
     ///
     /// An error ends nothing: it is logged, the context stays open, and the next arrival gets
     /// its own turn. A turn that cannot recover says so in what it returns rather than taking
@@ -186,6 +238,7 @@ pub trait Turns: Send + Sync + 'static {
         &self,
         context: &ContextId,
         arrivals: &[Arrival],
+        watchers: &Watchers,
     ) -> impl Future<Output = Result<String, TurnError>> + Send;
 }
 
@@ -201,6 +254,9 @@ pub trait Inbox: Send + Sync + 'static {
         context: ContextId,
         arrival: Arrival,
     ) -> Result<oneshot::Receiver<Reply>, Error>;
+
+    /// [`Hub::watch`].
+    async fn watch(&self, context: ContextId, arrival: Arrival) -> Result<Watch, Error>;
 }
 
 #[async_trait]
@@ -211,6 +267,10 @@ impl<T: Turns> Inbox for Hub<T> {
         arrival: Arrival,
     ) -> Result<oneshot::Receiver<Reply>, Error> {
         Hub::ask(self, context, arrival).await
+    }
+
+    async fn watch(&self, context: ContextId, arrival: Arrival) -> Result<Watch, Error> {
+        Hub::watch(self, context, arrival).await
     }
 }
 
@@ -240,10 +300,11 @@ struct Running {
     task: JoinHandle<()>,
 }
 
-/// An arrival in a context's queue, and whoever is waiting for its answer.
+/// An arrival in a context's queue, and whoever is waiting for its answer or watching its turn.
 struct Pending {
     arrival: Arrival,
     reply: Option<oneshot::Sender<Reply>>,
+    watcher: Option<mpsc::UnboundedSender<Fragment>>,
 }
 
 impl<T: Turns> Hub<T> {
@@ -283,6 +344,7 @@ impl<T: Turns> Hub<T> {
             Pending {
                 arrival,
                 reply: None,
+                watcher: None,
             },
         )
         .await
@@ -304,10 +366,39 @@ impl<T: Turns> Hub<T> {
             Pending {
                 arrival,
                 reply: Some(reply),
+                watcher: None,
             },
         )
         .await?;
         Ok(answer)
+    }
+
+    /// [`Hub::ask`], and watch the turn as it happens.
+    ///
+    /// The turn that consumes the arrival streams its model calls and hands every fragment
+    /// over as it is produced; it settles and answers exactly as an asked turn does. If the
+    /// batch has other waiters, they get the same answer, and a turn with one watcher streams
+    /// for everyone who asked to watch it.
+    pub async fn watch(
+        &self,
+        context: impl Into<ContextId>,
+        arrival: Arrival,
+    ) -> Result<Watch, Error> {
+        let (reply, answer) = oneshot::channel();
+        let (watcher, fragments) = mpsc::unbounded_channel();
+        self.enqueue(
+            context.into(),
+            Pending {
+                arrival,
+                reply: Some(reply),
+                watcher: Some(watcher),
+            },
+        )
+        .await?;
+        Ok(Watch {
+            fragments,
+            reply: answer,
+        })
     }
 
     /// Put `pending` in its context's queue.
@@ -405,10 +496,17 @@ async fn serve<T: Turns>(turns: Arc<T>, context: ContextId, mut queue: mpsc::Rec
 
         let mut arrivals = Vec::with_capacity(batch.len());
         let mut waiters = Vec::new();
+        let mut watchers = Watchers::none();
         let mut ids: Vec<String> = Vec::new();
-        for Pending { arrival, reply } in batch {
+        for Pending {
+            arrival,
+            reply,
+            watcher,
+        } in batch
+        {
             if let Some(id) = arrival.message_id.as_deref() {
-                // Already answered: the same answer again, and no turn.
+                // Already answered: the same answer again, and no turn — so nothing to watch,
+                // and the watcher's stream ends empty when it is dropped here.
                 if let Some((_, answer)) = answered.iter().find(|(seen, _)| seen == id) {
                     if let Some(reply) = reply {
                         let _ = reply.send(Ok(Arc::clone(answer)));
@@ -418,18 +516,24 @@ async fn serve<T: Turns>(turns: Arc<T>, context: ContextId, mut queue: mpsc::Rec
                 // Already in this batch: one more waiter on the same turn.
                 if ids.iter().any(|seen| seen == id) {
                     waiters.extend(reply);
+                    watchers.0.extend(watcher);
                     continue;
                 }
                 ids.push(id.to_string());
             }
             waiters.extend(reply);
+            watchers.0.extend(watcher);
             arrivals.push(arrival);
         }
         if arrivals.is_empty() {
             continue;
         }
 
-        let reply: Reply = match turns.turn(&context, &arrivals).await {
+        let turn = turns.turn(&context, &arrivals, &watchers).await;
+        // The fragments end before the answer is sent, so a watcher that drains them and then
+        // awaits its reply never waits on a stream nobody will close.
+        drop(watchers);
+        let reply: Reply = match turn {
             Ok(text) => Ok(Arc::new(Answer {
                 message_id: crate::id().to_string(),
                 text,
@@ -512,9 +616,20 @@ mod tests {
             &self,
             context: &ContextId,
             arrivals: &[Arrival],
+            watchers: &Watchers,
         ) -> Result<String, TurnError> {
             let texts: Vec<String> = arrivals.iter().map(|it| it.text.clone()).collect();
             let answer = format!("{context} heard {}", texts.join(" + "));
+            // Watched, the answer leaves in two fragments before the turn returns it.
+            if watchers.any() {
+                let (head, tail) = answer.split_at(answer.len() / 2);
+                for piece in [head, tail] {
+                    watchers.emit(Fragment {
+                        call: 1,
+                        delta: Delta::Text(piece.to_string()),
+                    });
+                }
+            }
             let _ = self.saw.send(Saw::Turn {
                 context: context.to_string(),
                 texts,
@@ -736,6 +851,54 @@ mod tests {
                 texts: vec!["again".into()],
             },
             "the retry was not handed to a turn"
+        );
+
+        hub.shutdown().await;
+    }
+
+    /// Every fragment a watch was handed, once its turn is over.
+    async fn drained(fragments: &mut mpsc::UnboundedReceiver<Fragment>) -> String {
+        let mut text = String::new();
+        while let Some(fragment) = timeout(Duration::from_secs(5), fragments.recv())
+            .await
+            .expect("the turn should have ended its fragments")
+        {
+            if let Delta::Text(piece) = fragment.delta {
+                text.push_str(&piece);
+            }
+        }
+        text
+    }
+
+    #[tokio::test]
+    async fn a_watcher_sees_the_fragments_then_the_same_answer() {
+        let (notes, _saw) = mpsc::unbounded_channel();
+        let hub = Hub::new(Scripted::new(notes));
+
+        let mut watch = hub
+            .watch("chat", Arrival::say("hello").identified("m1"))
+            .await
+            .expect("a fresh hub accepts");
+        let streamed = drained(&mut watch.fragments).await;
+        let answer = answered(watch.reply).await.expect("the turn succeeded");
+        assert_eq!(streamed, answer.text, "the fragments add up to the answer");
+
+        // The same id again is answered from the dedupe: no turn, so nothing streams.
+        let mut again = hub
+            .watch("chat", Arrival::say("hello").identified("m1"))
+            .await
+            .unwrap();
+        assert_eq!(drained(&mut again.fragments).await, "");
+        assert_eq!(
+            answered(again.reply).await.expect("the cached answer"),
+            answer
+        );
+
+        // Asked rather than watched, the turn is not streamed and answers the same way.
+        let asked = hub.ask("chat", Arrival::say("plain")).await.unwrap();
+        assert_eq!(
+            answered(asked).await.expect("the turn").text,
+            "chat heard plain"
         );
 
         hub.shutdown().await;

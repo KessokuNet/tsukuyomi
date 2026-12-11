@@ -8,13 +8,15 @@
 //! * the caller's context lives under the wire's namespace in the store (`a2a:room`), so an
 //!   HTTP caller cannot name a chat channel's conversation;
 //! * a resent `messageId` is answered again without a second turn;
+//! * a `SendStreamingMessage` streams the turn as a stream-only task's artifact chunks and
+//!   ends with the same answer, as its `completed` status;
 //! * the task methods say there is no such task, because a message is not one;
 //! * with a token, nothing but the card answers a caller that does not present it.
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use a2a::{SendMessageResponse, error_code};
+use a2a::{SendMessageResponse, StreamResponse, TaskState, error_code};
 use rig_agent::run::RunSpec;
 use serde_json::{Value, json};
 use tsukuyomi::agent::Agent;
@@ -136,6 +138,81 @@ async fn a_send_is_one_turn_answered_with_a_message_in_the_callers_context() {
     // The same messageId again is the same answer, and no second turn.
     let again = send(&served, "room", "m1", "hello").await;
     assert_eq!(again.message_id, answer.message_id);
+    assert_eq!(NoteToolHost::executions(&served.log).expect("the log"), 1);
+}
+
+/// `SendStreamingMessage`: the turn's fragments as artifact chunks of a stream-only task, then
+/// the answer — the same `Message` a send gets — as its `completed` status.
+#[tokio::test]
+async fn a_streamed_send_carries_the_turn_and_ends_with_its_answer() {
+    let served = serve(None).await;
+    let mut sent = request("room", "ignored on an open wire", "hello");
+    sent.message.message_id = "s1".to_string();
+    let body = tokio::time::timeout(
+        TIMEOUT,
+        call(
+            &served,
+            None,
+            "SendStreamingMessage",
+            serde_json::to_value(&sent).unwrap(),
+        )
+        .await
+        .text(),
+    )
+    .await
+    .expect("the stream should end")
+    .expect("an SSE body");
+
+    let events: Vec<StreamResponse> = body
+        .split("\n\n")
+        .filter_map(|block| block.lines().find_map(|line| line.strip_prefix("data:")))
+        .map(|data| {
+            let envelope: Value = serde_json::from_str(data.trim()).expect("a JSON-RPC envelope");
+            serde_json::from_value(envelope["result"].clone())
+                .unwrap_or_else(|_| panic!("a stream event, not an error: {envelope}"))
+        })
+        .collect();
+
+    let StreamResponse::Task(task) = &events[0] else {
+        panic!("a stream opens with its task: {:?}", events[0]);
+    };
+    assert_eq!(task.context_id, "room");
+    assert_eq!(task.status.state, TaskState::Working);
+
+    // The answer artifact, as a client folds it: a chunk with `append: false` replaces.
+    let mut answer = String::new();
+    let mut calls = 0;
+    for event in &events[1..events.len() - 1] {
+        let StreamResponse::ArtifactUpdate(update) = event else {
+            panic!("between the task and its end, only artifact chunks: {event:?}");
+        };
+        assert_eq!(update.task_id, task.id);
+        if update.artifact.artifact_id == tsukuyomi::wire::ANSWER {
+            if update.append != Some(true) {
+                answer.clear();
+            }
+            for part in &update.artifact.parts {
+                if let a2a::PartContent::Text(text) = &part.content {
+                    answer.push_str(text);
+                }
+            }
+        } else if update.artifact.name.as_deref() == Some("note") {
+            calls += 1;
+        }
+    }
+    assert_eq!(answer, ANSWER, "the artifact folds to the answer");
+    assert!(calls > 0, "the call to `note` streamed as it was written");
+
+    let Some(StreamResponse::StatusUpdate(done)) = events.last() else {
+        panic!("a stream ends with its status: {:?}", events.last());
+    };
+    assert_eq!(done.status.state, TaskState::Completed);
+    let message = done.status.message.as_ref().expect("the answer");
+    assert_eq!(message.text(), Some(ANSWER));
+
+    // The same turn, sent again, is the same answer with no second turn — and no task.
+    let again = send(&served, "room", "s1", "hello").await;
+    assert_eq!(again.message_id, message.message_id);
     assert_eq!(NoteToolHost::executions(&served.log).expect("the log"), 1);
 }
 

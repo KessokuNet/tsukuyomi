@@ -26,6 +26,8 @@
 //! * [`discord`] — a twilight gateway shard; a channel is a context, and the bot answers what
 //!   is addressed to it: a DM or a mention.
 //! * [`a2a`] — the HTTP endpoint: the SDK's JSON-RPC and REST bindings and the agent card.
+//! * [`openai`] — OpenAI's `/v1` on that same endpoint: models, Chat Completions and Responses,
+//!   streamed as the model writes.
 //!
 //! # The platform's own API
 //!
@@ -43,6 +45,7 @@
 pub mod a2a;
 pub mod delta;
 pub mod discord;
+pub mod openai;
 pub mod terminal;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};

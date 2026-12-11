@@ -5,8 +5,10 @@
 //!
 //! 1. load the checkpoint for the conversation, or start a run and checkpoint it before
 //!    its first model call (a crash then costs a prompt, not the prompt and a call);
-//! 2. on [`Step::Model`], ask the [`Model`]; on [`Step::Tools`], run every call through
-//!    the [`ToolHost`], then [`settle`](crate::run::ToolBatch::settle) and **save**;
+//! 2. on [`Step::Model`], ask the [`Model`] — to stream, when the drive has a watcher
+//!    ([`Driver::with_events`]), which changes what leaves early and nothing that is
+//!    saved; on [`Step::Tools`], run every call through the [`ToolHost`], then
+//!    [`settle`](crate::run::ToolBatch::settle) and **save**;
 //! 3. on [`Step::Done`], clear the checkpoint, append the turn to the conversation, and
 //!    hand back rig's final response.
 //!
@@ -27,7 +29,7 @@ use rig_core::completion::Message;
 use crate::compact::{self, Trimmed};
 use crate::error::{Error, Result};
 use crate::host::ToolHost;
-use crate::model::Model;
+use crate::model::{Delta, Model};
 use crate::run::{Run, RunConfig, Step};
 use crate::store::{RunStore, TurnState};
 
@@ -72,6 +74,23 @@ pub struct Outcome {
     pub compaction: Option<Trimmed>,
 }
 
+/// One fragment of a turn: which model call of this drive produced it, and what it was.
+///
+/// `call` counts from 1 in the drive that emitted it, so a consumer can tell the text a model
+/// wrote before a tool batch from the text of the call after it. A resumed drive counts
+/// again from 1: the fragments of a call made before a restart went to whoever was watching
+/// then.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Fragment {
+    /// The model call, counted in this drive.
+    pub call: usize,
+    /// What it produced.
+    pub delta: Delta,
+}
+
+/// Where a drive's fragments go.
+pub type Events<'a> = &'a (dyn Fn(Fragment) + Send + Sync);
+
 /// The loop, with the three things it reaches out to.
 pub struct Driver<'a> {
     /// Answers prepared requests.
@@ -80,12 +99,29 @@ pub struct Driver<'a> {
     pub host: &'a dyn ToolHost,
     /// Keeps the run and the conversation.
     pub store: &'a dyn RunStore,
+    /// Who watches the turn's fragments. `None` asks for complete replies, as a drive always
+    /// did; with a watcher the model is asked to stream, and the reply it settles is the same.
+    pub events: Option<Events<'a>>,
 }
 
 impl<'a> Driver<'a> {
     /// A driver over its three parts.
     pub fn new(model: &'a dyn Model, host: &'a dyn ToolHost, store: &'a dyn RunStore) -> Self {
-        Self { model, host, store }
+        Self {
+            model,
+            host,
+            store,
+            events: None,
+        }
+    }
+
+    /// The same driver, streaming each model call's fragments to `events`.
+    ///
+    /// Streaming is an extra channel, not a different loop: the checkpoints, the saves and
+    /// the final response are those of [`Driver::drive`] without it.
+    pub fn with_events(mut self, events: Events<'a>) -> Self {
+        self.events = Some(events);
+        self
     }
 
     /// Drive `conversation` to `stop`, resuming the run the store holds for it.
@@ -132,7 +168,14 @@ impl<'a> Driver<'a> {
             match run.step(config)? {
                 Step::Model { turn: _, request } => {
                     model_calls += 1;
-                    let reply = self.model.complete(*request).await?;
+                    let reply = match self.events {
+                        None => self.model.complete(*request).await?,
+                        Some(events) => {
+                            let call = model_calls;
+                            let sink = move |delta| events(Fragment { call, delta });
+                            self.model.stream(*request, &sink).await?
+                        }
+                    };
                     match run.accept(reply)? {
                         ModelTurnOutcome::Continue { .. } => {}
                         other => {
