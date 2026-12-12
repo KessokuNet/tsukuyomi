@@ -59,26 +59,6 @@ enum Command {
         dry_run: bool,
     },
 
-    /// Convert a pots export into this schema: the log into `conversation` and `entry`.
-    ///
-    /// The first slice, and what it does not touch is listed in `docs/import.md`:
-    /// `pots_gw_messages` becomes one conversation per `place` and one entry per message,
-    /// `pi_conversations` becomes one `pots:<rid>` conversation each (with `parent` when its
-    /// record names one), and `pi_entries` is counted and not written. Resumable: the last
-    /// conversation key committed is kept in `sweep:import`, so a run that stops continues after
-    /// it.
-    Import {
-        /// The pots export as plain text; gunzip first (`zcat dump.surql.gz > dump.surql`).
-        #[arg(long, value_name = "PATH")]
-        export: PathBuf,
-        /// Read the export and report, write nothing.
-        #[arg(long)]
-        dry_run: bool,
-        /// Stop after this many conversations.
-        #[arg(long, value_name = "N")]
-        limit: Option<usize>,
-    },
-
     /// Run the bot: listen on its surface, take arrivals, answer.
     ///
     /// The terminal is a wire (stdin in, stdout out, the context is your user name), and the
@@ -120,11 +100,6 @@ async fn main() -> stable_eyre::Result<()> {
     let config = tsukuyomi::config::Config::load().context("the configuration")?;
     match Arguments::parse().command {
         Command::Migrate { dry_run } => tsukuyomi::schema::run(dry_run, &config).await,
-        Command::Import {
-            export,
-            dry_run,
-            limit,
-        } => tsukuyomi::import::run(&config, &export, dry_run, limit).await,
         Command::Run => tsukuyomi::bot::run(&config).await,
         Command::OfflineHalf { dir } => {
             tsukuyomi::offline::half(&dir).await?;

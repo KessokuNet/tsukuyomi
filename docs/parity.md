@@ -244,7 +244,7 @@ And one working rule, in `AGENTS.md`: one cargo job at a time, through pueue.
 | Traces and spans | schema only, no writer | Absent |
 | Metrics | none | Absent |
 | Pages: desktop, login, secrets | `src/pages/` in pots | Absent |
-| Storage import | `tsukuyomi import --export`: the log into `conversation`/`entry` with a `person` and a `sender`, `pi_conversations` as `pots:<rid>`, pots' `about` edges verbatim, `pi_entries` counted | Partial — the whole export converts into a scratch database (`docs/import.md`); memory, artifacts and the edges that need them do not, and recall after a restore is unchecked |
+| Storage import | none: a one-off script, whose specification is the converter kept in `tsukuyomi-store` (`docs/import.md`) | Absent as a command — the export converts into a scratch database with that converter's counts; memory, artifacts and the edges that need them do not, and recall after a restore is unchecked |
 
 ## Order of work
 

@@ -6,6 +6,23 @@ the non-runtime tables (`pots_memory`, `pots_artifact` and the rest) move **as t
 conversion and no graph building. Where the schema cannot hold a non-runtime row unchanged,
 that is a finding for the report, not a licence to reshape the data.
 
+## How it runs: a script, not a subcommand
+
+The migration is one pass over one export, so it is not a command in the binary. There was one —
+`tsukuyomi import --export …`, and the two runs below were made with it — and it was removed by
+decision on 2026-12-12: a permanent subcommand for something that happens once is a surface with
+no second use. What is kept is what took the reading, and what the script that performs the
+migration follows:
+
+- `crates/tsukuyomi-store/src/import.rs` — the converter itself: what a row may look like, which
+  field becomes which, what a rerun rewrites, what is counted rather than written.
+- `crates/tsukuyomi/tests/import.rs` — the rows it must produce, as assertions.
+- this document — the mapping tables, and the counts the whole export came out at.
+
+The reports below are what the removed command printed, kept as the record of those runs: a
+script that produces different numbers than these is wrong in a way that paragraph is here to
+catch.
+
 ## Where pots keeps it
 
 Verified in this checkout, not assumed:
@@ -250,11 +267,12 @@ imported transcript — which is what a conversation with history and no checkpo
 
 ## The first slice, run
 
-`tsukuyomi import --export pots-slice.surql` against a scratch database
-(`tsukuyomi_typetest/pots_import_real`), on a real slice cut out of the export: the first
-`pots_gw_messages` INSERT line, every `pi_conversations` row, and one `pi_entries` line. The
-slice is small enough to hold one row of it beside the row it became, which is what this section
-is for; the whole dump has been run as well, and its counts are in “The whole dump, run” below.
+`tsukuyomi import --export pots-slice.surql` — the subcommand since removed (see “How it runs”
+above) — against a scratch database (`tsukuyomi_typetest/pots_import_real`), on a real slice cut
+out of the export: the first `pots_gw_messages` INSERT line, every `pi_conversations` row, and
+one `pi_entries` line. The slice is small enough to hold one row of it beside the row it became,
+which is what this section is for; the whole dump has been run as well, and its counts are in
+“The whole dump, run” below.
 
 ```
 import: pots export on tsukuyomi_typetest/pots_import_real
@@ -311,7 +329,7 @@ makes the run resumable rather than repeatable.
 
 ## The whole dump, run
 
-The same command over the whole export: `zcat` of the 654 MB dump above makes 1,832 MiB of text
+The same converter over the whole export: `zcat` of the 654 MB dump above makes 1,832 MiB of text
 in 332 tables, and it was converted into a fresh scratch database
 (`tsukuyomi_typetest/pots_import_full`) on 2026-12-12. The converter streams the file line by
 line rather than reading it into one string: a single 1.8 GiB string is most of what this machine
@@ -368,15 +386,15 @@ are keyed by pots' own ids and are written before the mark is consulted.
 
 ## What is not done, and why
 
-- **The converter has its first slice.** `tsukuyomi import` reads a pots export, writes the log
-  into `conversation`/`entry` (with a `person` and a `sender` for what people said), writes
-  `pi_conversations` as `pots:<rid>` conversations with their `parent`, copies pots' `about`
-  edges into `pots_about`, and counts `pi_entries` without writing them
+- **The converter is a library the script follows, not a command.** It reads a pots export and
+  writes the log into `conversation`/`entry` (with a `person` and a `sender` for what people
+  said), writes `pi_conversations` as `pots:<rid>` conversations with their `parent`, copies
+  pots' `about` edges into `pots_about`, and counts `pi_entries` without writing them
   (`crates/tsukuyomi-store/src/import.rs`). The memory and artifact conversion is not in it yet,
-  the `about`/`cited` edges that need them are not either, and neither is the preserved-data
-  fixture: a real slice of `pots_gw_*`, `pi_*` and `about` and then the whole export have both
-  been run through it into scratch databases, and the counts are in “The first slice, run” and
-  “The whole dump, run” above, but the full cutover is cappy's to call.
+  and the `about`/`cited` edges that need them are not either: a real slice of `pots_gw_*`,
+  `pi_*` and `about` and then the whole export have both been run through it into scratch
+  databases, with the counts in “The first slice, run” and “The whole dump, run” above, but the
+  full cutover — the preserved-data fixture included — is cappy's to call.
 - **Nothing of the export is left unread; what is left is where it goes.** The export is on this
   host (`/home/kaguya/tsukuyomi-migration-backup/kaguya-20261211T182700Z.surql.gz`, 654 MB,
   gzip verified, `OPTION IMPORT` dump). Its `pi_entries` rows were imported into

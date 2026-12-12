@@ -1,4 +1,11 @@
-//! The first slice of the pots import: the log into `conversation` and `entry`.
+//! The pots import's first slice: the log into `conversation` and `entry`.
+//!
+//! **Nothing in the binary calls this.** The migration is one pass over one export, so it is not a
+//! subcommand: there was one (`tsukuyomi import --export …`), it was removed by decision on
+//! 2026-12-12, and the script that performs the migration is written against this module and
+//! `docs/import.md` instead. What stays here is what took the reading rather than the wiring —
+//! the shapes a row can have, the field and id map, what a rerun does — and `tests/import.rs`
+//! pins the rows it produces. Read it as the specification, not as a command.
 //!
 //! What it converts, and what it only counts:
 //!
