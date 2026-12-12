@@ -79,6 +79,9 @@ pub struct Agent {
     verdicts: Option<Memories>,
     /// What the store says bears on a turn, put into its prompt. `None` asks nothing.
     recall: Option<Recall>,
+    /// Where a turn's trace is written. `None` runs untraced, exactly as
+    /// before this existed; a bound is not a requirement.
+    tracer: Option<crate::tracing::Tracer>,
     /// Each channel's last messages, its own answers among them, as the judge is shown them.
     recent: Mutex<HashMap<ContextId, VecDeque<Line>>>,
     /// Each channel's messages the judge declined, for its next turn.
@@ -106,6 +109,7 @@ impl Agent {
             judge: None,
             verdicts: None,
             recall: None,
+            tracer: None,
             recent: Mutex::new(HashMap::new()),
             unread: Mutex::new(HashMap::new()),
         })
@@ -126,6 +130,13 @@ impl Agent {
     /// The same bot, given what `recall` says bears on each turn.
     pub fn with_recall(mut self, recall: Recall) -> Self {
         self.recall = Some(recall);
+        self
+    }
+
+    /// The same bot, tracing each turn into `tracer`'s store. Tracing is a
+    /// debug view: a turn that cannot be traced runs exactly as before.
+    pub fn with_tracer(mut self, tracer: crate::tracing::Tracer) -> Self {
+        self.tracer = Some(tracer);
         self
     }
 
@@ -334,6 +345,22 @@ impl Turns for Agent {
         let woke = self.wakes(context, arrivals).await;
         self.heard(context, arrivals);
         if !woke {
+            // A declined batch is still an episode worth seeing: a `wake`
+            // trace naming only where it happened, with no words from it.
+            if let Some(tracer) = &self.tracer {
+                let mut attrs = surrealdb::types::Object::new();
+                attrs.insert("wake.declined", true);
+                attrs.insert("wake.events", arrivals.len() as i64);
+                let episode =
+                    crate::tracing::TurnTrace::open(
+                        tracer.clone(),
+                        "wake",
+                        context.as_str(),
+                        attrs,
+                    )
+                    .await;
+                episode.finish(None);
+            }
             {
                 let mut unread = lock(&self.unread);
                 let held = unread.entry(context.clone()).or_default();
@@ -469,7 +496,48 @@ impl Turns for Agent {
             None => config,
         };
         let emit = |fragment: Fragment| watchers.emit(fragment);
-        let mut driver = Driver::new(&*self.model, &*self.host, &*self.store);
+        // The trace opens here, after the gate: a resumed run keeps the
+        // prompt it was checkpointed with, and its episode is this drive.
+        // The wrappers exist only for this turn; dropping them after the
+        // drive costs nothing the next turn does not rebuild.
+        let episode = match &self.tracer {
+            Some(tracer) => {
+                let mut attrs = surrealdb::types::Object::new();
+                attrs.insert("turn.events", batch.len() as i64);
+                Some(
+                    crate::tracing::TurnTrace::open(
+                        tracer.clone(),
+                        "turn",
+                        context.as_str(),
+                        attrs,
+                    )
+                    .await,
+                )
+            }
+            None => None,
+        };
+        let (model, host): (Arc<dyn Model>, Arc<dyn ToolHost>) = match &episode {
+            Some(episode) => match episode.handles() {
+                Some(handles) => {
+                    let tracer = self.tracer.clone().expect("episode implies a tracer");
+                    (
+                        Arc::new(crate::tracing::TracedModel::new(
+                            Arc::clone(&self.model),
+                            tracer.clone(),
+                            Some(handles.clone()),
+                        )),
+                        Arc::new(crate::tracing::TracedTools::new(
+                            Arc::clone(&self.host),
+                            tracer,
+                            Some(handles),
+                        )),
+                    )
+                }
+                None => (Arc::clone(&self.model), Arc::clone(&self.host)),
+            },
+            None => (Arc::clone(&self.model), Arc::clone(&self.host)),
+        };
+        let mut driver = Driver::new(&*model, &*host, &*self.store);
         // Watched, the model is asked to stream; nobody watching, the turn is what it was.
         if watchers.any() {
             driver = driver.with_events(&emit);
@@ -496,6 +564,9 @@ impl Turns for Agent {
         {
             Ok(outcome) => outcome,
             Err(error) => {
+                if let Some(episode) = episode {
+                    episode.finish(Some(&error.to_string()));
+                }
                 // A turn that failed read nothing: what was held stays unread for the retry.
                 if !held.is_empty() {
                     let mut unread = lock(&self.unread);
@@ -506,6 +577,9 @@ impl Turns for Agent {
             }
         };
 
+        if let Some(episode) = episode {
+            episode.finish(None);
+        }
         // No response means the turn did not reach `Done` — a suspension, which only a test
         // asks for today. The answer is then empty: the checkpoint is what says where it is.
         // A suspended turn read its held arrivals but did not finish, so

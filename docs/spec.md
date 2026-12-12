@@ -435,12 +435,11 @@ the A2A listener behind its token (`crates/tsukuyomi/src/platforms/openai.rs`). 
 an arrival in a conversation under `openai:`, chosen as pots chooses it: for Chat Completions
 the `x-tsukuyomi-conversation` (or `x-pots-conversation`) header, a `conversation` field,
 `prompt_cache_key`, else a hash of `user` and the first user message; for Responses
-`conversation`, `previous_response_id` (remembered in memory, the last 1024), else
-`prompt_cache_key`, else a conversation of its own. Retain the earlier draft's session API as
-the target for what is not here: `POST /v1/sessions`, `POST /v1/sessions/<id>/prompt`,
-`GET /v1/sessions/<id>/stream`, `POST /v1/sessions/<id>/tool_result`,
-`DELETE /v1/sessions/<id>`, and pots' `/v1/conversations`. A client's own tools are refused
-by name (`client_tools_unsupported`). “Compatible” must not silently mean every OpenAI
+`conversation`, `previous_response_id` (durable: `openai_response` rows, 0018), else
+`prompt_cache_key`, else a conversation of its own. Conversations (`/v1/conversations`, and `/v1/sessions` as the same handlers) are durable handles (`openai_conversation`, 0018): create, read, items and delete; a prompt is a Responses turn in that conversation, and `/v1/responses/compact` answers 501 until summary compaction lands. Retain the earlier draft's session API as
+the target for what is not here: `POST /v1/sessions/<id>/prompt`,
+`GET /v1/sessions/<id>/stream` and `POST /v1/sessions/<id>/tool_result`. A client's
+own tools are refused by name (`client_tools_unsupported`). “Compatible” must not silently mean every OpenAI
 endpoint exists.
 
 **Streaming is passthrough.** Reasoning deltas, text deltas and tool-call **argument
@@ -688,7 +687,7 @@ answer one with its reasoning and date, and update the corresponding requirement
 * **What is the exact `/v1` compatibility contract?** A conversation is selected as pots
   selects it, `Retry-After` says one second, and a disconnect leaves the turn running. Open:
   which further fields and events are supported, whether resumable stream ids are part of the
-  first contract, and whether `previous_response_id` must survive a restart.
+  first contract, and `previous_response_id` survives a restart (durable rows, 0018; decided 2026-12-12).
 * **How does streaming settle into the existing Rig boundary?** Answered for the settle: the
   streamed call returns the same complete reply, and only that is checkpointed. Usage on `/v1`
   is the documented four-characters-a-token estimate in the caller's units, as in pots, not

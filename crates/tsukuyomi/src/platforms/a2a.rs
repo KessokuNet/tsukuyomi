@@ -27,7 +27,7 @@ use axum::response::{IntoResponse, Response};
 use stable_eyre::eyre::{Context, Result};
 use tokio::net::TcpListener;
 
-use super::{Error, Platform, Stop, openai, stopped};
+use super::{Error, Platform, Stop, openai, stopped, trace};
 use crate::config::Listener;
 use crate::wire::Wire;
 
@@ -37,18 +37,41 @@ pub struct A2a {
     socket: Mutex<Option<TcpListener>>,
     url: String,
     token: Option<String>,
+    /// Where `/v1` conversations and responses are kept; `None` keeps them
+    /// in the listener's memory only.
+    memories: Option<tsukuyomi_store::Memories>,
+    /// Where `/trace` reads episodes from, when the bot wired one in.
+    traces: Option<Arc<dyn trace::TraceSource>>,
 }
 
 impl A2a {
-    /// Bind the configured address now, so a port in use fails the start, not a later turn.
+    /// The same endpoint streaming traces from `source` at `/trace`.
+    pub fn with_traces(mut self, source: Arc<dyn trace::TraceSource>) -> Self {
+        self.traces = Some(source);
+        self
+    }
+
+    /// Bind the configured address now, so a port in use fails the start, not a
+    /// later turn.
     pub async fn bind(listener: Listener) -> Result<Self> {
+        Self::bind_memories(listener, None).await
+    }
+
+    /// [`Self::bind`], with the store `/v1` sessions are kept in.
+    pub async fn bind_memories(
+        listener: Listener,
+        memories: Option<tsukuyomi_store::Memories>,
+    ) -> Result<Self> {
         let socket = TcpListener::bind(listener.address)
             .await
-            .with_context(|| format!("the A2A endpoint cannot bind {}", listener.address))?;
+            .with_context(|| format!("the A2A endpoint cannot bind {}", listener
+.address))?;
         Ok(Self {
             socket: Mutex::new(Some(socket)),
             url: listener.url,
             token: listener.token,
+            memories,
+            traces: None,
         })
     }
 }
@@ -71,10 +94,13 @@ impl Platform for A2a {
             .take()
             .ok_or("the A2A endpoint was already served")?;
         let address = socket.local_addr()?;
-        let routes = router(
+        let routes = router_configured(
             wire,
             card(&self.url, self.token.is_some()),
             self.token.clone(),
+            self.memories.clone(),
+            openai::KEEPALIVE,
+            self.traces.clone(),
         );
         tracing::info!(%address, url = %self.url, "A2A endpoint listening");
         axum::serve(socket, routes)
@@ -145,7 +171,17 @@ pub fn card(url: &str, secured: bool) -> AgentCard {
 /// well-known path, and the bearer check in front of everything but the card when there is a
 /// `token`.
 pub fn router(wire: Arc<Wire>, card: AgentCard, token: Option<String>) -> axum::Router {
-    router_with(wire, card, token, openai::KEEPALIVE)
+    router_memories(wire, card, token, None)
+}
+
+/// [`router`], with the store `/v1` sessions are kept in.
+pub fn router_memories(
+    wire: Arc<Wire>,
+    card: AgentCard,
+    token: Option<String>,
+    memories: Option<tsukuyomi_store::Memories>,
+) -> axum::Router {
+    router_configured(wire, card, token, memories, openai::KEEPALIVE, None)
 }
 
 /// [`router`], with `/v1` streams kept alive every `keepalive` (a test's is short).
@@ -159,10 +195,42 @@ pub fn router_with(
     token: Option<String>,
     keepalive: std::time::Duration,
 ) -> axum::Router {
-    let v1 = openai::router_with(wire.sibling("openai"), card.name.clone(), keepalive);
+    router_with_traces(wire, card, token, keepalive, None)
+}
+
+/// [`router_with`], plus `/trace` when `traces` is wired in: the debug
+/// stream, behind the same bearer token, reading episodes from `traces`.
+pub fn router_with_traces(
+    wire: Arc<Wire>,
+    card: AgentCard,
+    token: Option<String>,
+    keepalive: std::time::Duration,
+    traces: Option<Arc<dyn trace::TraceSource>>,
+) -> axum::Router {
+    router_configured(wire, card, token, None, keepalive, traces)
+}
+
+fn router_configured(
+    wire: Arc<Wire>,
+    card: AgentCard,
+    token: Option<String>,
+    memories: Option<tsukuyomi_store::Memories>,
+    keepalive: std::time::Duration,
+    traces: Option<Arc<dyn trace::TraceSource>>,
+) -> axum::Router {
+    let v1 = openai::router_configured(
+        wire.sibling("openai"),
+        card.name.clone(),
+        memories,
+        keepalive,
+    );
+    let streaming = match traces {
+        Some(source) => v1.merge(trace::router(source)),
+        None => v1,
+    };
     let api = a2a_server::jsonrpc::jsonrpc_router(Arc::clone(&wire))
         .merge(a2a_server::rest::rest_router(wire))
-        .merge(v1);
+        .merge(streaming);
     let api = match token {
         Some(token) => api.layer(axum::middleware::from_fn_with_state(
             Arc::<str>::from(token),

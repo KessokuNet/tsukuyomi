@@ -35,7 +35,10 @@
 //! has no place for a call the client must not run, and leaves them out, as pots does. A
 //! client's own tools (`tools`, `role: "tool"`, `function_call_output`) are refused by name:
 //! running them means pausing a turn on the client's answer, which the checkpoint rule does
-//! not allow yet. The session API (`/v1/sessions`, `/v1/conversations`) is not here either.
+//! not allow yet. Conversations and sessions (`/v1/conversations`, `/v1/sessions`)
+//! are durable handles (0018): create, read, items and delete, with Responses
+//! read/delete by id; `/v1/responses/compact` answers 501 until summary
+//! compaction lands.
 //!
 //! One turn per conversation: a second request for a conversation this listener is already
 //! answering is refused with 409 and `Retry-After`, not folded into the running turn. That
@@ -59,6 +62,8 @@ use futures::StreamExt;
 use futures::stream;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
+
+use tsukuyomi_store::Memories;
 
 use crate::channels::{Answer, Arrival, Delta, Fragment, Watch};
 use crate::wire::Wire;
@@ -88,17 +93,42 @@ struct Openai {
     keepalive: Duration,
     /// The conversations a request on this listener is answering now.
     busy: Arc<Mutex<HashSet<String>>>,
-    /// Which conversation each recent response was in.
+    /// Which conversation each recent response was in, in process memory:
+    /// a cache in front of the durable rows, used when there is a store
+    /// behind it and the only record when there is not.
     responses: Mutex<VecDeque<(String, String)>>,
+    /// Where conversations and responses are kept across restarts.
+    /// `None` (a checkout without a store) keeps them in memory only,
+    /// exactly as this listener always has.
+    memories: Option<Memories>,
 }
 
 /// The `/v1` routes over `wire`, listing `model`.
 pub fn router(wire: Wire, listed: impl Into<String>) -> Router {
-    router_with(wire, listed, KEEPALIVE)
+    router_memories(wire, listed, None)
+}
+
+/// [`router`] over a store: conversations and responses kept across
+/// restarts (`previous_response_id` durable).
+pub fn router_memories(
+    wire: Wire,
+    listed: impl Into<String>,
+    memories: Option<Memories>,
+) -> Router {
+    router_configured(wire, listed, memories, KEEPALIVE)
 }
 
 /// [`router`], with a keepalive of `keepalive` (a test's is short).
 pub fn router_with(wire: Wire, listed: impl Into<String>, keepalive: Duration) -> Router {
+    router_configured(wire, listed, None, keepalive)
+}
+
+pub(crate) fn router_configured(
+    wire: Wire,
+    listed: impl Into<String>,
+    memories: Option<Memories>,
+    keepalive: Duration,
+) -> Router {
     // Not `model`: that is the handler for `/v1/models/{id}` below.
     let state = Arc::new(Openai {
         wire,
@@ -107,12 +137,24 @@ pub fn router_with(wire: Wire, listed: impl Into<String>, keepalive: Duration) -
         keepalive,
         busy: Arc::default(),
         responses: Mutex::new(VecDeque::new()),
+        memories,
     });
     Router::new()
         .route("/v1/models", get(models))
         .route("/v1/models/{id}", get(model))
         .route("/v1/chat/completions", post(chat))
         .route("/v1/responses", post(responses))
+        .route("/v1/responses/compact", post(compact))
+        .route("/v1/responses/{id}", get(one_response))
+        .route("/v1/responses/{id}", axum::routing::delete(delete_response))
+        .route("/v1/conversations", post(create_conversation))
+        .route("/v1/conversations/{id}", get(one_conversation))
+        .route("/v1/conversations/{id}", axum::routing::delete(delete_conversation))
+        .route("/v1/conversations/{id}/items", get(conversation_items))
+        .route("/v1/sessions", post(create_conversation))
+        .route("/v1/sessions/{id}", get(one_conversation))
+        .route("/v1/sessions/{id}", axum::routing::delete(delete_conversation))
+        .route("/v1/sessions/{id}/items", get(conversation_items))
         .with_state(state)
 }
 
@@ -274,6 +316,56 @@ impl Openai {
             .find(|(id, _)| id == response)
             .map(|(_, key)| key.clone())
     }
+
+    /// The conversation a response was in: memory first, then the durable
+    /// row — so an id minted before a restart still resolves.
+    async fn conversation_of_durable(&self, response: &str) -> Option<String> {
+        if let Some(key) = self.conversation_of(response) {
+            return Some(key);
+        }
+        let store = self.memories.as_ref()?;
+        match store.response(response).await {
+            Ok(Some(row)) => Some(row.conversation),
+            Ok(None) => None,
+            Err(error) => {
+                tracing::warn!(%error, response, "a previous response could not be read from the store");
+                None
+            }
+        }
+    }
+
+    /// The wire key a `conv_…` id stands for, when there is a store and
+    /// the conversation exists. Anything else is its own key, as before.
+    async fn wire_key_of(&self, conversation: &str) -> Option<String> {
+        let store = self.memories.as_ref()?;
+        match store.session(conversation).await {
+            Ok(Some(session)) => Some(session.wire_key),
+            Ok(None) => None,
+            Err(error) => {
+                tracing::warn!(%error, conversation, "a conversation could not be read from the store");
+                None
+            }
+        }
+    }
+
+    /// Begin a durable response row; a store failure is logged and the turn
+    /// runs unrecorded rather than not at all.
+    async fn begin(
+        &self,
+        id: &str,
+        wire_key: &str,
+        session: Option<&str>,
+        previous: Option<&str>,
+    ) {
+        if let Some(store) = &self.memories
+            && let Err(error) = store
+                .begin_response(id, wire_key, session, previous, &self.model)
+                .await
+        {
+            tracing::warn!(%error, response = id, "a response could not be begun in the store");
+        }
+    }
+
 }
 
 /// A conversation this listener is answering, released when the answer is over — or when the
@@ -428,8 +520,24 @@ async fn settled(
     }
 }
 
+/// A durable response to settle when its turn settles: where it is kept
+/// and under which id. Threaded through `answer` so both the streamed and
+/// whole paths settle the row the same way, once.
+struct Settle {
+    memories: Memories,
+    id: String,
+}
+
+impl Settle {
+    async fn finish(&self, status: &str, output: &Value) {
+        if let Err(error) = self.memories.settle_response(&self.id, status, output.clone()).await {
+            tracing::warn!(%error, response = %self.id, "a response's end was not kept");
+        }
+    }
+}
+
 /// Answer a request that did not stream: the turn, written in full, then the body.
-async fn whole<W: Writer>(mut writer: W, watch: Watch, busy: Busy) -> Response {
+async fn whole<W: Writer>(mut writer: W, watch: Watch, busy: Busy, settle: Option<Settle>) -> Response {
     let Watch {
         mut fragments,
         reply,
@@ -439,6 +547,13 @@ async fn whole<W: Writer>(mut writer: W, watch: Watch, busy: Busy) -> Response {
         writer.fragment(fragment);
     }
     writer.end(settled(reply).await);
+    if let Some(settle) = &settle
+        && let Ok(body) = writer.body()
+    {
+        let status = body.get("status").and_then(Value::as_str).unwrap_or("completed");
+        let output = body.get("output").cloned().unwrap_or(Value::Array(vec![]));
+        settle.finish(status, &output).await;
+    }
     drop(busy);
     match writer.body() {
         Ok(body) => axum::Json(body).into_response(),
@@ -448,7 +563,13 @@ async fn whole<W: Writer>(mut writer: W, watch: Watch, busy: Busy) -> Response {
 
 /// Answer a request that streams: every frame as it is written, a comment while the turn is
 /// quiet, and the conversation released when the stream ends or is dropped.
-fn streamed<W: Writer>(writer: W, watch: Watch, busy: Busy, keepalive: Duration) -> Response {
+fn streamed<W: Writer>(
+    writer: W,
+    watch: Watch,
+    busy: Busy,
+    keepalive: Duration,
+    settle: Option<Settle>,
+) -> Response {
     enum Phase {
         Open,
         Fragments,
@@ -460,12 +581,14 @@ fn streamed<W: Writer>(writer: W, watch: Watch, busy: Busy, keepalive: Duration)
         watch: Option<Watch>,
         phase: Phase,
         _busy: Busy,
+        settle: Option<Settle>,
     }
     let state = Streaming {
         writer,
         watch: Some(watch),
         phase: Phase::Open,
         _busy: busy,
+        settle,
     };
     let frames = stream::unfold(state, |mut state| async move {
         loop {
@@ -495,7 +618,16 @@ fn streamed<W: Writer>(writer: W, watch: Watch, busy: Busy, keepalive: Duration)
                         Some(watch) => settled(watch.reply).await,
                         None => Err("the stream was already ended".to_string()),
                     };
-                    return Some((state.writer.end(reply), state));
+                    let frames = state.writer.end(reply);
+                    if let Some(settle) = &state.settle
+                        && let Ok(body) = state.writer.body()
+                    {
+                        let status =
+                            body.get("status").and_then(Value::as_str).unwrap_or("completed");
+                        let output = body.get("output").cloned().unwrap_or(Value::Array(vec![]));
+                        settle.finish(status, &output).await;
+                    }
+                    return Some((frames, state));
                 }
                 Phase::Done => return None,
             }
@@ -527,12 +659,24 @@ async fn answer<W: Writer>(
     text: String,
     stream: bool,
 ) -> Result<Response, Refusal> {
+    answer_settled(state, writer, key, text, stream, None).await
+}
+
+/// [`answer`], settling a durable response row when the turn settles.
+async fn answer_settled<W: Writer>(
+    state: &Openai,
+    writer: W,
+    key: &str,
+    text: String,
+    stream: bool,
+    settle: Option<Settle>,
+) -> Result<Response, Refusal> {
     let busy = state.claim(key)?;
     let watch = state.watch(key, text).await?;
     Ok(if stream {
-        streamed(writer, watch, busy, state.keepalive)
+        streamed(writer, watch, busy, state.keepalive, settle)
     } else {
-        whole(writer, watch, busy).await
+        whole(writer, watch, busy, settle).await
     })
 }
 
@@ -803,6 +947,8 @@ impl Writer for ChatWriter {
 #[derive(Debug)]
 struct ResponsesRequest {
     key: String,
+    /// The created conversation (`conv_…`) this turn belongs to, when named.
+    session: Option<String>,
     text: String,
     stream: bool,
     store: bool,
@@ -811,7 +957,10 @@ struct ResponsesRequest {
     sent: usize,
 }
 
-fn parse_responses(state: &Openai, body: &Map<String, Value>) -> Result<ResponsesRequest, Refusal> {
+async fn parse_responses(
+    state: &Openai,
+    body: &Map<String, Value>,
+) -> Result<ResponsesRequest, Refusal> {
     refuse_tools(body)?;
     let mut items: Vec<(String, String)> = Vec::new();
     match body.get("input") {
@@ -867,18 +1016,36 @@ fn parse_responses(state: &Openai, body: &Map<String, Value>) -> Result<Response
             "previous_response_id",
         ));
     }
-    let key = match (&conversation, &previous) {
+    // A created conversation's `conv_…` id stands for its wire key;
+    // anything else is its own key, as a stateless client expects.
+    let conversation_key = match &conversation {
+        Some(id) => match state.wire_key_of(id).await {
+            Some(wire_key) => Some(wire_key),
+            None => Some(id.clone()),
+        },
+        None => None,
+    };
+    let key = match (&conversation_key, &previous) {
         (Some(conversation), _) => conversation.clone(),
-        (None, Some(previous)) => state.conversation_of(previous).ok_or_else(|| Refusal {
-            status: StatusCode::NOT_FOUND,
-            message: format!("Previous response with id '{previous}' not found."),
-            kind: "invalid_request_error",
-            param: Some("previous_response_id"),
-            code: Some("previous_response_not_found"),
-        })?,
+        (None, Some(previous)) => state
+            .conversation_of_durable(previous)
+            .await
+            .ok_or_else(|| Refusal {
+                status: StatusCode::NOT_FOUND,
+                message: format!("Previous response with id '{previous}' not found."),
+                kind: "invalid_request_error",
+                param: Some("previous_response_id"),
+                code: Some("previous_response_not_found"),
+            })?,
         (None, None) => named(body.get("prompt_cache_key").and_then(Value::as_str))
             .unwrap_or_else(|| format!("response-{}", crate::id())),
     };
+    // The created conversation this turn belongs to, when it named one by
+    // its `conv_…` id — recorded on the response row for the items read.
+    let session = conversation
+        .as_ref()
+        .filter(|id| id.starts_with("conv_"))
+        .cloned();
 
     let last_assistant = items.iter().rposition(|(role, _)| role == "assistant");
     let fresh = &items[last_assistant.map_or(0, |index| index + 1)..];
@@ -903,6 +1070,7 @@ fn parse_responses(state: &Openai, body: &Map<String, Value>) -> Result<Response
 
     Ok(ResponsesRequest {
         key,
+        session,
         text: told(instructions, said.join("\n\n")),
         stream: body.get("stream").and_then(Value::as_bool).unwrap_or(false),
         store: body.get("store").and_then(Value::as_bool).unwrap_or(true),
@@ -916,15 +1084,15 @@ async fn responses(State(state): State<Arc<Openai>>, body: Bytes) -> Response {
     let served = async {
         let body = object(&body)?;
         state.check_model(&body)?;
-        let request = parse_responses(&state, &body)?;
+        let request = parse_responses(&state, &body).await?;
         let id = format!("resp_{}", crate::id());
         state.remember(&id, &request.key);
         let writer = ResponseWriter {
-            id,
+            id: id.clone(),
             model: state.model.clone(),
             created: now(),
-            previous: request.previous,
-            conversation: request.conversation,
+            previous: request.previous.clone(),
+            conversation: request.conversation.clone(),
             store: request.store,
             sent: request.sent,
             sequence: 0,
@@ -934,9 +1102,261 @@ async fn responses(State(state): State<Arc<Openai>>, body: Bytes) -> Response {
             calls: Vec::new(),
             error: None,
         };
-        answer(&state, writer, &request.key, request.text, request.stream).await
+        // Durable from the first frame: begun in_progress before the turn
+        // runs, settled by `answer_settled` when it ends. A client that
+        // holds this id after a restart resolves it through the row.
+        let settle = state.memories.clone().map(|memories| Settle {
+            memories,
+            id: id.clone(),
+        });
+        if request.store {
+            state
+                .begin(
+                    &id,
+                    &request.key,
+                    request.session.as_deref(),
+                    request.previous.as_deref(),
+                )
+                .await;
+        }
+        answer_settled(
+            &state,
+            writer,
+            &request.key,
+            request.text,
+            request.stream,
+            if request.store { settle } else { None },
+        )
+        .await
     };
     served.await.unwrap_or_else(IntoResponse::into_response)
+}
+
+// ---- conversations & sessions -----------------------------------------------
+
+/// The conversation body, as the API hands it back.
+fn conversation_body(session: &tsukuyomi_store::Session) -> Value {
+    json!({
+        "id": session.id,
+        "object": "conversation",
+        "created_at": session.created_at.map(|at| at.timestamp() as u64).unwrap_or_else(now),
+        "metadata": session.metadata,
+    })
+}
+
+fn conversation_not_found(id: &str) -> Refusal {
+    Refusal {
+        status: StatusCode::NOT_FOUND,
+        message: format!("Conversation {id} not found."),
+        kind: "invalid_request_error",
+        param: Some("conversation"),
+        code: Some("conversation_not_found"),
+    }
+}
+
+fn no_store() -> Refusal {
+    Refusal {
+        status: StatusCode::NOT_IMPLEMENTED,
+        message: "conversations are kept in the store, and this listener has none".to_string(),
+        kind: "invalid_request_error",
+        param: None,
+        code: Some("conversations_unavailable"),
+    }
+}
+
+async fn load_session(state: &Openai, id: &str) -> Result<tsukuyomi_store::Session, Refusal> {
+    let store = state.memories.as_ref().ok_or_else(no_store)?;
+    store
+        .session(id)
+        .await
+        .map_err(|error| Refusal::server(error.to_string()))?
+        .ok_or_else(|| conversation_not_found(id))
+}
+
+/// `POST /v1/conversations` (and `/v1/sessions`): a durable handle onto a
+/// fresh wire conversation, keyed by the id it mints.
+async fn create_conversation(State(state): State<Arc<Openai>>, body: Bytes) -> Response {
+    let served = async {
+        let payload = if body.is_empty() { Map::new() } else { object(&body)? };
+        let metadata = payload.get("metadata").cloned().unwrap_or_else(|| json!({}));
+        let store = state.memories.as_ref().ok_or_else(no_store)?;
+        let id = format!("conv_{}", crate::id());
+        let wire_key = format!("openai:{id}");
+        let session = store
+            .create_session(&id, &wire_key, metadata)
+            .await
+            .map_err(|error| Refusal::server(error.to_string()))?;
+        Ok::<Response, Refusal>(axum::Json(conversation_body(&session)).into_response())
+    };
+    served.await.unwrap_or_else(IntoResponse::into_response)
+}
+
+/// `GET /v1/conversations/{id}` (and sessions).
+async fn one_conversation(
+    State(state): State<Arc<Openai>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    let served = async {
+        let session = load_session(&state, &id).await?;
+        Ok::<Response, Refusal>(axum::Json(conversation_body(&session)).into_response())
+    };
+    served.await.unwrap_or_else(IntoResponse::into_response)
+}
+
+/// `DELETE /v1/conversations/{id}` (and sessions): the conversation and its
+/// response rows go together.
+async fn delete_conversation(
+    State(state): State<Arc<Openai>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    let served = async {
+        let store = state.memories.as_ref().ok_or_else(no_store)?;
+        let was = store
+            .delete_session(&id)
+            .await
+            .map_err(|error| Refusal::server(error.to_string()))?;
+        if !was {
+            return Err(conversation_not_found(&id));
+        }
+        Ok::<Response, Refusal>(
+            axum::Json(json!({ "id": id, "object": "conversation.deleted", "deleted": true }))
+                .into_response(),
+        )
+    };
+    served.await.unwrap_or_else(IntoResponse::into_response)
+}
+
+/// `GET /v1/conversations/{id}/items` (and sessions): the wire items its
+/// responses produced, oldest first.
+async fn conversation_items(
+    State(state): State<Arc<Openai>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    let served = async {
+        let session = load_session(&state, &id).await?;
+        let store = state.memories.as_ref().ok_or_else(no_store)?;
+        let responses = store
+            .responses_of(&session.wire_key)
+            .await
+            .map_err(|error| Refusal::server(error.to_string()))?;
+        let items: Vec<Value> = responses
+            .iter()
+            .flat_map(|response| response.output.as_array().cloned().unwrap_or_default())
+            .collect();
+        Ok::<Response, Refusal>(
+            axum::Json(json!({
+                "object": "list",
+                "data": items,
+                "first_id": items.first().and_then(|item| item.get("id")).cloned().unwrap_or(Value::Null),
+                "last_id": items.last().and_then(|item| item.get("id")).cloned().unwrap_or(Value::Null),
+                "has_more": false,
+            }))
+            .into_response(),
+        )
+    };
+    served.await.unwrap_or_else(IntoResponse::into_response)
+}
+
+fn response_not_found(id: &str) -> Refusal {
+    Refusal {
+        status: StatusCode::NOT_FOUND,
+        message: format!("Response {id} not found."),
+        kind: "invalid_request_error",
+        param: Some("response"),
+        code: Some("response_not_found"),
+    }
+}
+
+/// A stored response as the wire hands it back.
+fn stored_shape(row: &tsukuyomi_store::StoredResponse) -> Value {
+    let mut shape = json!({
+        "id": row.id,
+        "object": "response",
+        "created_at": row.created_at.map(|at| at.timestamp()).unwrap_or(0),
+        "status": row.status,
+        "error": null,
+        "incomplete_details": null,
+        "instructions": null,
+        "max_output_tokens": null,
+        "model": row.model,
+        "output": row.output,
+        "parallel_tool_calls": true,
+        "previous_response_id": row.previous,
+        "reasoning": { "effort": null, "summary": null },
+        "store": true,
+        "temperature": 1,
+        "text": { "format": { "type": "text" } },
+        "tool_choice": "auto",
+        "tools": [],
+        "top_p": 1,
+        "truncation": "disabled",
+        "usage": null,
+        "user": null,
+        "metadata": {},
+    });
+    if let Some(conversation) = &row.session {
+        // The store hands back the full record id; the client named it by
+        // its bare `conv_…` key.
+        let bare = conversation
+            .strip_prefix("openai_conversation:")
+            .unwrap_or(conversation);
+        shape["conversation"] = json!({ "id": bare });
+    }
+    shape
+}
+
+/// `GET /v1/responses/{id}`: the stored response, shape and all.
+async fn one_response(
+    State(state): State<Arc<Openai>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    let served = async {
+        let store = state.memories.as_ref().ok_or_else(no_store)?;
+        let row = store
+            .response(&id)
+            .await
+            .map_err(|error| Refusal::server(error.to_string()))?
+            .ok_or_else(|| response_not_found(&id))?;
+        Ok::<Response, Refusal>(axum::Json(stored_shape(&row)).into_response())
+    };
+    served.await.unwrap_or_else(IntoResponse::into_response)
+}
+
+/// `DELETE /v1/responses/{id}`.
+async fn delete_response(
+    State(state): State<Arc<Openai>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    let served = async {
+        let store = state.memories.as_ref().ok_or_else(no_store)?;
+        let was = store
+            .delete_response(&id)
+            .await
+            .map_err(|error| Refusal::server(error.to_string()))?;
+        if !was {
+            return Err(response_not_found(&id));
+        }
+        Ok::<Response, Refusal>(
+            axum::Json(json!({ "id": id, "object": "response.deleted", "deleted": true }))
+                .into_response(),
+        )
+    };
+    served.await.unwrap_or_else(IntoResponse::into_response)
+}
+
+/// `POST /v1/responses/compact`: not yet — summarising a conversation into
+/// a compaction item is summary compaction's slice, and pots 501s the same
+/// route for the same reason (no compaction entry point behind the session
+/// API). Saying so beats inventing a blob a client would feed back.
+async fn compact() -> Response {
+    Refusal {
+        status: StatusCode::NOT_IMPLEMENTED,
+        message: "compaction is not available from a session yet: it needs summary compaction behind the session API. Nothing was compacted.".to_string(),
+        kind: "invalid_request_error",
+        param: None,
+        code: Some("not_implemented"),
+    }
+    .into_response()
 }
 
 /// The output item being written now.

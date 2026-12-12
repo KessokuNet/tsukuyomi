@@ -67,6 +67,7 @@ pub mod memory;
 pub mod offline;
 pub mod platforms;
 pub mod prompt;
+pub mod tracing;
 pub mod recall;
 pub mod provider;
 pub mod scheduler;

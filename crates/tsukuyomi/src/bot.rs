@@ -72,8 +72,12 @@ pub async fn run(config: &Config) -> Result<()> {
             .await
             .map_err(|error| eyre!("the store: {error}"))?,
     );
+    // Traces: the same connection writes episodes (background task) and
+    // serves `/trace` reads. `Surreal<Any>` is the SDK's any-engine client
+    // `typed::connect` hands back.
+    let traces = tsukuyomi_store::Traces::new(runs.client());
     let store = Arc::new(SurrealRunStore::new(address));
-    let platforms = platforms(config, Arc::clone(&store)).await?;
+    let platforms = platforms(config, Arc::clone(&store), traces.clone()).await?;
     // The bot always has its database, so it always has its memory: the prompt says so, and
     // the tools are there to make that true.
     let prompt = config.prompt()?.with_memory(true);
@@ -161,6 +165,7 @@ pub async fn run(config: &Config) -> Result<()> {
         }
         agent = agent.with_structured_output(resolved.structured_output);
     }
+    agent = agent.with_tracer(crate::tracing::Tracer::spawn(traces.clone()));
     if let Some(judge) = judge(config, &model)? {
         agent = agent.with_judge(judge).with_verdicts(memories.clone());
     }
@@ -270,11 +275,26 @@ fn embedder(config: &Config) -> Result<Option<Arc<dyn Embed>>> {
 }
 
 /// The platforms the configuration plugs in, each ready to run.
-async fn platforms(config: &Config, store: Arc<SurrealRunStore>) -> Result<Vec<Arc<dyn Platform>>> {
+async fn platforms(
+    config: &Config,
+    store: Arc<SurrealRunStore>,
+    traces: tsukuyomi_store::Traces,
+) -> Result<Vec<Arc<dyn Platform>>> {
     let user = std::env::var("USER").unwrap_or_else(|_| "you".to_string());
     let mut platforms: Vec<Arc<dyn Platform>> = vec![Arc::new(Terminal::new(user))];
     if let Some(listener) = config.a2a()? {
-        platforms.push(Arc::new(A2a::bind(listener).await?));
+        // `/v1` sessions live in the same store the memory tools use, and
+        // `/trace` reads the same store's episodes.
+        let memories = Memories::new(store.as_ref().clone(), MEMORY_WAIT);
+        let source: Arc<dyn crate::platforms::trace::TraceSource> =
+            Arc::new(crate::platforms::trace::StoreSource::new(traces));
+        platforms.push(
+            Arc::new(
+                A2a::bind_memories(listener, Some(memories))
+                    .await?
+                    .with_traces(source),
+            ),
+        );
     }
     if let Some(token) = config.discord()? {
         let mut discord = Discord::new(token).with_admins(config.admins().to_vec());

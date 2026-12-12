@@ -43,6 +43,12 @@ impl<C: Connection> TypedRunStore<C> {
         Self { db }
     }
 
+    /// The client itself, for stores that share this connection (traces
+    /// read and write the same database the runs live in).
+    pub fn client(&self) -> Surreal<C> {
+        self.db.clone()
+    }
+
     /// The conversation row for `key`, created when there is none.
     ///
     /// Outside the save's transaction on purpose: an empty conversation is harmless to keep,

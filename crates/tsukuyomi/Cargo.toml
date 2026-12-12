@@ -65,7 +65,7 @@ ulid.workspace = true
 [dev-dependencies]
 # Replays recorded classifier traffic, so the judge's wires are tested without a key.
 rig-cassette.workspace = true
-reqwest.workspace = true
+reqwest = { workspace = true, features = ["stream"] }
 # rig's scripted model, so the provider's stream is tested through rig's own erasure.
 rig-core = { workspace = true, features = ["test-utils"] }
 tempfile.workspace = true

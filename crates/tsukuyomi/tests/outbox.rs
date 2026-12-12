@@ -3,7 +3,12 @@
 //! settled as interrupted at the next startup sweep — never resent.
 //! Prints `outbox: SKIPPED` without `SURREALDB_AUTH`; a skip is not a pass.
 
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use tsukuyomi::platforms::{Error as PlatformError, Platform, Sending, Stop};
 use tsukuyomi::schema;
+use tsukuyomi::wire::Wire;
 use tsukuyomi_store::typed;
 use tsukuyomi_store::{Memories, SurrealConfig, SurrealRunStore};
 
@@ -69,6 +74,70 @@ async fn a_send_is_recorded_settled_and_never_resent() {
     // Settling again is a no-op: nothing left to interrupt, nothing resent.
     assert_eq!(store.settle_interrupted().await.expect("swept"), 0);
     let _ = stranded;
+}
+
+/// A platform that, from inside its own `send`, asks the store how many
+/// sends are pending: the record-before-send proof at the moment it
+/// matters. Its answer is what `Sending` then settles as sent.
+struct Probing {
+    store: Memories,
+    seen_pending: Mutex<Vec<usize>>,
+}
+
+#[async_trait]
+impl Platform for Probing {
+    fn name(&self) -> &'static str {
+        "probe"
+    }
+
+    async fn run(&self, _wire: Arc<Wire>, _stop: Stop) -> Result<(), PlatformError> {
+        Ok(())
+    }
+
+    async fn send(&self, to: &str, text: &str) -> Result<String, PlatformError> {
+        let pending = self
+            .store
+            .pending_sends()
+            .await
+            .expect("the outbox answers")
+            .len();
+        self.seen_pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(pending);
+        let _ = text;
+        Ok(format!("{to}/1"))
+    }
+}
+
+/// The `Sending` wrapper records before the platform is called: inside the
+/// platform's own send, its row already stands pending; after, settled.
+#[tokio::test]
+async fn sending_records_before_the_platform_is_called() {
+    let Some(store) = live("outbox_sending").await else {
+        return;
+    };
+    let probe = Arc::new(Probing {
+        store: store.clone(),
+        seen_pending: Mutex::new(Vec::new()),
+    });
+    let platform: Arc<dyn Platform> = probe.clone();
+    let sending = Sending::new(Some(store.clone()));
+    let sent = sending
+        .send(&platform, "probe:#123", "#123", "hello")
+        .await
+        .expect("the send goes through");
+    assert_eq!(sent, "#123/1");
+    let seen = probe
+        .seen_pending
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    assert_eq!(seen, vec![1], "one pending row stood while the platform sent");
+    assert!(
+        store.pending_sends().await.expect("pending").is_empty(),
+        "and the row settled sent afterwards"
+    );
 }
 
 #[tokio::test]
