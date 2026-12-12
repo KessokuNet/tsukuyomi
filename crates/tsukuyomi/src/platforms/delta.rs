@@ -22,6 +22,41 @@
 //! that. A restart is safe for the same reason — the thread records how far it got, not this
 //! process.
 //!
+//! # Keeping the thread's worktrees mounted
+//!
+//! Answering in a thread and editing its checkouts are different needs, so a
+//!  thread gets
+//! two children: `watch` for the conversation and `mount` for the files. `delta
+//!  thread
+//! mount --owner tsukuyomi:<thread>` keeps the thread's worktrees mounted while
+//!  it is
+//! connected; the app follows the attachments and removes temporary checkouts
+//!  only after
+//! the *last* connection ends and their uploads are confirmed — if an upload
+//! fails, the
+//! checkouts stay for an explicit remount, never silently deleted. This
+//! platform is that
+//! holder on purpose:
+//!
+//! * one `mount` task per thread, beside its `watch`;
+//! * if the mount child exits while the platform runs, it is rejoined after a
+//!  backoff
+//!   (1s, 2s, 4s, … capped at 60s), and every failure is logged by thread —
+//!   never silent, never a guess about the files;
+//! * ending the mount is a deliberate shutdown only: the platform stops the
+//!  watch, then
+//!   ends the mount connection so uploads can confirm. A crash of this process
+//!   also ends it (children are `kill_on_drop`), and a lost connection is a
+//!  rejoin,
+//!   not a release — the checkouts stay put either way.
+//!
+//! Health is read, not inferred from the child: `delta thread status` carries
+//! `worktrees.items[].checkouts[]` (state, directory, active), and the mount
+//!  task logs
+//! those on join and on every change. A checkout present is the health; a child
+//!  merely
+//! alive is not.
+//!
 //! # What this never does
 //!
 //! A `user_message` is drawn as the thread's owner, so this only ever appends
@@ -32,6 +67,7 @@
 use std::collections::HashMap;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use a2a::SendMessageResponse;
 use a2a_server::RequestHandler;
@@ -89,6 +125,31 @@ impl DeltaThread {
             return Err(format!("delta {}: {}", args.join(" "), said.trim()).into());
         }
         Ok(serde_json::from_slice(&output.stdout)?)
+    }
+
+    /// The owner this process mounts worktrees under: one per thread, so a
+    /// second holder is visible as a second owner, not a shared surprise.
+    fn mount_owner(&self) -> String {
+        format!("{SOURCE}:{}", self.thread)
+    }
+
+    /// The checkouts `status` reports for this thread, as (directory, state,
+    /// active) — the health a mount is judged by. A child merely alive is not
+    /// health; a checkout present and attached is.
+    async fn checkouts(&self) -> Result<Vec<(String, String, bool)>, Error> {
+        let thread = self.thread.as_str();
+        let status = Self::cli(&[
+            "thread",
+            "status",
+            thread,
+            "--source",
+            SOURCE,
+            "--external-id",
+            thread,
+            "--json",
+        ])
+        .await?;
+        Ok(checkouts_of(&status))
     }
 
     /// The sequence this thread's next record takes.
@@ -157,6 +218,27 @@ fn agent_message(message_id: &str, text: &str) -> Value {
         "messageId": message_id,
         "content": [{ "type": "text", "text": text }],
     })
+}
+
+/// The checkouts in one `status` answer: each worktree's checkouts as
+/// (directory, state, active). Anything the status does not carry is simply
+/// absent — no checkout list is not a guess at one.
+fn checkouts_of(status: &Value) -> Vec<(String, String, bool)> {
+    let mut out = Vec::new();
+    if let Some(items) = status["worktrees"]["items"].as_array() {
+        for item in items {
+            if let Some(checkouts) = item["checkouts"].as_array() {
+                for checkout in checkouts {
+                    out.push((
+                        checkout["directory"].as_str().unwrap_or_default().to_string(),
+                        checkout["state"].as_str().unwrap_or_default().to_string(),
+                        checkout["active"].as_bool().unwrap_or(false),
+                    ));
+                }
+            }
+        }
+    }
+    out
 }
 
 /// A fresh id for a message this agent writes.
@@ -249,6 +331,91 @@ impl Watched {
 }
 
 impl DeltaThread {
+    /// Keep this thread's worktrees mounted until `stop`, rejoining after
+    /// failures — never silently, and never by deleting a checkout.
+    ///
+    /// One `delta thread mount --owner <owner>` child holds the mount while
+    /// it is connected. If it exits while the platform runs, that is a lost
+    /// connection, not a release: the checkouts stay where they are and the
+    /// mount rejoins after a backoff (1s doubling to a 60s cap), each failure
+    /// logged by thread. The only deliberate end is `stop`: the child is
+    /// ended then, so the app can confirm uploads before removing temporary
+    /// checkouts; if an upload fails they remain for an explicit remount.
+    ///
+    /// Health is the checkouts `status` reports, logged on every join and
+    /// whenever the set changes — a live child alone proves nothing.
+    async fn mount(self, mut stop: Stop) -> Result<(), Error> {
+        let owner = self.mount_owner();
+        let mut backoff = Duration::from_secs(1);
+        let mut last_checkouts: Option<Vec<(String, String, bool)>> = None;
+        loop {
+            let spawned = Instant::now();
+            let mut child = match Command::new("delta")
+                .args(["thread", "mount", &self.thread, "--owner", &owner])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::inherit())
+                .kill_on_drop(true)
+                .spawn()
+            {
+                Ok(child) => child,
+                Err(error) => {
+                    tracing::warn!(%error, thread = %self.thread, owner = %owner, backoff = ?backoff, "a Delta mount could not start; rejoining after a backoff");
+                    tokio::select! {
+                        () = stopped(&mut stop) => return Ok(()),
+                        () = tokio::time::sleep(backoff) => {}
+                    }
+                    backoff = (backoff * 2).min(Duration::from_secs(60));
+                    continue;
+                }
+            };
+            // Join health: what status says is actually mounted now.
+            match self.checkouts().await {
+                Ok(checkouts) => {
+                    if last_checkouts.as_ref() != Some(&checkouts) {
+                        tracing::info!(thread = %self.thread, owner = %owner, checkouts = ?checkouts, "Delta worktrees mounted");
+                        last_checkouts = Some(checkouts);
+                    }
+                    backoff = Duration::from_secs(1);
+                }
+                Err(error) => {
+                    tracing::warn!(%error, thread = %self.thread, owner = %owner, "mount joined but checkout health could not be read");
+                }
+            }
+            tokio::select! {
+                () = stopped(&mut stop) => {
+                    // Deliberate shutdown: ending the connection lets the app
+                    // confirm uploads before any temporary checkout is removed.
+                    let _ = child.kill().await;
+                    tracing::info!(thread = %self.thread, owner = %owner, "Delta mount released at shutdown");
+                    return Ok(());
+                }
+                exited = child.wait() => {
+                    match exited {
+                        Ok(status) => tracing::warn!(thread = %self.thread, owner = %owner, %status, backoff = ?backoff, "a Delta mount ended; rejoining after a backoff"),
+                        Err(error) => tracing::warn!(%error, thread = %self.thread, owner = %owner, backoff = ?backoff, "a Delta mount could not be waited on; rejoining after a backoff"),
+                    }
+                }
+            }
+            if spawned.elapsed() >= Duration::from_secs(60) {
+                backoff = Duration::from_secs(1);
+            }
+            // A lost connection is a rejoin, not a release: log what the
+            // checkouts look like now, then wait out the backoff.
+            if let Ok(checkouts) = self.checkouts().await {
+                if last_checkouts.as_ref() != Some(&checkouts) {
+                    tracing::warn!(thread = %self.thread, owner = %owner, checkouts = ?checkouts, "Delta checkouts changed while the mount was down");
+                    last_checkouts = Some(checkouts);
+                }
+            }
+            tokio::select! {
+                () = stopped(&mut stop) => return Ok(()),
+                () = tokio::time::sleep(backoff) => {}
+            }
+            backoff = (backoff * 2).min(Duration::from_secs(60));
+        }
+    }
+
     /// Watch this thread and answer what is said in it, until `stop` turns `true`.
     ///
     /// Consuming, so one task can own it: one task per thread is what keeps a slow turn in one
@@ -384,13 +551,15 @@ impl Platform for DeltaPlatform {
         let mut watching = JoinSet::new();
         for thread in &self.threads {
             watching.spawn(thread.clone().watch(Arc::clone(&wire), stop.clone()));
+            watching.spawn(thread.clone().mount(stop.clone()));
         }
         loop {
             tokio::select! {
                 () = stopped(&mut stop) => break,
                 Some(thread) = starting.recv() => {
                     tracing::info!(thread = %thread.thread(), "answering in a Delta thread now");
-                    watching.spawn(thread.watch(Arc::clone(&wire), stop.clone()));
+                    watching.spawn(thread.clone().watch(Arc::clone(&wire), stop.clone()));
+                    watching.spawn(thread.mount(stop.clone()));
                 }
                 ended = watching.join_next() => match ended {
                     None => break,
@@ -548,6 +717,40 @@ mod tests {
                 .threads()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn the_mount_owner_names_the_thread() {
+        let thread = DeltaThread::new("t1", SOURCE);
+        assert_eq!(thread.mount_owner(), "tsukuyomi:t1");
+    }
+
+    #[test]
+    fn checkouts_are_read_from_status_not_invented() {
+        // The live shape (delta thread status --json), trimmed to what is read.
+        let status = json!({
+            "worktrees": {
+                "status": "available",
+                "items": [
+                    { "reference": "r1", "checkouts": [
+                        { "directory": "/wt/a", "state": "attached", "active": true },
+                    ]},
+                    { "reference": "r2", "checkouts": [
+                        { "directory": "/wt/b", "state": "detached", "active": false },
+                    ]},
+                ],
+            },
+        });
+        assert_eq!(
+            checkouts_of(&status),
+            vec![
+                ("/wt/a".to_string(), "attached".to_string(), true),
+                ("/wt/b".to_string(), "detached".to_string(), false),
+            ]
+        );
+        // No worktrees carried is an empty health read, not an error or a guess.
+        assert!(checkouts_of(&json!({})).is_empty());
+        assert!(checkouts_of(&json!({"worktrees": {"status": "available"}})).is_empty());
     }
 
     #[test]

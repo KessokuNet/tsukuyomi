@@ -143,6 +143,7 @@ And one working rule, in `AGENTS.md`: one cargo job at a time, through pueue.
 | A2A out: calling another agent | `src/a2a/client.ts` in pots | Absent |
 | OpenAI `/v1`, sessions, SSE | `platforms/openai.rs` on the A2A listener and its token: models, Chat Completions, Responses, streamed or whole; conversations (and `/v1/sessions`, the same handlers) created, read, listed by items and deleted; responses read and deleted by id | Partial — `previous_response_id` is durable (0018) and conversations persist across restarts, but no client tools and no cancel; `/v1/responses/compact` answers 501 until summary compaction lands |
 | Delta threads | none — pots has no Delta | Runs (tsukuyomi only) |
+| Delta worktree mounts: keep a thread's checkouts present while answering there | harness-owned `delta thread mount --owner tsukuyomi:<thread>` per thread beside its watch (`platforms/delta.rs`); a lost mount rejoins with backoff (1s–60s cap, logged by thread), never by deleting a checkout; the mount ends only on deliberate shutdown (uploads confirm first, failed uploads leave checkouts for an explicit remount); health is the checkouts `status` reports, logged on join and on change | Runs — mount supervision in the platform, toolserver stays platform-agnostic
 | Slack, Telegram, Teams, web page, pots pages | adapters in pots | Out of scope (decision 1) |
 
 ### Ingress: receive, record, gate, wake
