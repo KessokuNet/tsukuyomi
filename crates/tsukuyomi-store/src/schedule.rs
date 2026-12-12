@@ -39,6 +39,29 @@ pub struct Routine {
     pub place: Option<String>,
     /// What the wake says.
     pub note: Option<String>,
+    /// When set (0021), a firing starts a task with this brief instead of
+    /// waking with `note`.
+    pub brief: Option<String>,
+    /// The shell command a firing runs (0003's `command`), when it runs one
+    /// instead of waking with `note` or starting a task with `brief`.
+    pub command: Option<String>,
+    /// How long a command firing may run, in milliseconds. `0` is a row
+    /// written before the runner existed (or by a caller that gave no
+    /// timeout); the clock bounds such a run by its default (pots' 10m).
+    pub timeout_ms: i64,
+    /// note, run or child: which payload this routine carries (0027), as
+    /// written by `set_routine`; `None` on a row written before the column.
+    pub kind: Option<String>,
+    /// Whether the scheduler fires it (0027); false holds it without
+    /// deleting it.
+    pub enabled: bool,
+    /// The `[profiles.<name>]` a firing that starts model work runs on
+    /// (0028); `None` is the bot's default profile. Stored for every
+    /// kind, but only a `brief` firing starts model work (a durable
+    /// task on the resolved model; an ephemeral child still runs on the
+    /// hub's default) — a note/command firing starts none, and its wake
+    /// turn runs under the place's normal profile.
+    pub profile: Option<String>,
     /// Its interval, when it repeats by one.
     pub every_ms: Option<i64>,
     /// When it fires next.
@@ -52,10 +75,28 @@ pub struct Routine {
     pub tz: Option<String>,
 }
 
+impl Routine {
+    /// The routine's kind: the stored `kind` (0027) when it was written,
+    /// else the payload it carries — a command is a run, a brief is a
+    /// child, the rest wake with a note. Exactly one payload is set on a
+    /// row `set_routine` wrote, so the fallback only ever reads a row an
+    /// older writer made.
+    pub fn kind_of(&self) -> &'static str {
+        match self.kind.as_deref() {
+            Some("run") => "run",
+            Some("child") => "child",
+            Some("note") => "note",
+            _ if self.command.is_some() => "run",
+            _ if self.brief.is_some() => "child",
+            _ => "note",
+        }
+    }
+}
+
 /// How a routine repeats, as [`Schedule::set_routine`] takes it: either an
 /// interval or a cron expression in a zone, never both, plus where it wakes
 /// and what it says.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct RoutineSchedule {
     /// The routine's name; unique. Setting a name again replaces it.
     pub name: String,
@@ -70,8 +111,45 @@ pub struct RoutineSchedule {
     pub tz: Option<String>,
     /// What the wake says.
     pub note: Option<String>,
+    /// When set, a firing starts a task with this brief (0021).
+    pub brief: Option<String>,
+    /// The shell command a firing runs; `None` clears it when a routine is
+    /// replaced by a note or brief one.
+    pub command: Option<String>,
+    /// How long a command firing may run, in milliseconds; `0` asks for the
+    /// runner's default bound.
+    pub timeout_ms: i64,
+    /// Whether the scheduler fires it (0027). Setting a routine defaults
+    /// to armed; the import names the held ones (`enabled = false`)
+    /// explicitly. Not derived with the rest of the defaults: a held
+    /// routine must be asked for, never arrived at by forgetting the field.
+    pub enabled: bool,
+    /// The `[profiles.<name>]` this routine asks for (0028); `None` is
+    /// the bot's default. See [`Routine::profile`].
+    pub profile: Option<String>,
     /// When it fires next. `None` stops it until set again.
     pub next_at: Option<DateTime<Utc>>,
+}
+
+impl Default for RoutineSchedule {
+    /// Armed, with no timeout: the shape every caller that only names a
+    /// note and a time meant before `enabled` existed.
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            place: None,
+            every_ms: None,
+            cron: None,
+            tz: None,
+            note: None,
+            brief: None,
+            command: None,
+            timeout_ms: 0,
+            enabled: true,
+            profile: None,
+            next_at: None,
+        }
+    }
 }
 
 /// What arming a timer found: a new one, or the one this request id already named.
@@ -479,11 +557,126 @@ impl Schedule {
         Ok(())
     }
 
+    /// Record that a routine's firing started its task and worked: clears
+    /// `failing`, the success twin of `routine_failed`, and writes the
+    /// firing row naming the task (`routine_run.result = 'child'`).
+    pub async fn routine_started(&self, routine: &str, task: &str) -> Result<()> {
+        self.store
+            .execute(&format!(
+                "LET $run = CREATE ONLY type::record('routine_run', rand::ulid()) CONTENT {{ \
+                   routine: {}, result: 'child', child: {}, ended_at: time::now() }}; \
+                 UPDATE {} SET failing = false RETURN NONE;",
+                record_in("routine", routine)?,
+                record_in("child", task)?,
+                record_in("routine", routine)?,
+            ))
+            .await?;
+        Ok(())
+    }
+
+    /// Begin a command firing: its `running` run row and its next time, of
+    /// one piece, so a firing that comes due while the command still runs
+    /// sees the row (see `routine_busy`) rather than starting a second run.
+    /// The clock settles the row with `command_finished` when the command
+    /// ends, times out or cannot start.
+    pub async fn command_started(
+        &self,
+        routine: &str,
+        next_at: Option<DateTime<Utc>>,
+    ) -> Result<String> {
+        let next = next_at.map_or_else(|| "NONE".to_string(), instant);
+        let answer = self
+            .store
+            .execute(&format!(
+                "LET $run = CREATE ONLY type::record('routine_run', rand::ulid()) CONTENT {{ \
+                   routine: {}, result: 'running' }}; \
+                 UPDATE {} SET next_at = {next} RETURN NONE; \
+                 RETURN <string> $run.id;",
+                record_in("routine", routine)?,
+                record_in("routine", routine)?,
+            ))
+            .await?;
+        created(&answer).ok_or_else(|| Error::Store("the database made no run".into()))
+    }
+
+    /// Settle a command firing (pots' `finish`): the run row says how it
+    /// ended — `exit` with its code, `timeout`, or `error` with why in
+    /// `output` — `ended_at` is stamped, and `failing` becomes `failing`
+    /// (cleared by a success, set by a failure). When `wake` is given its
+    /// row is made and linked from the run, of the same piece: the clock
+    /// passes one for a success (the output is the news) and for the first
+    /// failure of a streak, never for a failure that follows a failure.
+    pub async fn command_finished(
+        &self,
+        run: &str,
+        routine: &str,
+        result: &str,
+        exit_code: Option<i64>,
+        output: &str,
+        wake: Option<(&str, &str)>,
+        failing: bool,
+    ) -> Result<()> {
+        let wake_line = match wake {
+            Some((place, text)) => {
+                format!(
+                    "LET $w = CREATE ONLY type::record('wake', rand::ulid()) CONTENT {{ \
+                       conversation: {}, reason: 'timer', text: {}, state: 'pending' }}; ",
+                    self.conversation(place).await?,
+                    json!(text)
+                )
+            }
+            None => String::new(),
+        };
+        let wake_field = if wake.is_some() { ", wake = $w.id" } else { "" };
+        let exit = exit_code.map_or_else(|| "NONE".to_string(), |code| code.to_string());
+        let failing = if failing { "true" } else { "false" };
+        self.store
+            .execute(&format!(
+                "{wake_line}UPDATE {} SET result = {result}, exit_code = {exit}, output = {}, \
+                   ended_at = time::now(){wake_field}; \
+                 UPDATE {} SET failing = {failing} RETURN NONE;",
+                record_in("routine_run", run)?,
+                optional((!output.is_empty()).then_some(output)),
+                record_in("routine", routine)?,
+                result = json!(result),
+            ))
+            .await?;
+        Ok(())
+    }
+
+    /// Settle command runs a dead process left `running` as `stopped`
+    /// (pots' startup settle), returning how many. Called once, at start,
+    /// beside `requeue`: the rows are the queue, so a run nobody is
+    /// executing must not keep its routine busy for ever.
+    pub async fn settle_running_runs(&self) -> Result<usize> {
+        let answer = self
+            .store
+            .execute(
+                "UPDATE routine_run SET result = 'stopped', ended_at = time::now() \
+                 WHERE result = 'running' RETURN BEFORE;",
+            )
+            .await?;
+        Ok(answer.as_array().map_or(0, Vec::len))
+    }
+
     /// Whether a routine's previous firing is still waiting to be run.
     ///
     /// A routine whose last wake is pending or running has not finished what it started, and
     /// firing it again would queue a second turn behind the first.
     pub async fn routine_busy(&self, routine: &str) -> Result<bool> {
+        // A command still running (its row says so) is busy exactly as a
+        // wake still waiting is: pots skips a firing while the last run
+        // runs, command or wake alike.
+        let running = self
+            .store
+            .execute(&format!(
+                "SELECT count() FROM routine_run WHERE routine = {} AND result = 'running' GROUP ALL;",
+                record_in("routine", routine)?
+            ))
+            .await?;
+        if running.as_array().and_then(|rows| rows.first()).and_then(|row| row.get("count")).and_then(Value::as_u64).unwrap_or(0) > 0 {
+            return Ok(true);
+        }
         let answer = self
             .store
             .execute(&format!(
@@ -516,16 +709,48 @@ impl Schedule {
                 "a routine repeats by interval or by cron, not both".into(),
             ));
         }
+        // Exactly one payload: a note to wake with, a command to run, or a
+        // brief to start a child with. None of the three is a routine that
+        // does nothing on a schedule, and two of them would leave which
+        // firing a due row makes to a precedence nobody chose.
+        let payloads = [
+            schedule.note.as_deref(),
+            schedule.command.as_deref(),
+            schedule.brief.as_deref(),
+        ]
+        .iter()
+        .filter(|payload| payload.is_some_and(|text| !text.trim().is_empty()))
+        .count();
+        if payloads != 1 {
+            return Err(Error::Store(
+                "a routine carries exactly one of note, command or brief".into(),
+            ));
+        }
+        let kind = if schedule.command.is_some() {
+            "run"
+        } else if schedule.brief.is_some() {
+            "child"
+        } else {
+            "note"
+        };
         let existing = self.routine_named(&schedule.name).await?;
         let set = format!(
             "SET name = {name}, place = {place}, every_ms = {every}, cron = {cron}, tz = {tz}, \
-             note = {note}, next_at = {next_at}",
+             note = {note}, brief = {brief}, command = {command}, kind = {kind}, \
+             profile = {profile}, \
+             timeout_ms = {timeout_ms}, enabled = {enabled}, next_at = {next_at}",
             name = json!(schedule.name),
             place = optional(schedule.place.as_deref()),
             every = optional(schedule.every_ms),
             cron = optional(schedule.cron.as_deref()),
             tz = optional(schedule.tz.as_deref()),
             note = optional(schedule.note.as_deref()),
+            brief = optional(schedule.brief.as_deref()),
+            command = optional(schedule.command.as_deref()),
+            kind = json!(kind),
+            profile = optional(schedule.profile.as_deref()),
+            timeout_ms = schedule.timeout_ms,
+            enabled = schedule.enabled,
             next_at = schedule
                 .next_at
                 .map_or_else(|| "NONE".to_string(), instant),
@@ -582,7 +807,7 @@ impl Schedule {
         let answer = self
             .store
             .execute(&format!(
-                "SELECT <string> id AS id, name, place, note, every_ms, next_at, cron, tz, failing \
+                "SELECT <string> id AS id, name, place, note, brief, command, kind, profile, enabled, timeout_ms, every_ms, next_at, cron, tz, failing \
                  FROM routine WHERE id = {} LIMIT 1;",
                 record_in("routine", id)?
             ))
@@ -598,7 +823,7 @@ impl Schedule {
         let answer = self
             .store
             .execute(
-                "SELECT <string> id AS id, name, place, note, every_ms, next_at, cron, tz, failing \
+                "SELECT <string> id AS id, name, place, note, brief, command, kind, profile, enabled, timeout_ms, every_ms, next_at, cron, tz, failing \
                  FROM routine ORDER BY name;",
             )
             .await?;
@@ -635,8 +860,8 @@ impl Schedule {
         let answer = self
             .store
             .execute(&format!(
-                "SELECT <string> id AS id, name, place, note, every_ms, next_at, cron, tz, failing \
-                 FROM routine WHERE next_at != NONE AND next_at <= {now} \
+                "SELECT <string> id AS id, name, place, note, brief, command, kind, profile, enabled, timeout_ms, every_ms, next_at, cron, tz, failing \
+                 FROM routine WHERE enabled = true AND next_at != NONE AND next_at <= {now} \
                  ORDER BY next_at LIMIT {limit};",
                 now = instant(now)
             ))
@@ -746,6 +971,12 @@ fn routine(row: &Value) -> Option<Routine> {
         name: row.get("name")?.as_str()?.to_string(),
         place: row.get("place").and_then(Value::as_str).map(str::to_string),
         note: row.get("note").and_then(Value::as_str).map(str::to_string),
+        brief: row.get("brief").and_then(Value::as_str).map(str::to_string),
+        command: row.get("command").and_then(Value::as_str).map(str::to_string),
+        kind: row.get("kind").and_then(Value::as_str).map(str::to_string),
+        profile: row.get("profile").and_then(Value::as_str).map(str::to_string),
+        enabled: row.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+        timeout_ms: row.get("timeout_ms").and_then(Value::as_i64).unwrap_or(0),
         every_ms: row.get("every_ms").and_then(Value::as_i64),
         next_at: row
             .get("next_at")
@@ -756,4 +987,44 @@ fn routine(row: &Value) -> Option<Routine> {
         tz: row.get("tz").and_then(Value::as_str).map(str::to_string),
         failing: row.get("failing").and_then(Value::as_bool).unwrap_or(false),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn a_routine(kind: Option<&str>, command: Option<&str>, brief: Option<&str>) -> Routine {
+        Routine {
+            id: "routine:test".to_string(),
+            name: "test".to_string(),
+            place: None,
+            note: None,
+            brief: brief.map(str::to_string),
+            command: command.map(str::to_string),
+            kind: kind.map(str::to_string),
+            profile: None,
+            enabled: true,
+            timeout_ms: 0,
+            every_ms: None,
+            next_at: None,
+            failing: false,
+            cron: None,
+            tz: None,
+        }
+    }
+
+    #[test]
+    fn a_routines_kind_is_stored_or_read_from_its_payload() {
+        // Misreading the kind misfires the routine (a command woken as a
+        // note, a brief run through a shell), so the rule is pinned here
+        // rather than in a live suite.
+        assert_eq!(a_routine(None, Some("true"), None).kind_of(), "run");
+        assert_eq!(a_routine(None, None, Some("look")).kind_of(), "child");
+        assert_eq!(a_routine(None, None, None).kind_of(), "note");
+        // The stored kind (0027) wins over the payload columns.
+        assert_eq!(a_routine(Some("child"), Some("true"), None).kind_of(), "child");
+        // A schedule nobody held is armed: `..Default::default()` callers
+        // meant the behaviour they had before `enabled` existed.
+        assert!(RoutineSchedule::default().enabled);
+    }
 }

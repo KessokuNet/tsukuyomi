@@ -1,6 +1,7 @@
 //! What the agent knows on purpose, and what recall searches.
 //!
-//! Mirrors `schema/migrations/0005_knowledge.surql`. `Embedding` is the table
+//! Mirrors `database/schema/0005_knowledge.surql`, as `0029_artifact_bucket.surql`
+//! reshapes its `artifact` table. `Embedding` is the table
 //! `rig-surrealdb` reads; the crate's own writer cannot fill it (see `docs/storage.md`), so
 //! this type is the write path as well as the read one.
 
@@ -68,23 +69,29 @@ impl Cited {
     pub const TABLE: &'static str = "cited";
 }
 
-/// `artifact` — a file kept past the message it came in with. The bytes are in the bucket;
-/// this is the pointer, the checksum and the provenance.
+/// `artifact` — a file kept past the message it came in with.
+///
+/// The row is metadata only: no blob bytes, and no pointer columns either. The bytes
+/// are in the `artifacts` bucket `0029_artifact_bucket.surql` defines, at the key
+/// `<sha256[0..2]>/<sha256>`, and this record's id is the first 16 hex characters of
+/// the digest — so given the row, where its bytes are is computed, never stored, and
+/// cannot disagree with the row. [`crate::Artifacts`] is the writer and reader.
 #[derive(SurrealValue, Debug, Clone, PartialEq)]
 pub struct Artifact {
     pub id: Option<RecordId>,
-    pub name: String,
+    /// What to call it, as the put named it; `None` when no name was given.
+    pub name: Option<String>,
     pub content_type: Option<String>,
     /// Bytes.
     pub size: i64,
     /// Hex digest of the bytes; unique, so the same file put twice is one artifact.
     pub sha256: String,
-    pub bucket: String,
-    pub key: String,
-    /// What it is, in the agent's words.
+    /// What it is, in the words of whoever put it.
     pub about: Option<String>,
     /// Where it came from: a message address, a task, a URL.
     pub source: Option<String>,
+    /// Who put it: a person address, a task, or the bot itself.
+    pub by: Option<String>,
     /// The text, when the artifact is text: what fulltext and the embedding read.
     pub text: Option<String>,
     pub at: Datetime,

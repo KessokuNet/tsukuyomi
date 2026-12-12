@@ -45,8 +45,8 @@ pub mod orchestration;
 pub mod trace;
 
 pub use conversation::{
-    Conversation, ConversationKind, Entry, EntryRole, Person, Place, PlaceKind, Run, RunState, Step,
-    ToolCall,
+    Conversation, ConversationKind, Entry, EntryRole, Person, Place, PlaceKind, Run, RunState,
+    Step, Summary, ToolCall,
 };
 pub use knowledge::{About, Artifact, Carried, Cited, Embedding, Memory, MemoryKind};
 pub use orchestration::{

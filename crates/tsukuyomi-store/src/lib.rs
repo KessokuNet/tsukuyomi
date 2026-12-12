@@ -41,10 +41,14 @@ pub mod trace;
 pub mod transcript;
 pub mod typed;
 pub mod arrival;
+pub mod rules;
 pub mod outbox;
 pub mod sessions;
 pub mod verdict;
+pub mod artifacts;
+pub mod tasks;
 pub mod ingress;
+pub mod dreaming;
 
 use std::fmt;
 
@@ -54,11 +58,14 @@ use serde_json::Value;
 use tsukuyomi_core::{Checkpoint, Error, Result, RunStore, Stored, TurnState};
 
 pub use embedding::{DIMENSIONS, Pending};
-pub use memory::{Hit, Kept, Memories};
+pub use memory::{Hit, Kept, Memories, RELEVANCE_FLOOR};
+pub use artifacts::{Artifacts, Got, KeptArtifact, Put};
 pub use arrival::Held;
+pub use rules::Rule;
 pub use outbox::Send;
 pub use sessions::{Session, StoredResponse};
 pub use ingress::Received;
+pub use tasks::{Push, Task, Tasks};
 pub use pots::Kept as KeptEdges;
 pub use schedule::Schedule;
 pub use sweep::Sweep;
@@ -66,6 +73,7 @@ pub use runs::TypedRunStore;
 pub use transaction::{Committed, Slot, Transaction, transaction};
 pub use typed::TypedStore;
 pub use trace::{TracedEpisode, TracedSpan, Traces};
+pub use dreaming::Dreaming;
 
 /// Where a store is when nothing says otherwise: the deployment's server. A checkout
 /// points elsewhere in `tsukuyomi.toml`; the environment still wins over both.
@@ -306,7 +314,14 @@ impl RunStore for SurrealRunStore {
                 )));
             }
         };
-        Ok(Stored { run, messages })
+        // The pair store keeps no summaries: it is the older shape, and the bot's
+        // turns run on the typed store that does. A load here reports none, and
+        // `record_summary` keeps the trait default refusal.
+        Ok(Stored {
+            run,
+            messages,
+            summary: None,
+        })
     }
 
     async fn save(&self, conversation: &str, state: TurnState<'_>) -> Result<()> {

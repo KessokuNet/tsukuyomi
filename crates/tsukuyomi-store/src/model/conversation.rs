@@ -234,3 +234,34 @@ pub struct ToolCall {
 impl ToolCall {
     pub const TABLE: &'static str = "tool_call";
 }
+
+/// `summary` — one summary compaction: the entry span it replaced, in the
+/// conversation it replaced it for, becoming the head of the projected
+/// context (database/schema/0022_summary.surql).
+///
+/// The entries it covers stay in `entry`, whole and in order; this row is
+/// what says they have been summarized, and from where the next summary
+/// starts (`from_seq` is the previous row's `through_seq`).
+#[derive(SurrealValue, Debug, Clone, PartialEq)]
+pub struct Summary {
+    pub id: Option<RecordId>,
+    pub conversation: RecordId,
+    /// The first entry the summarized span covers: 0 for the first summary,
+    /// the previous summary's `through_seq` for every one after.
+    pub from_seq: i64,
+    /// The first entry still sent verbatim; the span is `from_seq..through_seq`.
+    pub through_seq: i64,
+    /// The summary text, as the model wrote it.
+    pub text: String,
+    /// The estimated tokens of the projected context before this summary.
+    pub tokens_before: i64,
+    /// The estimated tokens after it, summary plus kept tail.
+    pub tokens_after: i64,
+    /// The model that wrote the summary, when the writer named it.
+    pub model: Option<String>,
+    pub at: Datetime,
+}
+
+impl Summary {
+    pub const TABLE: &'static str = "summary";
+}

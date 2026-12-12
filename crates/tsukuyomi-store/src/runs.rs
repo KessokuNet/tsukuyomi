@@ -25,9 +25,10 @@
 use rig_core::completion::Message;
 use surrealdb::types::RecordId;
 use surrealdb::{Connection, Surreal};
+use tsukuyomi_core::compact::Summary;
 use tsukuyomi_core::{Checkpoint, Error, Result, RunStore, Stored, TurnState};
 
-use crate::model::Entry;
+use crate::model::{Entry, Summary as SummaryRow};
 use crate::transaction::transaction;
 use crate::transcript::{entry_of, message_of};
 
@@ -93,23 +94,32 @@ impl<C: Connection> RunStore for TypedRunStore<C> {
             return Ok(Stored::default());
         };
         // One read-consistent look, so a process resumes from one save and not half of two.
-        let (mut read, (checkpoint, entries)) = transaction(&self.db, |tx| {
+        let (mut read, (checkpoint, entries, summary)) = transaction(&self.db, |tx| {
             tx.bind("c", conversation);
             Ok((
                 tx.run("SELECT VALUE checkpoint FROM run WHERE open = $c LIMIT 1"),
                 tx.run("SELECT * FROM entry WHERE conversation = $c ORDER BY seq"),
+                tx.run(
+                    "SELECT * FROM summary WHERE conversation = $c ORDER BY through_seq DESC LIMIT 1",
+                ),
             ))
         })
         .await?;
         let checkpoint: Option<Option<String>> = read.take(checkpoint)?;
         let entries: Vec<Entry> = read.take(entries)?;
+        let summary_rows: Vec<SummaryRow> = read.take(summary)?;
 
         let run = checkpoint
             .flatten()
             .map(|json| Checkpoint::from_json(&json))
             .transpose()?;
         let messages = entries.iter().map(message_of).collect::<Result<Vec<_>>>()?;
-        Ok(Stored { run, messages })
+        let summary = summary_rows.into_iter().next().map(summary_of);
+        Ok(Stored {
+            run,
+            messages,
+            summary,
+        })
     }
 
     async fn save(&self, key: &str, state: TurnState<'_>) -> Result<()> {
@@ -211,6 +221,101 @@ impl<C: Connection> RunStore for TypedRunStore<C> {
             Error::Store(message) => Error::Store(format!("saving `{key}`: {message}")),
             other => other,
         })
+    }
+
+    /// Record `summary` for `key`, in one transaction guarded by what was read:
+    /// the latest summary row is still the latest, the entries it spans are
+    /// still there, and no run is in flight across it. A stale writer — one
+    /// that planned its span over a summary another writer has since replaced
+    /// — is refused and writes nothing.
+    async fn record_summary(&self, key: &str, summary: &Summary) -> Result<()> {
+        let conversation = self.conversation(key).await?;
+        let mut response = self
+            .db
+            .query(
+                "SELECT * FROM summary WHERE conversation = $c ORDER BY through_seq DESC LIMIT 1",
+            )
+            .query("SELECT VALUE entry_count FROM ONLY $c")
+            .bind(("c", conversation.clone()))
+            .await
+            .map_err(|error| store("reading what is stored", error))?;
+        let latest_rows: Vec<SummaryRow> = response
+            .take(0)
+            .map_err(|error| store("reading the latest summary", error))?;
+        let latest = latest_rows.first();
+        if let Some(latest) = latest
+            && (summary.from as i64) < latest.through_seq
+        {
+            return Err(Error::Store(format!(
+                "conversation `{key}` already has a summary through {}, so a summary \
+                 starting at {} would rewrite its span; refused",
+                latest.through_seq, summary.from
+            )));
+        }
+        let latest_id: Option<RecordId> = latest.and_then(|row| row.id.clone());
+        let count: Option<i64> = response
+            .take(1)
+            .map_err(|error| store("reading the entry count", error))?;
+        let stored = count.unwrap_or(0);
+        if (summary.through as i64) > stored {
+            return Err(Error::Store(format!(
+                "conversation `{key}` has {stored} entries and the summary covers through {}, \
+                 so it would summarize entries that are not there; refused",
+                summary.through
+            )));
+        }
+        let row = RecordId::new("summary", ulid::Ulid::new().to_string());
+        transaction(&self.db, |tx| {
+            tx.bind("c", conversation)
+                .bind("s", row.clone())
+                .bind("latest", latest_id.clone())
+                .bind("from", summary.from as i64)
+                .bind("through", summary.through as i64)
+                .bind("text", summary.text.clone())
+                .bind("before", summary.before as i64)
+                .bind("after", summary.after as i64);
+            let changed = format!(
+                "conversation `{key}` changed while its summary was being recorded, so \
+                 this summary would fold a span another writer already replaced; refused"
+            );
+            tx.ensure(
+                "(SELECT VALUE id FROM summary WHERE conversation = $c ORDER BY through_seq DESC LIMIT 1)[0] = $latest",
+                &changed,
+            )
+            .ensure(
+                "(SELECT VALUE entry_count FROM ONLY $c) >= $through",
+                &changed,
+            )
+            .ensure(
+                "(SELECT VALUE id FROM run WHERE open = $c LIMIT 1)[0] = NONE",
+                "a turn is in flight for this conversation, so its summary cannot be \
+                 recorded across it; refused",
+            );
+            tx.run(
+                "CREATE $s SET conversation = $c, from_seq = $from, through_seq = $through, \
+                 text = $text, tokens_before = $before, tokens_after = $after",
+            );
+            Ok(())
+        })
+        .await
+        .map(|_| ())
+        .map_err(|error| match error {
+            Error::Store(message) => {
+                Error::Store(format!("recording the summary for `{key}`: {message}"))
+            }
+            other => other,
+        })
+    }
+}
+
+/// The row as the loop's summary.
+fn summary_of(row: SummaryRow) -> Summary {
+    Summary {
+        text: row.text,
+        from: usize::try_from(row.from_seq).unwrap_or(0),
+        through: usize::try_from(row.through_seq).unwrap_or(0),
+        before: u64::try_from(row.tokens_before).unwrap_or(0),
+        after: u64::try_from(row.tokens_after).unwrap_or(0),
     }
 }
 

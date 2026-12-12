@@ -16,23 +16,57 @@
 //! With a question's vector, recall adds a pass over `embedding` (see [`crate::embedding`]):
 //! the kept texts nearest in meaning, the transcript's words among them, fused with the word
 //! passes by the same rank.
+//!
+//! Fusion is pots' `db_recall` merge, then a rerank over the signals the passes already
+//! produced: each candidate's evidence is its best BM25 score, saturated, or its cosine
+//! similarity, the two combined when both matched; the exposed score blends that evidence
+//! with the fused rank. Candidates below [`RELEVANCE_FLOOR`] are dropped — similarity always
+//! has a best match, and a best match is not an answer. Within a score band the count of
+//! recalls that have returned the record (`memory_hit`, pots' hit counts) and then recency
+//! order the rest, which is pots' `byUse`. A vector whose hash no longer matches its row's
+//! text is not served at all (see [`crate::embedding`]); the row may still be found by words.
 
 use std::collections::HashMap;
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use serde_json::Value;
 use tsukuyomi_core::{Error, Result};
 
 use crate::{StatementResult, SurrealRunStore};
 
-/// Tables recall never searches by words: the loop's own bookkeeping, and the conversation
-/// log, whose lines are reachable through the vector pass alone (and, for a turn, not at
-/// all: `recall_known` keeps them out of that pass too). The bot reads the log with SQL when
-/// it wants it.
-const UNSEARCHED: &[&str] = &["entry", "span", "trace", "step", "tool_call"];
+/// Tables recall never searches by words: the loop's own bookkeeping, the conversation
+/// log (whose lines are reachable through the vector pass alone, and for a turn not at
+/// all: `recall_known` keeps them out of that pass too), and `rule` — standing rules are
+/// always in the prompt whole, so a word-match pass over them would only ever suggest
+/// showing a rule the turn already reads. The bot reads the log with SQL when it wants it.
+const UNSEARCHED: &[&str] = &["entry", "span", "trace", "step", "tool_call", "rule"];
 
 /// Reciprocal rank fusion's constant, pots' and the literature's.
 const RRF_K: f64 = 60.0;
+
+/// The relevance floor, on the reranked score in [`Hit::score`]: below this a candidate is
+/// the store answering a question it has nothing for, and is not returned — to the `recall`
+/// tool or to a turn's auto-recall card alike. Pots' version is its memory backend's
+/// `MIN_SCORE` (0.55 on that backend's similarity); ours is on the blended score below, so
+/// 0.40 there is the same refusal of nearest-neighbour noise: a lone far vector match or one
+/// weak common word cannot reach it, a real match on either signal can.
+pub const RELEVANCE_FLOOR: f64 = 0.40;
+
+/// How much of the reranked score is evidence (the signals) and how much is fused rank.
+const EVIDENCE_WEIGHT: f64 = 0.75;
+
+/// BM25 scores saturate against this: `score / (score + BM25_SCALE)`, so a single weak term
+/// is worth little and matching terms keep adding up towards one. The scale is in
+/// SurrealDB `search::score` units, measured, not imagined: one exact term in a
+/// one-row corpus scores about 0.29, and terms add from there. At 0.3 a hit needs
+/// roughly 0.17 of BM25 to clear the floor at rank zero — a real match on a word that
+/// says something, not one common word in a long text.
+const BM25_SCALE: f64 = 0.3;
+
+/// Scores within this of each other are the same band when ordering, as pots' `byUse`:
+/// the store's decimals are noise, a record's use is not.
+const BAND: f64 = 0.05;
 
 /// Words too common to search on.
 const STOP: &[&str] = &[
@@ -70,8 +104,19 @@ pub struct Hit {
     pub column: String,
     /// That column's text.
     pub text: String,
-    /// Fused rank: higher is better, comparable within one answer only.
+    /// The reranked score, evidence and fused rank blended into `[0, 1]`: higher is
+    /// better, comparable within one answer only. Always at least [`RELEVANCE_FLOOR`].
     pub score: f64,
+    /// The best BM25 score across the word passes that matched, when one did.
+    pub bm25: Option<f64>,
+    /// The best cosine similarity (`1 - distance`) across fresh vector matches, when
+    /// one did.
+    pub vector: Option<f64>,
+    /// How many recalls have returned this record before this one (`memory_hit`); never
+    /// recalled is 0, and then a reader says nothing of it.
+    pub hits: u64,
+    /// When the record was written, when its table carries an `at`.
+    pub at: Option<DateTime<Utc>>,
 }
 
 impl Memories {
@@ -278,6 +323,8 @@ impl Memories {
 
         // Reciprocal rank fusion: each pass ranks its own rows, and a row found by several
         // passes adds up. A pass that failed (an index dropped mid-way) only costs its rows.
+        // `Hit::score` carries the fused rank until the rerank rewrites it; `bm25`,
+        // `vector` and `at` keep the best signal each pass saw for the row.
         let mut fused: HashMap<String, Hit> = HashMap::new();
         for (index, ((table, column), answer)) in passes.iter().zip(&answers).enumerate() {
             if !answer.ok() {
@@ -293,6 +340,12 @@ impl Memories {
                             column: column.clone(),
                             text: row.get("text").map(plain).unwrap_or_default(),
                             score: 0.0,
+                            // A match whose score did not arrive is one weak term:
+                            // the term is in the text even if its number is not here.
+                            bm25: row.get("score").and_then(Value::as_f64).or(Some(1.0)),
+                            vector: None,
+                            hits: 0,
+                            at: row.get("at").and_then(Value::as_str).and_then(at),
                         })
                     })
                     .collect()
@@ -302,16 +355,30 @@ impl Memories {
             tracing::debug!(table, column, rows = ranked.len(), "recall pass");
             for (rank, hit) in ranked.into_iter().enumerate() {
                 let gain = 1.0 / (RRF_K + rank as f64 + 1.0);
-                fused
-                    .entry(hit.id.clone())
-                    .and_modify(|kept| kept.score += gain)
-                    .or_insert(Hit { score: gain, ..hit });
+                fused.entry(hit.id.clone()).and_modify(|kept| {
+                    kept.score += gain;
+                    kept.bm25 = best(kept.bm25, hit.bm25);
+                    kept.vector = best(kept.vector, hit.vector);
+                    kept.at = best(kept.at, hit.at);
+                }).or_insert(Hit { score: gain, ..hit });
             }
         }
-        let mut hits: Vec<Hit> = fused.into_values().collect();
-        hits.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
+        // Rerank, drop what is below the floor, then attach the counts of previous
+        // recalls: within a score band, what has answered more — and then what is
+        // newer — comes first, pots' `byUse`.
+        let mut hits = rerank(fused.into_values().collect());
+        let ids: Vec<String> = hits.iter().map(|hit| hit.id.clone()).collect();
+        let counts = self.hit_counts(&ids).await;
+        for hit in &mut hits {
+            hit.hits = counts.get(&hit.id).copied().unwrap_or(0);
+        }
+        order(&mut hits);
         hits.truncate(limit);
         span.record("hits", hits.len());
+        // This recall returning them is a use; a count not made never fails the read
+        // it came from, as pots' `MemoryHits` insists.
+        let shown: Vec<String> = hits.iter().map(|hit| hit.id.clone()).collect();
+        self.record_hits(&shown).await;
         Ok(hits)
     }
 
@@ -351,6 +418,63 @@ impl Memories {
         }
         Ok(passes)
     }
+
+    /// How many previous recalls returned each of `ids` (`memory_hit`); an id never
+    /// recalled, or a store with no such table yet, is absent — no counts is the same
+    /// as none yet, and the read is ranked by score alone.
+    async fn hit_counts(&self, ids: &[String]) -> HashMap<String, u64> {
+        if ids.is_empty() {
+            return HashMap::new();
+        }
+        let query = format!(
+            "SELECT memory_id, hits FROM memory_hit WHERE memory_id IN {};",
+            serde_json::to_string(&ids.to_vec()).unwrap_or_else(|_| "[]".into())
+        );
+        let mut found = HashMap::new();
+        match self.sql(&query, &[]).await {
+            Ok(answers) => {
+                for row in answers
+                    .first()
+                    .filter(|answer| answer.ok())
+                    .and_then(|answer| answer.result.as_array())
+                    .into_iter()
+                    .flatten()
+                {
+                    if let (Some(id), Some(hits)) = (
+                        row.get("memory_id").and_then(Value::as_str),
+                        row.get("hits").and_then(Value::as_u64),
+                    ) {
+                        found.insert(id.to_string(), hits);
+                    }
+                }
+            }
+            Err(error) => tracing::debug!(%error, "hit counts could not be read"),
+        }
+        found
+    }
+
+    /// One use for each id, written after the recall that returned them. Best effort:
+    /// a count that was not made does not fail the recall it came from.
+    async fn record_hits(&self, ids: &[String]) {
+        if ids.is_empty() {
+            return;
+        }
+        let query = format!(
+            "FOR $r IN {} {{\n\
+               UPSERT type::record('memory_hit', $r) SET memory_id = $r, hits = (hits ?? 0) + 1, last_hit = time::now();\n\
+             }};",
+            serde_json::to_string(&ids.to_vec()).unwrap_or_else(|_| "[]".into())
+        );
+        match self.sql(&query, &[]).await {
+            Ok(answers) if answers.iter().all(|answer| answer.ok()) => {}
+            Ok(answers) => {
+                if let Some(failed) = answers.iter().find(|answer| !answer.ok()) {
+                    tracing::debug!(why = %reason(failed), "hit counts could not be recorded");
+                }
+            }
+            Err(error) => tracing::debug!(%error, "hit counts could not be recorded"),
+        }
+    }
 }
 
 /// One pass: the rows of `table` whose `column` matches any term, best BM25 first.
@@ -366,7 +490,7 @@ fn pass(table: &str, column: &str, terms: usize, about: bool, limit: usize) -> S
         filter.push_str(" AND id INSIDE (SELECT VALUE in FROM about WHERE out.address = $about)");
     }
     format!(
-        "SELECT <string> id AS id, {column} AS text, {} AS score FROM {table} WHERE {filter} ORDER BY score DESC LIMIT {limit};",
+        "SELECT <string> id AS id, {column} AS text, {} AS score, <string> at AS at FROM {table} WHERE {filter} ORDER BY score DESC LIMIT {limit};",
         score.join(" + ")
     )
 }
@@ -427,6 +551,74 @@ fn var(name: &str, value: &str) -> (String, Value) {
     (name.to_string(), Value::String(value.to_string()))
 }
 
+/// The later of two optional signals; `None` is no signal, never the best one.
+fn best<T: PartialOrd + Copy>(a: Option<T>, b: Option<T>) -> Option<T> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(if b > a { b } else { a }),
+        (a, None) => a,
+        (None, b) => b,
+    }
+}
+
+/// A datetime the database wrote as text, `Utc` when it parses.
+pub(crate) fn at(text: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(text)
+        .ok()
+        .map(|at| at.with_timezone(&Utc))
+}
+
+/// A BM25 score saturated into `[0, 1)`: matching terms keep adding up, one weak
+/// common word is worth little.
+fn saturated(score: Option<f64>) -> Option<f64> {
+    score.map(|score| {
+        let score = score.max(0.0);
+        score / (score + BM25_SCALE)
+    })
+}
+
+/// What a candidate's own signals say, before rank: the better of its word and
+/// meaning evidence, the two combined when both matched — a row found by words and
+/// meaning is likelier an answer than either alone says.
+fn evidence(hit: &Hit) -> f64 {
+    let words = saturated(hit.bm25);
+    let meaning = hit.vector.map(|sim| sim.clamp(0.0, 1.0));
+    match (words, meaning) {
+        (Some(words), Some(meaning)) => 1.0 - (1.0 - words) * (1.0 - meaning),
+        (Some(words), None) => words,
+        (None, Some(meaning)) => meaning,
+        (None, None) => 0.0,
+    }
+}
+
+/// The rerank over fused candidates: `Hit::score` stops being the fused rank and
+/// becomes the blend of evidence and rank, and anything under
+/// [`RELEVANCE_FLOOR`] is dropped. A rank the fusion assigned is in `score` on
+/// entry; nothing else about the hit changes.
+fn rerank(mut hits: Vec<Hit>) -> Vec<Hit> {
+    let top = 1.0 / (RRF_K + 1.0);
+    for hit in &mut hits {
+        let rank = hit.score / (hit.score + top);
+        hit.score = EVIDENCE_WEIGHT * evidence(hit) + (1.0 - EVIDENCE_WEIGHT) * rank;
+    }
+    hits.retain(|hit| hit.score >= RELEVANCE_FLOOR);
+    hits
+}
+
+/// Best first, within a score band: the record that has answered more recalls
+/// first, then the newer, then the exact score, then the id so the order is
+/// stable. Pots' `byUse`, with the fused blend as the score it bands.
+fn order(hits: &mut [Hit]) {
+    let band = |hit: &Hit| (hit.score / BAND).round() as i64;
+    hits.sort_by(|a, b| {
+        band(b)
+            .cmp(&band(a))
+            .then_with(|| b.hits.cmp(&a.hits))
+            .then_with(|| b.at.cmp(&a.at))
+            .then_with(|| b.score.total_cmp(&a.score))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -464,5 +656,65 @@ mod tests {
         );
         assert!(query.ends_with("ORDER BY score DESC LIMIT 5;"), "{query}");
         assert!(pass("memory", "text", 1, true, 5).contains("out.address = $about"));
+        assert!(query.contains("<string> at AS at"), "{query}");
+    }
+
+    /// A fused candidate: `rank` is its zero-based rank in the one pass that found
+    /// it, so its score on entry is that pass's reciprocal-rank gain.
+    fn candidate(id: &str, rank: usize, bm25: Option<f64>, vector: Option<f64>) -> Hit {
+        Hit {
+            id: id.to_string(),
+            column: "text".to_string(),
+            text: id.to_string(),
+            score: 1.0 / (RRF_K + rank as f64 + 1.0),
+            bm25,
+            vector,
+            hits: 0,
+            at: None,
+        }
+    }
+
+    #[test]
+    fn the_rerank_drops_what_is_below_the_floor_and_keeps_a_real_match_on_either_signal() {
+        let hits = rerank(vec![
+            candidate("memory:weak-word", 0, Some(0.05), None),
+            candidate("memory:far-vector", 0, None, Some(0.1)),
+            candidate("memory:no-signal", 0, None, None),
+            candidate("memory:words", 0, Some(0.9), None),
+            candidate("memory:meaning", 0, None, Some(0.6)),
+        ]);
+        let ids: Vec<&str> = hits.iter().map(|hit| hit.id.as_str()).collect();
+        assert_eq!(ids, ["memory:words", "memory:meaning"], "{hits:?}");
+        assert!(hits.iter().all(|hit| hit.score >= RELEVANCE_FLOOR));
+        assert!(hits.iter().all(|hit| (0.0..=1.0).contains(&hit.score)));
+    }
+
+    #[test]
+    fn words_and_meaning_agreeing_is_more_than_either_alone() {
+        // Each signal alone at this strength, at this rank, is below the floor;
+        // together they are an answer.
+        assert!(rerank(vec![candidate("memory:one", 5, Some(0.15), None)]).is_empty());
+        assert!(rerank(vec![candidate("memory:one", 5, None, Some(0.3))]).is_empty());
+        let both = rerank(vec![candidate("memory:both", 5, Some(0.15), Some(0.3))]);
+        assert_eq!(both.len(), 1, "{both:?}");
+        assert!(both[0].score > RELEVANCE_FLOOR, "{}", both[0].score);
+    }
+
+    #[test]
+    fn within_a_band_uses_and_recency_order_what_the_score_ties() {
+        let mut plain = candidate("memory:plain", 0, None, None);
+        plain.score = 0.62;
+        let mut used = candidate("memory:used", 0, None, None);
+        used.score = 0.60;
+        used.hits = 4;
+        let mut newer = candidate("memory:newer", 0, None, None);
+        newer.score = 0.61;
+        newer.at = at("2026-01-02T00:00:00Z");
+        let mut hits = vec![plain, used, newer];
+        order(&mut hits);
+        // One band (0.60–0.62 rounds together): the used record first, then the
+        // newer, then the rest — never a clearly worse band.
+        let ids: Vec<&str> = hits.iter().map(|hit| hit.id.as_str()).collect();
+        assert_eq!(ids, ["memory:used", "memory:newer", "memory:plain"]);
     }
 }

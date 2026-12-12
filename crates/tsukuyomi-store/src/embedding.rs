@@ -14,7 +14,7 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::Value;
 use tsukuyomi_core::{Error, Result};
 
-use crate::memory::{Hit, identifier, plain, reason};
+use crate::memory::{Hit, at, identifier, plain, reason};
 use crate::{Memories, StatementResult};
 
 /// The vector width `embedding`'s index holds (`database/schema/0005_knowledge.surql`).
@@ -214,7 +214,12 @@ impl Memories {
 
     /// The `limit` kept texts nearest `vector`, nearest first, as recall's vector pass: a
     /// superseded memory is left out, and with `about` only memories about that address are
-    /// kept.
+    /// kept. A vector whose `hash` no longer matches the sha256 of its row's `text` as it
+    /// stands — the text changed and the sweep has not re-embedded it yet — is not served:
+    /// read-time freshness, so a stale vector cannot answer for words that are no longer
+    /// there. The row itself may still be found by the word passes, which read the text
+    /// as it is. (The sweep embeds the `text` column today, so that is the column the
+    /// check hashes; a future column extends it here, in one place.)
     pub(crate) fn nearest_query(vector: &[f32], about: bool, limit: usize, logs: bool) -> String {
         // The index is approximate and the filters come after it, so it is asked for more
         // than is kept.
@@ -233,16 +238,20 @@ impl Memories {
                 " AND source INSIDE (SELECT VALUE in FROM about WHERE out.address = $about)",
             );
         }
+        // Freshness is on the row as it stands, checked with the same hash the sweep
+        // writes: `crypto::sha256(source.text) = hash`.
+        filter.push_str(" AND crypto::sha256(source.text) = hash");
         format!(
             "SELECT * FROM (\
-               SELECT <string> source AS id, source, column, embedded_text AS text, \
-                      vector::distance::knn() AS distance \
+               SELECT <string> source AS id, source, column, hash, <string> source.at AS at, \
+                      embedded_text AS text, vector::distance::knn() AS distance \
                FROM embedding WHERE embedding <|{k},64|> {literal}\
              ) WHERE {filter} ORDER BY distance LIMIT {limit};"
         )
     }
 
-    /// The nearest pass's rows as hits, nearest first, scored by rank.
+    /// The nearest pass's rows as hits, nearest first, scored by rank. A row's
+    /// `distance` arrives as cosine distance for the rerank's similarity signal.
     pub(crate) fn nearest_hits(answer: &StatementResult) -> Vec<Hit> {
         let rows = answer.result.as_array().cloned().unwrap_or_default();
         rows.iter()
@@ -256,6 +265,13 @@ impl Memories {
                         .to_string(),
                     text: row.get("text").map(plain).unwrap_or_default(),
                     score: 0.0,
+                    bm25: None,
+                    vector: row
+                        .get("distance")
+                        .and_then(Value::as_f64)
+                        .map(|distance| (1.0 - distance).clamp(0.0, 1.0)),
+                    hits: 0,
+                    at: row.get("at").and_then(Value::as_str).and_then(at),
                 })
             })
             .collect()
@@ -318,6 +334,14 @@ mod tests {
         let about = Memories::nearest_query(&[0.5], true, 20, true);
         assert!(about.contains("<|80,64|>"), "{about}");
         assert!(about.contains("out.address = $about"), "{about}");
+        // Read-time freshness: a vector whose hash no longer matches its row's text
+        // as it stands is not served, whichever form the pass takes.
+        for query in [&query, &known, &about] {
+            assert!(
+                query.contains("crypto::sha256(source.text) = hash"),
+                "{query}"
+            );
+        }
     }
 
     #[test]

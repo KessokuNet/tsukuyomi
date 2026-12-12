@@ -130,6 +130,16 @@ pub struct Routine {
     pub tz: Option<String>,
     /// The wake text, for a routine that wakes the agent.
     pub note: Option<String>,
+    /// The brief a child routine starts its child with (0021).
+    pub brief: Option<String>,
+    /// note, run or child: which payload this routine carries (0027).
+    pub kind: Option<String>,
+    /// The `[profiles.<name>]` a firing that starts model work runs on
+    /// (0028); `None` is the bot's default profile. Applied where the
+    /// firing starts a task; a note/command firing starts no model run.
+    pub profile: Option<String>,
+    /// Whether the scheduler fires it; false holds it without deleting it (0027).
+    pub enabled: bool,
     /// Where it wakes: the conversation key (an address such as `discord:#123`).
     pub place: Option<String>,
     /// The program or script to run, for a routine that runs one.

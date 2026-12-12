@@ -99,10 +99,10 @@ impl Memories {
         // hand-over, or a first sighting. One consumer per bot makes the
         // obvious race (two deliveries of one key at once) a non-event in
         // practice; had it happened, both would write the same row.
-        if let Some(standing) = self.read_ingress(&key).await? {
-            if standing.state == "settled" {
-                return Ok(standing);
-            }
+        if let Some(standing) = self.read_ingress(&key).await?
+            && standing.state == "settled"
+        {
+            return Ok(standing);
         }
         // Option fields are omitted, not nulled: over the HTTP /sql wire a
         // JSON null is NULL, not SurrealQL's NONE, and an `option<string>`
@@ -127,14 +127,12 @@ impl Memories {
         // never a field beside it.
         let answers = self
             .sql(
-                &format!(
-                    "UPSERT type::record('ingress', $key) CONTENT {{ \
+                "UPSERT type::record('ingress', $key) CONTENT { \
                        context: $r.context, message_id: $r.message_id, \
                        person: $r.person, text: $r.text, \
                        addressed: $r.addressed, state: 'received', \
                        at: time::now() \
-                     }} RETURN NONE;"
-                ),
+                     } RETURN NONE;",
                 &[("key".into(), key.clone()), ("r".into(), serde_json::from_str::<Value>(&row).expect("rows are JSON"))],
             )
             .await?;
