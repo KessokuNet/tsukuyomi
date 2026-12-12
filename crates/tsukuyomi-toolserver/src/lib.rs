@@ -51,17 +51,27 @@
 //! `<server>.<tool>`, so the greeting is everything a client needs: the agent prefixes the
 //! host's name when it merges catalogs, and a server never has to know about host prefixes.
 //! [`mcp`] says how a call is proxied.
+//!
+//! # Secret masking
+//!
+//! Every result and streamed chunk that crosses back to the client passes [`mask`]: known
+//! secret values (this process's secret-named environment, a session's shell environment,
+//! this host's configured MCP env, the socket token) matched exactly, and secret shapes
+//! (provider keys, bot tokens, PEM blocks, authorization headers, URL credentials,
+//! secret-named assignments) masked by form. What was masked shows as `[secret]`.
 
 #![forbid(unsafe_code)]
 
 pub mod config;
 pub mod decode;
 pub mod env;
+pub mod mask;
 pub mod mcp;
 pub mod server;
 pub mod tools;
 
 pub use config::Config;
+pub use mask::Masker;
 pub use env::Env;
 pub use server::{HANDSHAKE_TIMEOUT, Server, TOOL_COMMANDS, commands};
 pub use tools::{Registry, Session, ToolError};

@@ -71,7 +71,13 @@ impl McpHost {
                     servers.push(server);
                 }
                 Err(error) => {
-                    eprintln!("mcp {}: not connected, {error}", config.name);
+                    // Masked before it is printed: a refused endpoint's error can carry
+                    // the URL it refused, credentials and all, and stderr is a log.
+                    eprintln!(
+                        "mcp {}: not connected, {}",
+                        config.name,
+                        crate::mask::mask_tokens(&error.to_string())
+                    );
                 }
             }
         }

@@ -190,6 +190,14 @@ impl ToolError {
         }
     }
 
+    /// This failure with its message masked: an error can quote the text it failed on,
+    /// and that text crosses back to the model like any other output. Its path and spill
+    /// path are locators this host generated for the caller, not output, and stay.
+    pub fn masked(mut self, masker: &crate::mask::Masker) -> Self {
+        self.message = masker.mask(&self.message);
+        self
+    }
+
     /// The same failure, carrying where a command's complete output went.
     pub fn with_spill(mut self, spill_path: Option<String>) -> Self {
         self.spill_path = spill_path;
@@ -401,7 +409,15 @@ impl Registry {
             .any(|entry| entry.definition.name == name)
     }
 
-    /// Run one tool call.
+    /// Run one tool call, its answer masked before it reaches the caller.
+    ///
+    /// This is one of the two choke points in [`crate::mask`]'s accounting: a call's
+    /// result and failure message are masked here, so a `python_codemode` script is
+    /// handed masked tool results and cannot re-encode a raw secret into its own
+    /// answer. The server masks again over the wire with its wider set of known
+    /// values (this host's config file, the socket token); masking is idempotent.
+    /// Streamed output is not this method's to mask — it goes through the server's
+    /// stream masker, which can hold a tail back across chunks.
     pub fn call<'a>(
         &'a self,
         name: &'a str,
@@ -415,10 +431,20 @@ impl Registry {
         // registry contains the Python entry, so the entry itself needs no handle
         // to it. The future is boxed because scripts call back into this method:
         // an unboxed recursive `async fn` would be infinitely sized.
-        if name == "python_codemode" {
-            return Box::pin(python::run(self, session, arguments));
-        }
-        Box::pin(self.call_entry(name, arguments, session, events))
+        let masker = session_masker(session);
+        let future: std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<Value, ToolError>> + Send + 'a>,
+        > = if name == "python_codemode" {
+            Box::pin(python::run(self, session, arguments))
+        } else {
+            Box::pin(self.call_entry(name, arguments, session, events))
+        };
+        Box::pin(async move {
+            future
+                .await
+                .map(|value| masker.mask_value(&value))
+                .map_err(|error| error.masked(&masker))
+        })
     }
 
     async fn call_entry(
@@ -449,4 +475,26 @@ pub(crate) fn schema(properties: Value, required: &[&str]) -> Value {
         object["required"] = json!(required);
     }
     object
+}
+
+/// The masker for one session's calls: the values of this process's secret-named
+/// environment and of the shell environment the client greeted with, over the shape
+/// layer every masker carries. Built per call — an environment is a few dozen pairs,
+/// and a call that spawns processes dwarfs the scan.
+fn session_masker(session: &Session) -> crate::mask::Masker {
+    crate::mask::Masker::from_env_pairs(
+        std::env::vars_os()
+            .map(|(name, value)| {
+                (
+                    name.to_string_lossy().into_owned(),
+                    value.to_string_lossy().into_owned(),
+                )
+            })
+            .chain(
+                session
+                    .shell_env
+                    .iter()
+                    .map(|(name, value)| (name.clone(), value.clone())),
+            ),
+    )
 }

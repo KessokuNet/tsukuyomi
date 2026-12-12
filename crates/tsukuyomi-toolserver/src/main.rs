@@ -68,7 +68,19 @@ async fn main() -> stable_eyre::Result<()> {
         let mcp = McpHost::connect(&config.mcp).await;
         registry = registry.with_mcp(Arc::new(mcp));
     }
-    let server = Server::new(host_name.clone()).with_registry(registry);
+    // The values this host's config file hands its MCP servers under secret-shaped
+    // names are known secrets here: masked in tool output, never logged. Only the
+    // names decide; see `mask::values_from_env_pairs`.
+    let configured_secrets = tsukuyomi_toolserver::mask::values_from_env_pairs(
+        config
+            .mcp
+            .iter()
+            .flat_map(|server| server.env.iter())
+            .map(|(name, value)| (name.clone(), value.clone())),
+    );
+    let server = Server::new(host_name.clone())
+        .with_registry(registry)
+        .with_secret_values(configured_secrets);
 
     if arguments.stdio {
         tracing::info!("tsukuyomi tool server {host_name}: serving one client on stdin and stdout");

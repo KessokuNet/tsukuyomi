@@ -22,6 +22,17 @@
 //! hold the `read` behind it, and each call's output arrives as `event` frames before its
 //! `result`. `cancel` stops a call: the task is told, the tool future is dropped, and a
 //! running child dies with it.
+//!
+//! # Masking at this wire
+//!
+//! [`crate::mask`] is applied here, where every answer leaves: a call's streamed `output`
+//! events and its `result` value, and a failure's message. This is the choke point the
+//! environment surface (`readTextFile`, `exec`, …) and `tool.call` (built-ins, this host's
+//! MCP servers, `python_codemode`) share, so no path back to the model carries a secret
+//! unmasked. The two binary reads that return base64 bytes to a runtime (`readBinaryFile`,
+//! `readHandleBytes`) are the one exemption: they are a transfer, not text for a model,
+//! and masking them would corrupt the bytes. [`crate::tools::Registry::call`] masks a
+//! second time for callers inside this process; see [`crate::mask`] for the whole account.
 
 use std::collections::HashMap;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
@@ -87,6 +98,11 @@ struct Shared {
     version: String,
     token: Option<String>,
     registry: Registry,
+    /// The known secret values this host adds to every session's masker: this process's
+    /// secret-named environment at start, what [`Server::with_secret_values`] was given
+    /// (this host's config file, from `main`), and the socket token once it is set. Held
+    /// only here, never logged: [`crate::mask::Masker`] prints a count, not a value.
+    masker: Arc<crate::mask::Masker>,
 }
 
 impl Server {
@@ -98,6 +114,14 @@ impl Server {
                 version: env!("CARGO_PKG_VERSION").to_string(),
                 token: None,
                 registry: Registry::builtin(),
+                masker: Arc::new(crate::mask::Masker::from_env_pairs(std::env::vars_os().map(
+                    |(name, value)| {
+                        (
+                            name.to_string_lossy().into_owned(),
+                            value.to_string_lossy().into_owned(),
+                        )
+                    },
+                ))),
             }),
         }
     }
@@ -115,8 +139,29 @@ impl Server {
     }
 
     /// Require this token in the greeting. [`Server::serve_unix`] makes one of its own.
+    ///
+    /// The token joins this host's known secrets for masking: a command that prints the
+    /// token file's contents gets `[secret]`, never the token.
     pub fn with_token(mut self, token: impl Into<String>) -> Self {
-        self.shared_mut().token = Some(token.into());
+        let token = token.into();
+        let shared = self.shared_mut();
+        shared.masker = Arc::new(shared.masker.merged(&crate::mask::Masker::with_values([
+            token.clone(),
+        ])));
+        shared.token = Some(token);
+        self
+    }
+
+    /// Add known secret values from this host's own configuration — the secret-named
+    /// values of the MCP servers' configured `env` in the host's config file, gathered
+    /// by the caller with [`crate::mask::values_from_env_pairs`]. They are held for
+    /// masking and never logged or sent anywhere.
+    pub fn with_secret_values(
+        mut self,
+        values: impl IntoIterator<Item = String>,
+    ) -> Self {
+        let masker = self.shared.masker.merged(&crate::mask::Masker::with_values(values));
+        self.shared_mut().masker = Arc::new(masker);
         self
     }
 
@@ -389,21 +434,58 @@ impl Server {
             frames,
             in_flight,
         } = call;
+        // This session's masker: the host's known values over the shell environment the
+        // client greeted with. One per call, over the same values the registry masks
+        // with, plus this host's config file and socket token.
+        let masker = Arc::new(
+            self.shared
+                .masker
+                .merged(&crate::mask::masker_for_session(&session.shell_env)),
+        );
         let (events, mut streamed) = mpsc::unbounded_channel::<(crate::tools::Stream, String)>();
         // Output is forwarded from its own task, and joined before the answer, so a
-        // client reading the wire sees a call's events before its result.
+        // client reading the wire sees a call's events before its result. Each stream
+        // is masked as it flows, with a tail held back across chunks so a secret split
+        // between two chunks is still masked whole; what is held is flushed, masked,
+        // when the call's output ends.
         let events_out = frames.clone();
+        let stream_masker = Arc::clone(&masker);
         let forward = tokio::spawn(async move {
+            let mut streams = [stream_masker.stream(), stream_masker.stream()];
             while let Some((stream, text)) = streamed.recv().await {
+                let masked = streams[match stream {
+                    crate::tools::Stream::Stdout => 0,
+                    crate::tools::Stream::Stderr => 1,
+                }]
+                .write(&text);
+                if masked.is_empty() {
+                    continue;
+                }
                 let _ = events_out.send(Frame::Event {
                     id,
                     event: "output".to_string(),
                     stream: Some(stream.as_str().to_string()),
-                    text: Some(text),
+                    text: Some(masked),
                     change: None,
                 });
             }
+            for (index, name) in ["stdout", "stderr"].iter().enumerate() {
+                let flushed = streams[index].flush();
+                if !flushed.is_empty() {
+                    let _ = events_out.send(Frame::Event {
+                        id,
+                        event: "output".to_string(),
+                        stream: Some(name.to_string()),
+                        text: Some(flushed),
+                        change: None,
+                    });
+                }
+            }
         });
+        // The environment surface's binary reads return base64 bytes to a runtime, not
+        // text for a model; masking them would corrupt the transfer, so they alone pass
+        // the wire unmasked. Every other method's answer is masked below.
+        let binary_reply = matches!(method.as_str(), "readBinaryFile" | "readHandleBytes");
 
         let outcome = tokio::select! {
             outcome = self.dispatch(id, &method, args, &session, &env, Some(&events)) => outcome,
@@ -416,7 +498,11 @@ impl Server {
             Ok(value) => Frame::Result {
                 id,
                 ok: true,
-                value: Some(value),
+                value: Some(if binary_reply {
+                    value
+                } else {
+                    masker.mask_value(&value)
+                }),
                 error: None,
             },
             Err(error) => Frame::Result {
@@ -426,7 +512,9 @@ impl Server {
                 error: Some(WireError {
                     kind: error.kind.as_str().to_string(),
                     code: error.code,
-                    message: error.message,
+                    // The message is output and masked like it; the path and spill path
+                    // are locators the caller must still follow, and stay as they are.
+                    message: masker.mask(&error.message),
                     path: error.path,
                     spill_path: error.spill_path,
                 }),
