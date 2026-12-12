@@ -39,13 +39,7 @@ static SPILL_COUNTER: AtomicU64 = AtomicU64::new(0);
 fn definition() -> ToolDef {
     tsukuyomi_core::ToolDef::new(
         "bash",
-        format!(
-            "Execute a bash command in the current working directory. Returns combined stdout and \
-             stderr. Output is truncated to last {} lines or {}KB (whichever is hit first). If \
-             truncated, full output is saved to a temp file. Optionally provide a timeout in seconds.",
-            super::truncate::DEFAULT_MAX_LINES,
-            super::truncate::DEFAULT_MAX_BYTES / 1024
-        ),
+        format!("Run a bash command; combined stdout/stderr, truncated to the last {} lines or {}KB.", super::truncate::DEFAULT_MAX_LINES, super::truncate::DEFAULT_MAX_BYTES / 1024),
         schema(
             json!({
                 "command": {"type": "string", "description": "Bash command to execute"},

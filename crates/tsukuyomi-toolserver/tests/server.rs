@@ -101,7 +101,10 @@ async fn a_socket_greets_names_its_host_and_reads_a_file() {
     .expect("a tool host");
     let tools = host.definitions().await.expect("the catalog");
     let names: Vec<&str> = tools.iter().map(|tool| tool.name.as_str()).collect();
-    assert_eq!(names, ["read", "write", "edit", "grep", "find", "bash"]);
+    assert_eq!(
+        names,
+        ["read", "write", "edit", "grep", "find", "bash", "python_codemode"]
+    );
 
     // Relative to the cwd the greeting named, as the client sees it.
     let text = host
@@ -115,7 +118,7 @@ async fn a_socket_greets_names_its_host_and_reads_a_file() {
         .call("tool.list", None, TIMEOUT)
         .await
         .expect("tool.list");
-    assert_eq!(listed.as_array().map(Vec::len), Some(6));
+    assert_eq!(listed.as_array().map(Vec::len), Some(7));
 
     drop(host);
     server.abort();

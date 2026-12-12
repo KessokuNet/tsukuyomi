@@ -144,10 +144,11 @@ async fn a_server_that_will_not_start_is_left_out_and_nothing_else_fails() {
     );
 
     let registry = Registry::builtin().with_mcp(Arc::new(host));
+    let builtin_count = Registry::builtin().definitions().len();
     assert_eq!(
         registry.definitions().len(),
-        6,
-        "the built-ins are unaffected"
+        builtin_count,
+        "the built-ins are unaffected, and the broken server added none"
     );
 }
 

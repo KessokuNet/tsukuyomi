@@ -26,12 +26,7 @@ const DEFAULT_LIMIT: usize = 100;
 fn definition() -> ToolDef {
     ToolDef::new(
         "grep",
-        format!(
-            "Search file contents for a pattern. Returns matching lines with file paths and line \
-             numbers. Respects .gitignore. Output is truncated to {DEFAULT_LIMIT} matches or {}KB \
-             (whichever is hit first). Long lines are truncated to {GREP_MAX_LINE_LENGTH} chars.",
-            DEFAULT_MAX_BYTES / 1024
-        ),
+        format!("Search files for a pattern (ripgrep, .gitignore respected; at most {DEFAULT_LIMIT} matches or {}KB).", DEFAULT_MAX_BYTES / 1024),
         schema(
             json!({
                 "pattern": {"type": "string", "description": "Search pattern (regex or literal string)"},

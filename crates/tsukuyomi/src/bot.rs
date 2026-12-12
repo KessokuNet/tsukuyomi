@@ -87,12 +87,16 @@ pub async fn run(config: &Config) -> Result<()> {
         tools = tools.with_embedder(Arc::clone(embedder), Arc::clone(&written));
     }
     let tools = Arc::new(WakeTools::new(schedule.clone(), Arc::new(tools)));
+    // Measured before either is moved into the agent: the prompt it will render
+    // and the definitions it will advertise, which is what every request pays for
+    // before the conversation starts.
+    let prefix = prefix_tokens(&prompt, &tools.definitions().await?);
     let model = model(config)?;
     let mut agent = Agent::new(Arc::clone(&model), tools, Arc::new(runs), spec)
         .await
         .map_err(|error| eyre!("the agent cannot start: {error}"))?
         .with_prompt(prompt);
-    if let Some(budget) = budget(config)? {
+    if let Some(budget) = budget(config, prefix)? {
         agent = agent.with_budget(budget);
     }
     if let Some(judge) = judge(config, &model)? {
@@ -371,7 +375,13 @@ fn extractor(
 ///
 /// The window is the one number compaction cannot work out for itself: how many tokens a model
 /// holds is a fact about the endpoint, not about the name it answers to.
-fn budget(config: &Config) -> Result<Option<tsukuyomi_core::ContextBudget>> {
+///
+/// The reserve also counts what every request carries beside the conversation —
+/// the system prompt and the tool definitions, measured once at start in the same
+/// bytes÷4 currency compaction estimates in. Without that, a small window is spent
+/// on the always-on prefix before the first word of history is read, and the
+/// trimming that follows cannot recover it.
+fn budget(config: &Config, prefix_tokens: u64) -> Result<Option<tsukuyomi_core::ContextBudget>> {
     let Some(resolved) = config.profile()? else {
         return Ok(None);
     };
@@ -379,10 +389,30 @@ fn budget(config: &Config) -> Result<Option<tsukuyomi_core::ContextBudget>> {
         tracing::info!(
             profile = resolved.profile,
             window,
+            prefix_tokens,
             "context window known: the conversation is compacted to fit"
         );
-        tsukuyomi_core::ContextBudget::new(window)
+        tsukuyomi_core::ContextBudget::new(window).with_prefix(prefix_tokens)
     }))
+}
+
+/// The always-on prefix in tokens: the system prompt as rendered for a
+/// conversation like any other, plus every tool definition, at bytes÷4.
+///
+/// Measured once, at start, from what the process actually advertises; a prompt
+/// that cannot be rendered here falls back to estimating the tool definitions
+/// alone, and says so.
+fn prefix_tokens(prompt: &crate::prompt::Prompt, tools: &[ToolDef]) -> u64 {
+    let mut bytes = 0u64;
+    match prompt.system(None) {
+        Ok(text) => bytes += text.len() as u64,
+        Err(error) => tracing::warn!(%error, "the prefix estimate covers the tools alone"),
+    }
+    for tool in tools {
+        bytes += (tool.name.len() + tool.description.len()) as u64;
+        bytes += serde_json::to_string(&tool.parameters).map(|schema| schema.len() as u64).unwrap_or(0);
+    }
+    bytes / 4
 }
 
 /// No tools of a server's: what runs under the channel actions when there is no tool server.

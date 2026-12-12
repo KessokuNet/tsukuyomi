@@ -27,6 +27,7 @@ pub mod bash;
 pub mod edit;
 pub mod find;
 pub mod grep;
+pub mod python;
 pub mod read;
 pub mod truncate;
 pub mod write;
@@ -336,7 +337,7 @@ impl Default for Registry {
 }
 
 impl Registry {
-    /// The six built-ins of pots.
+    /// The six built-ins of pots, and `python_codemode` beside them.
     pub fn builtin() -> Self {
         Self::of(vec![
             Box::new(read::Read),
@@ -345,6 +346,7 @@ impl Registry {
             Box::new(grep::Grep),
             Box::new(find::Find),
             Box::new(bash::Bash),
+            Box::new(python::PythonCodeMode),
         ])
     }
 
@@ -400,7 +402,26 @@ impl Registry {
     }
 
     /// Run one tool call.
-    pub async fn call(
+    pub fn call<'a>(
+        &'a self,
+        name: &'a str,
+        arguments: &'a Value,
+        session: &'a Session,
+        events: Option<&'a EventSender>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, ToolError>> + Send + 'a>> {
+        // `python_codemode` is dispatched here rather than through its entry, so
+        // the runner receives this registry — the catalog a script calls through
+        // is exactly the one the model was offered, MCP tools included. This
+        // registry contains the Python entry, so the entry itself needs no handle
+        // to it. The future is boxed because scripts call back into this method:
+        // an unboxed recursive `async fn` would be infinitely sized.
+        if name == "python_codemode" {
+            return Box::pin(python::run(self, session, arguments));
+        }
+        Box::pin(self.call_entry(name, arguments, session, events))
+    }
+
+    async fn call_entry(
         &self,
         name: &str,
         arguments: &Value,

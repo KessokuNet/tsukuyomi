@@ -16,8 +16,8 @@
 use rig_core::completion::Message;
 use rig_core::completion::message::{Text, ToolResult, ToolResultContent, UserContent};
 
-/// Tokens left free below the window, for the answer and for what a request carries beside the
-/// conversation: the preamble and the tool definitions.
+/// Tokens left free below the window for the answer alone, when nothing is known about what
+/// else a request carries beside the conversation.
 ///
 /// The number only has to be large enough that the answer and the tools do not push a request
 /// back over the edge that trimming just got it under. Pi reserves 16384 by default.
@@ -59,6 +59,19 @@ impl ContextBudget {
     /// The same budget with `reserve` tokens kept free instead.
     pub const fn with_reserve(mut self, reserve: u64) -> Self {
         self.reserve = reserve;
+        self
+    }
+
+    /// The same budget, counting `prefix` tokens of preamble, tool definitions, recall
+    /// cards and everything else a request carries beside the conversation against the
+    /// reserve.
+    ///
+    /// Without this, the reserve has to cover the answer *and* an always-on prefix nobody
+    /// measured, and a small window is spent before the first word of history is read.
+    /// The prefix is an estimate, in the same bytes÷4 currency as [`estimate`];
+    /// over-counting trims a little early, which is the safe direction.
+    pub const fn with_prefix(mut self, prefix: u64) -> Self {
+        self.reserve = self.reserve.saturating_add(prefix);
         self
     }
 
@@ -417,5 +430,16 @@ mod tests {
         assert_eq!(small.limit(), 50);
         assert_eq!(ContextBudget::new(1_000).with_reserve(0).limit(), 1_000);
         assert_eq!(ContextBudget::new(200_000).limit(), 183_616);
+    }
+
+    #[test]
+    fn the_prefix_counts_against_the_reserve() {
+        let without = ContextBudget::new(100_000);
+        let with = without.with_prefix(10_000);
+        assert_eq!(with.reserve, without.reserve + 10_000);
+        assert_eq!(with.limit(), without.limit() - 10_000);
+        // A prefix larger than the window cannot push the limit below half of it.
+        let huge = ContextBudget::new(100).with_prefix(1_000_000);
+        assert_eq!(huge.limit(), 50);
     }
 }

@@ -165,6 +165,12 @@ struct Agent {
     /// allows, a platform's own user id. They may use components meant for someone else.
     #[serde(default)]
     admins: Vec<String>,
+    /// How much of `AGENTS.md` the prompt carries verbatim, in characters. Unset,
+    /// the built-in limit; a smaller model on a small window can lower it.
+    persona_chars: Option<usize>,
+    /// How many skills the prompt lists. Unset, the built-in limit; a host with many
+    /// skills can lower it rather than spend the window on the catalog.
+    max_skills: Option<usize>,
 }
 
 /// `[provider.<name>]`: one model endpoint, and where the token that reaches it lives.
@@ -503,7 +509,14 @@ impl Config {
                     format!("writing tsukuyomi's skills to {}", root.display())
                 })?);
         }
-        Ok(Prompt::new(self.agent.name.clone(), self.folder(), scopes)?)
+        let mut prompt = Prompt::new(self.agent.name.clone(), self.folder(), scopes)?;
+        if let Some(chars) = self.agent.persona_chars {
+            prompt = prompt.with_persona_chars(chars);
+        }
+        if let Some(count) = self.agent.max_skills {
+            prompt = prompt.with_max_skills(count);
+        }
+        Ok(prompt)
     }
 
     /// The people `[agent].admins` names.

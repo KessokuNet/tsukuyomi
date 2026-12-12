@@ -19,14 +19,7 @@ use super::{Args, EventSender, RunFuture, Session, Tool, ToolError, schema};
 fn definition() -> ToolDef {
     tsukuyomi_core::ToolDef::new(
         "read",
-        format!(
-            "Read the contents of a file. Supports text files and images (jpg, png, gif, webp, bmp). \
-             Images are sent as attachments. For text files, output is truncated to {} lines or {}KB \
-             (whichever is hit first). Use offset/limit for large files. When you need the full file, \
-             continue with offset until complete.",
-            super::truncate::DEFAULT_MAX_LINES,
-            DEFAULT_MAX_BYTES / 1024
-        ),
+        format!("Read a file (text truncated to {} lines or {}KB; use offset/limit to continue).", super::truncate::DEFAULT_MAX_LINES, DEFAULT_MAX_BYTES / 1024),
         schema(
             json!({
                 "path": {"type": "string", "description": "Path to the file to read (relative or absolute)"},

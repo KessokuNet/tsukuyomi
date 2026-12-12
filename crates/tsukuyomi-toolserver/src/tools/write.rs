@@ -14,8 +14,7 @@ use super::{Args, EventSender, RunFuture, Session, Tool, ToolError, schema};
 fn definition() -> ToolDef {
     tsukuyomi_core::ToolDef::new(
         "write",
-        "Write content to a file. Creates the file if it doesn't exist, overwrites if it does. \
-         Automatically creates parent directories.",
+        "Write a whole file, creating parent directories.",
         schema(
             json!({
                 "path": {"type": "string", "description": "Path to the file to write (relative or absolute)"},

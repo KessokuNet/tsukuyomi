@@ -30,6 +30,21 @@
 use std::path::PathBuf;
 use std::sync::Mutex;
 
+/// The most characters of the bot folder's `AGENTS.md` the prompt carries verbatim.
+///
+/// The persona is always-loaded context, so it is bounded like one: past this, the tail
+/// is replaced by a note saying so and where the rest is. A bot that wants more of its
+/// persona in context at once raises the limit in config rather than editing code.
+pub const DEFAULT_PERSONA_CHARS: usize = 4_000;
+/// The most skills the catalog lists, whatever the scopes hold.
+///
+/// The catalog is always-loaded context. A host with dozens of skills would otherwise
+/// spend thousands of tokens before the conversation starts; a bot that needs a longer
+/// list raises the limit in config. Skills are listed in discovery order — the bot
+/// folder's own first, then the person's, then the shipped — and the cut tail is
+/// replaced by one line saying how many were left out.
+pub const DEFAULT_MAX_SKILLS: usize = 24;
+
 use tera::{Context, Tera};
 use turul_agent_skills::{Scope, ScopeKind, discover, to_prompt};
 
@@ -50,6 +65,10 @@ pub struct Prompt {
     tera: Tera,
     /// Whether the bot has its memory tools, so the prompt may point at them.
     memory: bool,
+    /// How much of the persona is carried verbatim, in characters.
+    persona_chars: usize,
+    /// How many skills the catalog lists at most.
+    max_skills: usize,
     /// The last `AGENTS.md` that could be read, so a file caught mid-save costs a warning
     /// rather than the bot's whole persona.
     last: Mutex<Option<String>>,
@@ -87,6 +106,8 @@ impl Prompt {
             scopes,
             tera,
             memory: false,
+            persona_chars: DEFAULT_PERSONA_CHARS,
+            max_skills: DEFAULT_MAX_SKILLS,
             last: Mutex::new(None),
         };
         prompt.build(Some("discord"), Some("discord:#0"), true)?;
@@ -96,6 +117,20 @@ impl Prompt {
     /// The same prompt for a bot that has `recall`, `remember` and `memory_sql`, or not.
     pub fn with_memory(mut self, memory: bool) -> Self {
         self.memory = memory;
+        self
+    }
+
+    /// How much of the persona the prompt carries, in characters. Zero carries none of
+    /// it verbatim and says where it is instead.
+    pub fn with_persona_chars(mut self, chars: usize) -> Self {
+        self.persona_chars = chars;
+        self
+    }
+
+    /// How many skills the catalog lists. Zero lists none, and says so by omission: the
+    /// prompt then has no skill section at all.
+    pub fn with_max_skills(mut self, count: usize) -> Self {
+        self.max_skills = count;
         self
     }
 
@@ -179,7 +214,30 @@ impl Prompt {
             }
         };
         let text = text.trim();
-        (!text.is_empty()).then(|| text.to_string())
+        if text.is_empty() {
+            return None;
+        }
+        Some(self.bound_persona(text, &path))
+    }
+
+    /// The persona as the prompt carries it: verbatim up to the limit, then a note
+    /// saying what was cut and where the rest is.
+    fn bound_persona(&self, text: &str, path: &std::path::Path) -> String {
+        if self.persona_chars == 0 {
+            return format!(
+                "Your persona is in {} (not carried here in full).", path.display()
+            );
+        }
+        if text.chars().count() <= self.persona_chars {
+            return text.to_string();
+        }
+        let kept: String = text.chars().take(self.persona_chars).collect();
+        let total = text.chars().count();
+        format!(
+            "{kept}\n\n[… {cut} more characters of your persona; the whole of it is in {}.]",
+            path.display(),
+            cut = total - self.persona_chars,
+        )
     }
 
     /// The catalog for a conversation on `platform`: every skill, less those that belong to
@@ -212,7 +270,23 @@ impl Prompt {
                 wanted.is_none() || wanted == platform
             })
             .collect();
-        to_prompt(&here)
+        // The catalog is always-loaded context, so it is bounded: discovery order is
+        // the priority (the bot folder's own skills first), and the tail is named
+        // rather than silently dropped, so the model knows there is more to read.
+        let total = here.len();
+        let listed = self.max_skills.min(total);
+        let mut catalog = to_prompt(&here[..listed]);
+        if total > listed {
+            let note = format!("… and {} more skill(s) not listed", total - listed);
+            catalog = Some(match catalog {
+                Some(text) => {
+                    let text = text.strip_suffix("</available_skills>").unwrap_or(&text);
+                    format!("{text}{note}\n</available_skills>")
+                }
+                None => note,
+            });
+        }
+        catalog
     }
 }
 
@@ -278,6 +352,36 @@ mod tests {
     use std::path::Path;
 
     use super::*;
+
+    #[test]
+    fn the_persona_is_bounded_and_says_where_the_rest_is() {
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::write(folder.path().join("AGENTS.md"), "x".repeat(10_000)).unwrap();
+        let prompt = Prompt::new(None, Some(folder.path().into()), Vec::new())
+            .unwrap()
+            .with_persona_chars(100);
+        let system = prompt.system(None).unwrap();
+        assert!(system.contains(&"x".repeat(100)), "{system}");
+        assert!(!system.contains(&"x".repeat(101)), "the tail is cut: {system}");
+        assert!(system.contains("more characters of your persona"), "{system}");
+        assert!(system.contains("AGENTS.md"), "{system}");
+    }
+
+    #[test]
+    fn the_skill_catalog_is_bounded_and_names_the_tail() {
+        let folder = tempfile::tempdir().unwrap();
+        for index in 0..5 {
+            skill(folder.path(), &format!("s{index}"), &format!("Skill number {index}."));
+        }
+        let prompt = Prompt::new(None, Some(folder.path().into()), Vec::new())
+            .unwrap()
+            .with_max_skills(2);
+        let system = prompt.system(None).unwrap();
+        assert!(system.contains("<name>\ns0\n</name>"), "{system}");
+        assert!(system.contains("<name>\ns1\n</name>"), "{system}");
+        assert!(!system.contains("<name>\ns2\n</name>"), "the tail is cut: {system}");
+        assert!(system.contains("3 more skill(s) not listed"), "{system}");
+    }
 
     fn skill(base: &Path, name: &str, description: &str) {
         let dir = base.join("skills").join(name);

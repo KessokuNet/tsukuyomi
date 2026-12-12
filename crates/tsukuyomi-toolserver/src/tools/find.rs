@@ -24,12 +24,7 @@ const DEFAULT_LIMIT: usize = 1000;
 fn definition() -> ToolDef {
     ToolDef::new(
         "find",
-        format!(
-            "Search for files by glob pattern. Returns matching file paths relative to the search \
-             directory. Respects .gitignore. Output is truncated to {DEFAULT_LIMIT} results or {}KB \
-             (whichever is hit first).",
-            DEFAULT_MAX_BYTES / 1024
-        ),
+        format!("Find files by glob (at most {DEFAULT_LIMIT} results).",),
         schema(
             json!({
                 "pattern": {"type": "string", "description": "Glob pattern relative to the search directory, e.g. 'src/**/*.ts'. Without '/', e.g. '*.ts', it matches file names at any depth"},

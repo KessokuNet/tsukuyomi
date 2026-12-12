@@ -146,6 +146,7 @@ FROM docker.io/library/debian:bookworm-slim
 RUN apt-get update \
  && apt-get install --no-install-recommends --yes \
       ca-certificates \
+      python3 \
       bash \
       coreutils \
       findutils \
