@@ -44,6 +44,7 @@ pub mod arrival;
 pub mod outbox;
 pub mod sessions;
 pub mod verdict;
+pub mod ingress;
 
 use std::fmt;
 
@@ -57,6 +58,7 @@ pub use memory::{Hit, Kept, Memories};
 pub use arrival::Held;
 pub use outbox::Send;
 pub use sessions::{Session, StoredResponse};
+pub use ingress::Received;
 pub use pots::Kept as KeptEdges;
 pub use schedule::Schedule;
 pub use sweep::Sweep;

@@ -83,6 +83,10 @@ pub struct Wire {
     hub: Arc<dyn Inbox>,
     namespace: Arc<str>,
     trusted: bool,
+    /// Where arrivals go first when this wire carries them: the bus, when
+    /// one is wired in (see [`Wire::with_bus`]). `None` asks the hub
+    /// directly — the open wires, and every test without a bus.
+    bus: Option<Arc<crate::ingress::Bus>>,
 }
 
 impl Wire {
@@ -108,6 +112,7 @@ impl Wire {
             hub,
             namespace,
             trusted,
+            bus: None,
         }
     }
 
@@ -130,12 +135,53 @@ impl Wire {
     /// conversations: the HTTP endpoint's `/v1` routes take `openai:` contexts beside the
     /// A2A bindings' `a2a:` ones.
     pub fn sibling(&self, namespace: impl Into<Arc<str>>) -> Self {
+        // A sibling is a different surface (the openai wire beside a2a):
+        // it never inherits the bus. Publish-first is for arrival wires
+        // with nobody waiting; the sibling's caller waits on this
+        // connection, and inheriting the bus would put the bus-watch
+        // refusal onto its streaming.
         Self::new(Arc::clone(&self.hub), namespace.into(), self.trusted)
+    }
+
+    /// Publish-first, for the wires that carry arrivals nobody is waiting on
+    /// (the chat gateways this process runs): an arrival goes to the bus
+    /// before it goes to the hub, so the record-before-ack rule holds and a
+    /// crash redelivers instead of losing it. The HTTP endpoint never takes
+    /// this — its caller is waiting on the same connection for the answer.
+    pub fn with_bus(mut self, bus: Arc<crate::ingress::Bus>) -> Self {
+        self.bus = Some(bus);
+        self
+    }
+
+    /// Publish `arrival` to the bus for `context`, when this wire has one.
+    ///
+    /// An error here is loud and final for this send: the arrival is not
+    /// handed to the hub behind the bus's back. Queue first, DB second —
+    /// a bypass would reopen the crash window the bus exists to close.
+    async fn publish(&self, context: &ContextId, arrival: &Arrival) -> Result<(), A2AError> {
+        let Some(bus) = &self.bus else {
+            return Ok(());
+        };
+        let envelope = crate::ingress::Envelope::new(context.as_str(), arrival);
+        bus.publish(&envelope).await.map_err(|error| {
+            tracing::error!(%error, context = %context, "an arrival was not published to the bus; it is refused rather than bypassed");
+            A2AError::internal("the bus did not keep this arrival")
+        })
     }
 
     /// Hand `arrival` to the context `wire_context` names on this wire, and watch its turn.
     pub async fn watch(&self, wire_context: &str, arrival: Arrival) -> Result<Watch, A2AError> {
         let context = self.context(wire_context)?;
+        if self.bus.is_some() {
+            // A watched turn needs its fragments from the hub side; on a bus
+            // wire the consumer is the sole hand-over, and following cannot
+            // carry fragments. Refuse loudly rather than enqueue a second
+            // arrival behind the bus's back. Chat gateways never watch;
+            // the streaming wires are the open ones above.
+            return Err(A2AError::unsupported_operation(
+                "a bus wire cannot stream locally; use message/send",
+            ));
+        }
         self.hub.watch(context, arrival).await.map_err(|error| {
             tracing::warn!(%error, "a send was refused");
             A2AError::unsupported_operation("the agent is shutting down")
@@ -193,14 +239,37 @@ impl Wire {
     async fn answer(&self, request: SendMessageRequest) -> Result<Message, A2AError> {
         let (wire_context, arrival) = self.arrival(request.message)?;
         let context = self.context(&wire_context)?;
-        let slot = self
-            .hub
-            .ask(context.clone(), arrival)
-            .await
-            .map_err(|error| {
-                tracing::warn!(%error, "a send was refused");
-                A2AError::unsupported_operation("the agent is shutting down")
-            })?;
+        // Publish-first on a bus wire: the arrival goes on the stream, the
+        // consumer records it and is the sole hand-over to the hub, and this
+        // send follows that id — the answer it waits on is the turn the
+        // consumer's hand-over woke, with no second arrival enqueued.
+        // Without a bus this is the direct ask it always was (the open
+        // wires, tests).
+        let slot = if self.bus.is_some() {
+            let id = arrival.message_id.clone().unwrap_or_default();
+            let slot = self.hub
+                .follow(context.clone(), &id)
+                .await
+                .map_err(|error| {
+                    tracing::warn!(%error, "a send was refused");
+                    A2AError::unsupported_operation("the agent is shutting down")
+                })?;
+            // Follow BEFORE publishing: registered in the context task
+            // before the consumer can hand the arrival over, so the turn
+            // carrying this id always finds its waiter. A publish failure
+            // abandons the follow (its sender drops with this send's error
+            // return; the task tolerates a dead sender).
+            self.publish(&context, &arrival).await?;
+            slot
+        } else {
+            self.hub
+                .ask(context.clone(), arrival)
+                .await
+                .map_err(|error| {
+                    tracing::warn!(%error, "a send was refused");
+                    A2AError::unsupported_operation("the agent is shutting down")
+                })?
+        };
         let answer = slot
             .await
             .map_err(|_| {

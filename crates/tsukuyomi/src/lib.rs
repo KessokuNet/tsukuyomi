@@ -70,6 +70,7 @@ pub mod prompt;
 pub mod tracing;
 pub mod recall;
 pub mod provider;
+pub mod ingress;
 pub mod scheduler;
 pub mod streaming;
 pub mod schema;

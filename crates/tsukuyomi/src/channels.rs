@@ -275,6 +275,13 @@ pub trait Inbox: Send + Sync + 'static {
 
     /// [`Hub::watch`].
     async fn watch(&self, context: ContextId, arrival: Arrival) -> Result<Watch, Error>;
+
+    /// [`Hub::follow`].
+    async fn follow(
+        &self,
+        context: ContextId,
+        message_id: &str,
+    ) -> Result<oneshot::Receiver<Reply>, Error>;
 }
 
 #[async_trait]
@@ -289,6 +296,14 @@ impl<T: Turns> Inbox for Hub<T> {
 
     async fn watch(&self, context: ContextId, arrival: Arrival) -> Result<Watch, Error> {
         Hub::watch(self, context, arrival).await
+    }
+
+    async fn follow(
+        &self,
+        context: ContextId,
+        message_id: &str,
+    ) -> Result<oneshot::Receiver<Reply>, Error> {
+        Hub::follow(self, context, message_id).await
     }
 }
 
@@ -317,6 +332,15 @@ pub struct Hub<T: Turns> {
 struct Running {
     arrivals: mpsc::Sender<Pending>,
     task: JoinHandle<()>,
+    /// Waiters following an id whose arrival another hand-over will carry
+    /// (the bus consumer): registered here, resolved by the context task
+    /// alongside the turn's own waiters. See [`Hub::follow`].
+    followers: Arc<Mutex<HashMap<String, Vec<oneshot::Sender<Reply>>>>>,
+    /// The last [`REMEMBERED`] answered ids, shared with `follow` so a
+    /// repeat send of an already-answered id resolves at once instead of
+    /// waiting for a hand-over that (on the bus path) a settled row will
+    /// never make again.
+    answered: Arc<Mutex<VecDeque<(String, Arc<Answer>)>>>,
 }
 
 /// An arrival in a context's queue, and whoever is waiting for its answer or watching its turn.
@@ -399,6 +423,87 @@ impl<T: Turns> Hub<T> {
         Ok(answer)
     }
 
+    /// Follow `message_id` in `context` without handing anything over: the
+    /// slot resolves with the answer of the turn that carries that id,
+    /// however it was handed over (on a bus wire the consumer is the
+    /// hand-over — see [`crate::ingress`]). Registered before that
+    /// hand-over arrives, it is resolved beside the turn's own waiters.
+    ///
+    /// The wire follows, then publishes — registration before the arrival
+    /// exists is the guarantee: the context task resolves registered
+    /// followers beside the turn that carries their id (in-batch, from
+    /// the answered cache, or on steer), so a follow-first waiter can
+    /// never miss its turn. A repeat follow of an already-answered id
+    /// resolves at once from the shared answered cache (the task keeps
+    /// it in step), so neither order can hang.
+    pub async fn follow(
+        &self,
+        context: ContextId,
+        message_id: &str,
+    ) -> Result<oneshot::Receiver<Reply>, Error> {
+        // One path for both branches (task running or just started):
+        // cache-check and registration under the followers lock, in that
+        // order, so serve's publish+drain (same lock) can never slip
+        // between them and strand this waiter.
+        let (reply, answer) = oneshot::channel();
+        let running = {
+            let contexts = self.contexts();
+            contexts.get(&context).map(|running| {
+                (
+                    Arc::clone(&running.followers),
+                    Arc::clone(&running.answered),
+                )
+            })
+        };
+        let (followers, answered) = match running {
+            Some(pair) => pair,
+            None => {
+                if self.closed.load(Ordering::Acquire) {
+                    return Err(Error::Closed {
+                        context: context.to_string(),
+                    });
+                }
+                // No task yet: start one (it idles until the consumer's
+                // hand-over), then take its maps.
+                let _ = self.sender(&context)?;
+                let contexts = self.contexts();
+                let Some(running) = contexts.get(&context) else {
+                    return Err(Error::Closed {
+                        context: context.to_string(),
+                    });
+                };
+                (
+                    Arc::clone(&running.followers),
+                    Arc::clone(&running.answered),
+                )
+            }
+        };
+        // Lock order, everywhere: followers, then answered. Serve's
+        // publish+drain takes followers first and answered second (it
+        // clones the cache while holding neither? — see serve: it takes
+        // answered_cache alone to write, then followers to drain; follow
+        // takes followers then answered. To keep ONE order, serve below
+        // also takes followers-then-answered for its publish+drain.)
+        let mut waiting = followers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let cached = answered
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .rev()
+            .find(|(seen, _)| seen == message_id)
+            .map(|(_, answer)| Arc::clone(answer));
+        if let Some(cached_answer) = cached {
+            let _ = reply.send(Ok(Arc::clone(&cached_answer)));
+            return Ok(answer);
+        }
+        waiting
+            .entry(message_id.to_string())
+            .or_default()
+            .push(reply);
+        Ok(answer)
+    }
     /// [`Hub::ask`], and watch the turn as it happens.
     ///
     /// The turn that consumes the arrival streams its model calls and hands every fragment
@@ -461,7 +566,7 @@ impl<T: Turns> Hub<T> {
             let mut contexts = self.contexts();
             contexts.drain().map(|(_, running)| running).collect()
         };
-        for Running { arrivals, task } in running {
+        for Running { arrivals, task, .. } in running {
             drop(arrivals);
             if task.await.is_err() {
                 tracing::warn!("a context's task did not end cleanly");
@@ -481,17 +586,23 @@ impl<T: Turns> Hub<T> {
             });
         }
         let (arrivals, queue) = mpsc::channel(self.capacity);
+        let followers = Arc::new(Mutex::new(HashMap::new()));
+        let answered = Arc::new(Mutex::new(VecDeque::new()));
         let task = tokio::spawn(serve(
             self.turns.clone(),
             context.clone(),
             queue,
             self.debounce,
+            Arc::clone(&followers),
+            Arc::clone(&answered),
         ));
         contexts.insert(
             context.clone(),
             Running {
                 arrivals: arrivals.clone(),
                 task,
+                followers,
+                answered,
             },
         );
         Ok(arrivals)
@@ -599,7 +710,11 @@ async fn serve<T: Turns>(
     context: ContextId,
     mut queue: mpsc::Receiver<Pending>,
     debounce: Option<Debounce>,
+    followers: Arc<Mutex<HashMap<String, Vec<oneshot::Sender<Reply>>>>>,
+    answered_cache: Arc<Mutex<VecDeque<(String, Arc<Answer>)>>>,
 ) {
+    // The answered cache is shared with `Hub::follow` (see Running):
+    // follow checks it at registration, this task maintains it.
     let mut answered: VecDeque<(String, Arc<Answer>)> = VecDeque::new();
     // What arrived during the last turn and was not taken by it: the next batch's start.
     let mut carried: Vec<Pending> = Vec::new();
@@ -645,6 +760,17 @@ async fn serve<T: Turns>(
                     if let Some(reply) = reply {
                         let _ = reply.send(Ok(Arc::clone(answer)));
                     }
+                    {
+                        let mut waiting = followers
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if let Some(slots) = waiting.remove(id) {
+                            drop(waiting);
+                            for slot in slots {
+                                let _ = slot.send(Ok(Arc::clone(answer)));
+                            }
+                        }
+                    }
                     continue;
                 }
                 // Already in this batch: one more waiter on the same turn.
@@ -658,6 +784,18 @@ async fn serve<T: Turns>(
             waiters.extend(reply);
             watchers.0.extend(watcher);
             arrivals.push(arrival);
+        }
+        {
+            // Followers of ids in this batch: the wire that published and
+            // waits on the consumer's hand-over joins this turn.
+            let mut waiting = followers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for id in &ids {
+                if let Some(slots) = waiting.remove(id) {
+                    waiters.extend(slots);
+                }
+            }
         }
         if arrivals.is_empty() {
             if open {
@@ -687,6 +825,14 @@ async fn serve<T: Turns>(
         let (taken, left) = steer.into_parts();
         carried = left;
         for Pending { arrival, reply, .. } in taken {
+            if let Some(id) = &arrival.message_id {
+                let mut waiting = followers
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(slots) = waiting.remove(id) {
+                    waiters.extend(slots);
+                }
+            }
             waiters.extend(reply);
             ids.extend(arrival.message_id);
         }
@@ -710,10 +856,40 @@ async fn serve<T: Turns>(
             let _ = waiter.send(reply.clone());
         }
         if let Ok(answer) = &reply {
-            for id in ids {
-                answered.push_back((id, Arc::clone(answer)));
+            for id in &ids {
+                answered.push_back((id.clone(), Arc::clone(answer)));
                 if answered.len() > REMEMBERED {
                     answered.pop_front();
+                }
+            }
+            // Publish + drain under the followers lock (order: followers,
+            // then answered — the same order `follow` registers in), so a
+            // follow can never check a stale cache, register, and miss
+            // this drain: it either registers before the drain (resolved
+            // here) or after the publish (sees the cache and resolves at
+            // once).
+            {
+                let mut waiting = followers
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Ok(mut shared) = answered_cache
+                    .lock()
+                    .map_err(|poisoned| poisoned.into_inner())
+                {
+                    *shared = answered.clone();
+                }
+                let mut drained: Vec<oneshot::Sender<Reply>> = Vec::new();
+                for id in &ids {
+                    if let Some(slots) = waiting.remove(id) {
+                        drained.extend(slots);
+                    }
+                }
+                // Also resolve any follower of an id this turn answered
+                // that arrived via steer (already drained above beside
+                // the waiters) — the cache publish covers the rest.
+                drop(waiting);
+                for slot in drained {
+                    let _ = slot.send(reply.clone());
                 }
             }
         }

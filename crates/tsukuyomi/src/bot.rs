@@ -137,6 +137,34 @@ pub async fn run(config: &Config) -> Result<()> {
         effective = %effective.name(),
         "cron routines are timed by the scheduler backend"
     );
+    // The ingress bus: arrivals are published to JetStream first and the
+    // consumer records them before acking (decision 9). It shares the
+    // scheduler's backend decision — under `db_poll`, or when the bus will
+    // not connect, there is no bus: trusted wires then ask the hub
+    // directly (loudly logged below), which is today's in-process shape,
+    // never a silent bypass of a bus that claimed to be there. The
+    // consumer itself is spawned once the hub exists (below).
+    let bus: Option<Arc<crate::ingress::Bus>> = match backend {
+        SchedulerBackend::Nats => {
+            let url = config.bus_url();
+            // `memories` here is the same store handle the verdicts and the
+            // outbox use: one database, the ingress rows beside them.
+            match crate::ingress::Bus::connect(&url, memories.clone()).await {
+                Ok(bus) => {
+                    tracing::info!(url, "arrivals enter through the bus: publish first, record before ack");
+                    Some(Arc::new(bus))
+                }
+                Err(error) => {
+                    tracing::warn!(%error, url, "the bus cannot take arrivals: trusted wires ask the hub directly (in-process ingress)");
+                    None
+                }
+            }
+        }
+        SchedulerBackend::DbPoll => {
+            tracing::info!("db_poll backend: arrivals enter in-process (no bus)");
+            None
+        }
+    };
     let wake_tools = WakeTools::new(schedule.clone(), Arc::new(tools));
     let wake_tools = match &trigger {
         Some(trigger) => wake_tools.with_trigger(trigger.clone() as Arc<dyn crate::scheduler::CronTrigger>),
@@ -200,6 +228,14 @@ pub async fn run(config: &Config) -> Result<()> {
         let stopping = stopping.clone();
         async move { clock.run_fires(stopping).await }
     });
+    // The ingress consumer: one per bot, handing arrivals to the hub
+    // unacked until they settle. `None` under db_poll or a bus that would
+    // not connect: `run` is not spawned, and trusted wires ask directly.
+    let consuming = bus.clone().map(|bus| {
+        let hub: Arc<dyn Inbox> = Arc::clone(&hub) as Arc<dyn Inbox>;
+        let stopping = stopping.clone();
+        tokio::spawn(async move { bus.run(hub, stopping).await })
+    });
     let sweeping =
         embedder.map(|embedder| tokio::spawn(sweep(memories, embedder, written, stopping.clone())));
     // The extraction pass reads the transcript on its own clock, not on the turn's.
@@ -215,7 +251,11 @@ pub async fn run(config: &Config) -> Result<()> {
     for platform in platforms {
         let inbox: Arc<dyn Inbox> = Arc::clone(&hub) as Arc<dyn Inbox>;
         let wire = if platform.trusted() {
-            Wire::trusted(inbox, platform.name())
+            let wire = Wire::trusted(inbox, platform.name());
+            match &bus {
+                Some(bus) => wire.with_bus(Arc::clone(bus)),
+                None => wire,
+            }
         } else {
             Wire::open(inbox, platform.name())
         };
@@ -248,6 +288,13 @@ pub async fn run(config: &Config) -> Result<()> {
     }
     while let Some(ended) = running.join_next().await {
         report(ended);
+    }
+    // The ingress consumer settles its in-hand arrival before the hub
+    // closes: its ask must resolve against a living hub, and its ack must
+    // reach the broker. Stop was sent above, so it takes no new arrival,
+    // settles the one in hand, then ends — only then does the hub shut.
+    if let Some(consuming) = consuming {
+        let _ = consuming.await;
     }
     hub.shutdown().await;
     let _ = ticking.await;

@@ -27,7 +27,7 @@
 //! Concurrency is inherited, not managed here: one `Agent` is shared by every context's task.
 //! The run and the transcript are keyed by the context id in the store, which is why two chats
 //! can run at once through one `Agent`. What the gate keeps — a channel's last messages and
-//! its unread ones are held as rows (0016) mirrored beside the in-memory hold, so a restart finds them again
+//! its unread ones are held as rows (0016) — the rows are the hold, so a restart finds them again
 //! (docs/parity.md, "Ingress").
 
 use std::collections::{HashMap, VecDeque};
@@ -84,8 +84,6 @@ pub struct Agent {
     tracer: Option<crate::tracing::Tracer>,
     /// Each channel's last messages, its own answers among them, as the judge is shown them.
     recent: Mutex<HashMap<ContextId, VecDeque<Line>>>,
-    /// Each channel's messages the judge declined, for its next turn.
-    unread: Mutex<HashMap<ContextId, Vec<Arrival>>>,
 }
 
 impl Agent {
@@ -111,7 +109,6 @@ impl Agent {
             recall: None,
             tracer: None,
             recent: Mutex::new(HashMap::new()),
-            unread: Mutex::new(HashMap::new()),
         })
     }
 
@@ -361,17 +358,11 @@ impl Turns for Agent {
                     .await;
                 episode.finish(None);
             }
-            {
-                let mut unread = lock(&self.unread);
-                let held = unread.entry(context.clone()).or_default();
-                held.extend(arrivals.iter().cloned());
-                let over = held.len().saturating_sub(UNREAD);
-                held.drain(..over);
-            }
-            // Mirror the hold into rows: a restart must find these again.
-            // A write that fails is logged and the in-memory hold stands —
-            // the arrival is never lost for the DB's sake, and the next
-            // decline retries the mirror.
+            // The rows are the hold: a restart must find these again, and
+            // there is no second, in-memory hold to mirror beside them.
+            // A write that fails is logged by name — those arrivals lead
+            // no next turn from the store, which the log says plainly
+            // rather than pretending a cache kept them.
             if let Some(store) = &self.verdicts {
                 let rows: Vec<Held> = arrivals
                     .iter()
@@ -388,50 +379,38 @@ impl Turns for Agent {
                     .hold_arrivals(context.as_str(), &rows, UNREAD)
                     .await
                 {
-                    tracing::warn!(%context, %error, "declined arrivals were held in memory only; the durable hold failed");
+                    tracing::warn!(%context, %error, "declined arrivals could not be held as rows; they will not lead the next turn");
                 }
             }
             return Ok(String::new());
         }
-        // What the judge let pass before, then this: the unread delta, oldest first.
-        let mut held = lock(&self.unread).remove(context).unwrap_or_default();
-        // Rows a previous process held and this one never saw: read them
-        // back ahead of the cache, deduped by platform id. Their keys are
-        // released only once this turn's save has succeeded (below).
+        // What the judge let pass before, then this: the unread delta, oldest
+        // first. The rows are the hold (0016) — read back ahead of this
+        // batch, deduped by platform id against it. Their keys are
+        // released only once this turn's save has succeeded (below); a
+        // failed or suspended turn simply never releases them, so they
+        // stand for the retry with no cache to rebuild.
         let mut held_keys: Vec<serde_json::Value> = Vec::new();
+        let mut held: Vec<Arrival> = Vec::new();
         // A durable read that fails — a malformed row names itself in the
-        // store's error — leaves the rows standing; this turn proceeds on
-        // the in-memory hold alone, and the failure is in the log by name
+        // store's error — leaves the rows standing; this turn proceeds
+        // without the unread delta, and the failure is in the log by name
         // rather than silently cache-only forever.
         let stored_rows = match &self.verdicts {
             Some(store) => match store.held_arrivals(context.as_str()).await {
                 Ok(rows) => Some(rows),
                 Err(error) => {
-                    tracing::warn!(%context, %error, "held arrivals could not be read; this turn reads the in-memory hold only");
+                    tracing::warn!(%context, %error, "held arrivals could not be read; this turn proceeds without the unread delta");
                     None
                 }
             },
             None => None,
         };
         if let Some(rows) = stored_rows {
-            let known: std::collections::HashSet<&str> = held
+            let in_batch: std::collections::HashSet<&str> = arrivals
                 .iter()
                 .filter_map(|arrival| arrival.message_id.as_deref())
                 .collect();
-            // No-id arrivals have no durable key to dedupe by; this
-            // process's own holds are recognised by speaker and words, so
-            // nothing is read twice in one batch.
-            let known_words: std::collections::HashSet<(&str, &str)> = held
-                .iter()
-                .filter(|arrival| arrival.message_id.is_none())
-                .map(|arrival| {
-                    (
-                        arrival.person.as_deref().unwrap_or(""),
-                        arrival.text.as_str(),
-                    )
-                })
-                .collect();
-            let mut from_rows: Vec<Arrival> = Vec::new();
             for row in rows {
                 if let Some(key) = &row.key {
                     held_keys.push(key.clone());
@@ -439,27 +418,17 @@ impl Turns for Agent {
                 if row
                     .message_id
                     .as_deref()
-                    .is_some_and(|id| known.contains(id))
+                    .is_some_and(|id| in_batch.contains(id))
                 {
                     continue;
                 }
-                if row.message_id.is_none()
-                    && known_words.contains(&(
-                        row.person.as_deref().unwrap_or(""),
-                        row.text.as_str(),
-                    ))
-                {
-                    continue;
-                }
-                from_rows.push(Arrival {
+                held.push(Arrival {
                     message_id: row.message_id,
                     person: row.person,
                     text: row.text,
                     addressed: row.addressed,
                 });
             }
-            from_rows.extend(held);
-            held = from_rows;
         }
         let batch: Vec<Arrival> = held
             .iter()
@@ -567,12 +536,9 @@ impl Turns for Agent {
                 if let Some(episode) = episode {
                     episode.finish(Some(&error.to_string()));
                 }
-                // A turn that failed read nothing: what was held stays unread for the retry.
-                if !held.is_empty() {
-                    let mut unread = lock(&self.unread);
-                    let kept = unread.entry(context.clone()).or_default();
-                    kept.splice(0..0, held);
-                }
+                // A turn that failed read nothing: the held rows were never
+                // released, so they stand for the retry — there is no cache
+                // to rebuild.
                 return Err(error.into());
             }
         };
@@ -583,15 +549,10 @@ impl Turns for Agent {
         // No response means the turn did not reach `Done` — a suspension, which only a test
         // asks for today. The answer is then empty: the checkpoint is what says where it is.
         // A suspended turn read its held arrivals but did not finish, so
-        // they stay held — rows standing, cache re-held here — exactly as
-        // a failed turn leaves them. Releasing rows for a turn that never
-        // completed would lose them for good.
+        // they stay held — rows standing, exactly as a failed turn leaves
+        // them. Releasing rows for a turn that never completed would lose
+        // them for good.
         if outcome.response.is_none() {
-            if !held.is_empty() {
-                let mut unread = lock(&self.unread);
-                let kept = unread.entry(context.clone()).or_default();
-                kept.splice(0..0, held.iter().cloned());
-            }
             return Ok(String::new());
         }
         // The turn saved: the held rows it read have been consumed.

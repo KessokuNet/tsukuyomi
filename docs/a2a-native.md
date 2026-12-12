@@ -249,6 +249,160 @@ Which one `Conv` names is not settled.
 the judge's, but the gate is what decides a wake. Does a mention bypass the gate, or only raise
 the prior? And what does the adapter do when the place is one it cannot write to?
 
+## The native shape (2026-12-12)
+
+Cappy's ruling, recorded here as the wire reference the conformance slice
+implements to. `docs/spec.md` keeps the invariants (checkpoint rule, layers,
+store-as-truth); this file keeps the wire shape. Where the two disagree,
+this file wins on wire questions and `spec.md` wins on loop questions.
+
+**Tsukuyomi is one big A2A agent.** Attached to it: a Discord platform
+bridge, an HTTP API (the A2A endpoint plus `/v1`), and a web UI ported from
+the pots web UI. Everything is either inside the A2A protocol or a bridge
+to it. There is no second agent behind the bridges.
+
+### Contexts
+
+* A context is a `conversation.key`: a Discord channel (`discord:#…`), a
+  Discord DM (`discord:dm:<uid>`), a web session, or an ephemeral web
+  session acting as an AI gateway with internal tools (so it can reach the
+  main agent's memory through tools, never by sharing a transcript).
+* `contextId` on the wire is that key, namespaced by the wire that carries
+  it (`discord:…`, `a2a:…`, `openai:…` today; the native shape keeps the
+  key itself as the id — see Conflicts).
+* Tasks are asynchronous by default, or blocking when the caller asks to
+  block on one (`message/send` returning the `Task` vs a blocking call
+  that resolves with its artifact).
+
+### Surfaces and visibility
+
+Visibility is per surface, and it is a property of the bridge, not of the
+task:
+
+* **Discord bridge:** an individual message is an A2A `Message`. Tasks are
+  invisible there — you ask the agent to send a message *about* a task;
+  subagent tasks never appear as Discord objects. Edits and reactions
+  count as wake events like sends (judged, or unjudged in a DM / on
+  mention, as in pots). The `send` tool creates a new `Message` in an
+  existing context as the bot itself; it is recorded as a standard
+  `Message`, and Discord embed data is stored in the entry beside it.
+* **Web UI / native session API:** messages return as output generations
+  (the canonical `TurnEvent` stream, rendered). Tasks are visible as
+  subagents and/or inline tool calls.
+* **HTTP A2A endpoint:** the protocol itself — `message/send`, streaming,
+  task methods, push notifications (below).
+
+### Forking
+
+A task may fork from its parent context or start fresh:
+
+* forked context id: `<parentContextId>/<subContextId>`;
+* the forked task's `history` field returns the parent context's history;
+* `referenceTaskIds` names the parent task.
+
+Fresh tasks get their own context id outright. Forking is how a subagent
+carries its parent's conversation without becoming its parent.
+
+### Artifacts
+
+An artifact is a native A2A `Artifact`, however it is produced:
+
+* a file: uploaded, stored and tracked in the SurrealDB bucket, named by
+  the artifact;
+* a code branch / worktree state;
+* whatever else a task returns.
+
+The `artifact` tool or the task itself returns one when it has one. One
+artifact per task in the first pass (its last chunk marked), matching
+`child.result` today.
+
+### Push notifications (in the conformance slice's scope)
+
+Task push-notification config — set/get/list/delete webhook URL per task,
+optional auth token — plus the agent POSTing task status/artifact updates
+to the configured URL on transitions. This is what makes tasks usable by
+external orchestrators that cannot hold a stream open, and it is the same
+webhook shape the alert bridge uses. Conformance: register a push config
+on a task, drive it to completion, assert the webhook received the
+terminal update.
+
+### Concurrency across contexts (hard requirement)
+
+Multiple contexts are worked and called on **simultaneously** in the same
+agent: a long-running task in `discord:#a` must not block a turn in a web
+session or a `discord:dm:<uid>`. The rules:
+
+* **Per-context serialization only.** One active turn per context (memory
+  coherence); different `contextId`s run concurrently. There is no global
+  turn lock anywhere in the path.
+* **Tasks are independent of turns.** A task runs beside turns, not behind
+  them; a blocking wait on a task blocks only the waiter, never the agent.
+* **Backpressure is per-context.** A context whose queue is full slows its
+  own arriving connection and nothing else (the hub already works this
+  way: bounded queue per context task).
+
+**The ingress consumer must fan out.** The current consumer is serial by
+contract (`max_ack_pending: 1`, ack after settle) precisely so that
+hand-overs stay in stream order — and that seriality is now recognised as
+the hazard parity already flags: one hung turn stalls every later arrival
+for this bot. The target design separates the two waits:
+
+1. **Record, quickly, in order.** The consumer pulls, writes the `ingress`
+   row, and acks. Ordering here is stream order for the *record* — cheap,
+   bounded, never turn-length.
+2. **Hand over, concurrently.** Execution fans out to the per-context
+   drivers (one hub task per context, turns serialized within it). A
+   slow context's queue fills and backpressures only its own arrivals;
+   other contexts proceed.
+3. **Settle out of band.** The row's `settled`/`failed` state is written
+   when its turn finishes, by whoever observed it — the ack no longer
+   waits for the turn, so a hung turn cannot hold the consumer, and a
+   redelivery after a crash still dedupes by the row's key.
+
+Until the fan-out lands, parity.md's ingress row states the current serial
+contract honestly (one hung turn stalls later arrivals); the fix is a
+named conformance-slice item, not a silent property of the consumer.
+
+### Mapping onto the current implementation
+
+| Target element | Exists today | Missing / reshaping |
+| --- | --- | --- |
+| One agent, bridges attached | `wire.rs` (brains behind `Wire`), `bot.rs` assembles platforms over one `Hub` | Web UI (pots port) absent; HTTP API is the A2A listener + `/v1` renderings |
+| Concurrency across contexts | Per-context hub tasks (`channels.rs`: one task per context, bounded queue each) | Ingress consumer is serial today (`max_ack_pending: 1`, ack on settle) — fan-out per above is a conformance-slice item; parity states the current stall honestly |
+| `discord:#…` channel context | `platforms/discord.rs` keys contexts `discord:#<channel>` | — |
+| `discord:dm:<uid>` DM context | Discord DM handling exists; key shape to confirm against the ruling | Naming audit in the conformance slice |
+| Tasks async / blocking | `children.rs` is a 17-line stub; `message/send` returns `Message` only (`wire.rs`); task methods answer not-found | Tasks slice: `task` tool, task rows, blocking/async return, cancel at step boundary |
+| Discord: message = `Message`, tasks invisible | Discord bridge renders only `Message`s; `Seen` dedupes | Edits as wake events; embed data stored in the `send` entry |
+| Web: generations + visible tasks | Canonical `TurnEvent` stream (`streaming.rs`) rendered to A2A and `/v1` | Web UI surface itself; task visibility rendering |
+| Fork `<parent>/<sub>` + `history` + `referenceTaskIds` | `conversation.parent` exists in schema; `child` rows planned | Fork naming, history carry, `referenceTaskIds` — conformance slice |
+| Artifacts (file/branch/…) | `child.result` (planned); `artifact` table schema-only | Bucket storage, `artifact` tool, branch artifacts |
+| Push notifications | Absent (card says so) | Config rows + webhook POSTs on transitions (above) |
+| Naming: tasks, not children | Code/docs say "child" throughout (`children.rs`, parity rows) | Rename when the stub is built out — pots keeps "children", tsukuyomi says "tasks" (deliberate deviation, like cron sources) |
+
+### Conflicts with current shapes (explicit)
+
+1. **ContextId scheme.** Today each wire namespaces (`a2a:discord:#1` can
+   name a Discord channel to a remote caller — the wire doc calls this out
+   as deliberate isolation). The native shape names the context by its key
+   itself. Reshaping the wire's namespacing is a conformance-slice
+   decision; until then the wire doc's isolation rule stands and the
+   native key is the *inner* key.
+2. **Fork naming.** No `<parent>/<sub>` ids exist yet; `conversation.parent`
+   is a schema field, not a wire id. The conformance slice owns this.
+3. **Visibility rules.** Today visibility is implicit (Discord simply never
+   renders tasks; threads are stream-only framed tasks in `wire.rs`).
+   The native shape makes visibility a stated per-surface contract —
+   the conformance slice writes it into the card/capabilities, not just
+   the code.
+4. **Push notifications** were previously listed under "What not to
+   implement in the first pass" below. Under the 2026-12-12 ruling they
+   are *in* the conformance slice's scope (previous paragraph). The old
+   exclusion is superseded for push only; the rest of that list stands.
+5. **"Child" vocabulary.** The mapping table below still says `child`
+   where the schema does; the ruling renames the concept to *task* in
+   tsukuyomi (code, docs, parity), pots keeps "children". One mechanism,
+   two names — deliberate, like the cron-source deviation.
+
 ## The decisions worth arguing
 
 1. **Depend on `a2a-server-lf` rather than write the transport.**

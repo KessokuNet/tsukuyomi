@@ -375,6 +375,14 @@ task state meaning “the bot might feel like talking later”.
 
 ### A2A: messages for exchanges, tasks for children
 
+The wire shape is [a2a-native.md](a2a-native.md)'s "The native shape
+(2026-12-12)": tsukuyomi is one big A2A agent with Discord/HTTP/web bridges,
+per-surface task visibility, forked contexts (`<parent>/<sub>` with parent
+`history` and `referenceTaskIds`), native artifacts, and push notifications
+in the conformance slice's scope. This section keeps the invariants that
+shape must not break; where they differ (contextId namespacing today, task
+vocabulary), a2a-native.md names the conflict explicitly.
+
 The 2026-12-08 A2A discussion, recorded in [a2a-native.md](a2a-native.md), withdrew the early
 **task = run** mapping. This specification keeps the replacement: a conversation exchange
 returns a `Message`; work that outlives that exchange gets a child and therefore a task.

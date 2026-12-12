@@ -103,6 +103,16 @@ impl Inbox for Hears {
             context: "scheduler test".to_string(),
         })
     }
+
+    async fn follow(
+        &self,
+        _context: ContextId,
+        _message_id: &str,
+    ) -> Result<oneshot::Receiver<Reply>, tsukuyomi::channels::Error> {
+        Err(tsukuyomi::channels::Error::Closed {
+            context: "scheduler test".to_string(),
+        })
+    }
 }
 
 /// A cron routine due at `next`, named `name`.
