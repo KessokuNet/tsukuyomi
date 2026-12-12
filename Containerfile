@@ -16,8 +16,10 @@
 # The image carries no configuration and no secret. `tsukuyomi.toml` is mounted at
 # /etc/tsukuyomi/tsukuyomi.toml (that is TSUKUYOMI_CONFIG's default here), and every credential
 # is an environment variable or a file the config names — never a layer. The bot folder (its
-# AGENTS.md, skills/ and forms/) is mounted at /workspace, which is also the directory the
-# tools run in.
+# AGENTS.md, skills/ and forms/) is mounted at /workspace in both containers, and it has to be:
+# the bot announces its own working directory to the toolserver in the greeting, and the
+# toolserver resolves tools' paths against that directory on its own filesystem — so a tools
+# container without the mount runs every tool in the image's empty /workspace.
 #
 # Two binaries, one image: `tsukuyomi` is the bot (ENTRYPOINT; `run` by default, `migrate` for
 # the schema), and `tsukuyomi-toolserver` is the machine's tools, JSON over a unix socket. A
@@ -26,12 +28,13 @@
 #
 # ```sh
 # podman run -d --name tsukuyomi-tools -v tsukuyomi-run:/run/tsukuyomi \
+#   -v $PWD/bot:/workspace:z \
 #   --entrypoint /usr/local/bin/tsukuyomi-toolserver tsukuyomi \
 #   --socket /run/tsukuyomi/tsukuyomi-tools.sock
 # podman run --rm -v $PWD/tsukuyomi.toml:/etc/tsukuyomi/tsukuyomi.toml:Z,ro \
 #   --env-file .env tsukuyomi migrate
 # podman run -d --name tsukuyomi -v tsukuyomi-run:/run/tsukuyomi \
-#   -v $PWD/tsukuyomi.toml:/etc/tsukuyomi/tsukuyomi.toml:Z,ro -v $PWD/bot:/workspace:Z \
+#   -v $PWD/tsukuyomi.toml:/etc/tsukuyomi/tsukuyomi.toml:Z,ro -v $PWD/bot:/workspace:z \
 #   --env-file .env tsukuyomi
 # ```
 #
@@ -41,7 +44,10 @@
 # `tsukuyomi tsukuyomi-toolserver` answers "unrecognized subcommand". And the schema gets a
 # container of its own, because a container keeps the command it was created with, so
 # `podman start` on the one that migrated would migrate again instead of running the bot. The
-# bind mounts carry `:Z` for the reason above.
+# bind mounts carry `:Z` for the reason above — except the bot folder, which takes the shared
+# `:z` because both containers read it: a container mounting it with the private `:Z` after the
+# other had already done so left the first unable to read it (`Permission denied`), checked
+# against this image; with `:z` both read it.
 #
 # `--locked` is not decoration: the image must be the dependency set the repository tested, and
 # `Cargo.lock` is the only record of it.
