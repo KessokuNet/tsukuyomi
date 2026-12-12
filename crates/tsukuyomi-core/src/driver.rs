@@ -19,6 +19,16 @@
 //! a run in flight takes input: rig's run has no user message between two model calls, and a
 //! tool result is what the model reads next.
 //!
+//! Two ways a drive stops outside `Done`. A call the caller reserved as its
+//! own ([`Driver::with_external_tools`]) is never executed here: the drive
+//! checkpoints with the call still open, reports it in
+//! [`Outcome::pending`], and the next drive — given its result by call id
+//! ([`Driver::drive_with_answers`]) — answers it in the run and settles the
+//! batch exactly as an executed call's results settle it. And a drive whose
+//! cancel check ([`Driver::with_cancel`]) fires stops at the next boundary:
+//! the checkpoint is cleared and the turn is ended without its partial
+//! messages, because a cancelled turn is not resumed by whoever speaks next.
+//!
 //! A run that stops anywhere else resumes from the last saved boundary. rig re-issues the
 //! model call (safe: it costs tokens), never a tool that already ran (not safe: it is a
 //! side effect) — and because the save is per call, that holds inside a batch too: a
@@ -32,10 +42,12 @@
 //! carries the history it started with, so a resumed run is not compacted, and the next turn
 //! picks it up instead.
 
-use rig_agent::run::{ModelTurnOutcome, response::PromptResponse};
-use rig_core::completion::Message;
+use std::collections::HashSet;
 
-use crate::compact::{self, Trimmed};
+use rig_agent::run::{ModelTurnOutcome, response::PromptResponse};
+use rig_core::completion::{AssistantContent, CompletionRequest, Message, Usage};
+
+use crate::compact::{self, Summary, Trimmed};
 use crate::error::{Error, Result};
 use crate::host::ToolHost;
 use crate::model::{Delta, Model};
@@ -63,7 +75,9 @@ pub enum Stop {
 pub enum Status {
     /// The run finished.
     Done,
-    /// The run was left in flight, checkpointed, by [`Stop::AfterFirstToolBatch`].
+    /// The run was left in flight, checkpointed: stopped after a tool batch
+    /// by [`Stop`], or waiting on a call only its caller can answer (see the
+    /// module docs), whose open calls are in [`Outcome::pending`].
     Suspended,
 }
 
@@ -80,11 +94,38 @@ pub struct Outcome {
     pub tool_batches: usize,
     /// rig's final response, when the run finished.
     pub response: Option<PromptResponse>,
+    /// The calls still open when the drive stopped in flight, oldest first:
+    /// what a caller that reserved calls as its own is being asked to answer.
+    /// Empty when the drive finished or stopped with nothing outstanding.
+    pub pending: Vec<crate::tool::OpenCall>,
     /// What this drive's projection cost the conversation, when it trimmed anything.
     ///
     /// `None` when nothing was trimmed — including a resumed run, which keeps the history it
     /// started with and so cannot be compacted here.
     pub compaction: Option<Trimmed>,
+    /// The summary this drive recorded before it started, when soft trimming alone
+    /// was not enough to fit the window and a summary made the difference.
+    pub summary: Option<Summary>,
+    /// Why a needed summary was not recorded, when one was: the summarizer was
+    /// asked and failed, answered nothing, or the store refused the row. The
+    /// turn ran on the old context either way — a failed summary leaves what
+    /// stood intact — and the caller is told rather than left to guess.
+    pub summary_error: Option<String>,
+}
+
+/// What a manual compaction ([`Driver::compact`]) did.
+#[derive(Debug, Clone)]
+pub struct Compacted {
+    /// The summary recorded, or `None` when there was nothing to summarize:
+    /// everything already fits in the kept tail.
+    pub summary: Option<Summary>,
+    /// The estimate of the projected context before, in tokens.
+    pub before: u64,
+    /// The estimate after, in tokens: the same as `before` when nothing was
+    /// summarized.
+    pub after: u64,
+    /// What the summarization call reported, when one was made.
+    pub usage: Usage,
 }
 
 /// One fragment of a turn: which model call of this drive produced it, and what it was.
@@ -107,6 +148,9 @@ pub type Events<'a> = &'a (dyn Fn(Fragment) + Send + Sync);
 /// What arrived while the run worked, as the model is to read it; `None` when nothing did.
 pub type Steer<'a> = &'a (dyn Fn() -> Option<String> + Send + Sync);
 
+/// Whether a drive was cancelled from outside, read at every step boundary.
+pub type CancelCheck<'a> = &'a (dyn Fn() -> bool + Send + Sync);
+
 /// The loop, with the three things it reaches out to.
 pub struct Driver<'a> {
     /// Answers prepared requests.
@@ -120,6 +164,13 @@ pub struct Driver<'a> {
     pub events: Option<Events<'a>>,
     /// Where messages that arrived during the run come from, read at each tool batch.
     pub steer: Option<Steer<'a>>,
+    /// Names of calls only the caller answers: never executed here, they
+    /// suspend the drive (see the module docs). Empty in every drive that
+    /// answers its own calls as before.
+    pub external: &'a [String],
+    /// Who may cancel the drive from outside, asked at every step boundary
+    /// and before every tool call. `None` is never cancelled.
+    pub cancel: Option<CancelCheck<'a>>,
 }
 
 impl<'a> Driver<'a> {
@@ -131,6 +182,8 @@ impl<'a> Driver<'a> {
             store,
             events: None,
             steer: None,
+            external: &[],
+            cancel: None,
         }
     }
 
@@ -152,6 +205,182 @@ impl<'a> Driver<'a> {
         self
     }
 
+    /// The same driver, reserving the calls named `names` for its caller.
+    ///
+    /// A reserved call is never handed to the [`ToolHost`]: reaching one
+    /// without its result in hand stops the drive, checkpointed with the
+    /// call still open, and reports every call still open in
+    /// [`Outcome::pending`]. Resuming with [`Driver::drive_with_answers`]
+    /// answers them by call id in the run itself, so the batch settles and
+    /// the next model call reads the caller's results as any tool's.
+    pub fn with_external_tools(mut self, names: &'a [String]) -> Self {
+        self.external = names;
+        self
+    }
+
+    /// The same driver, cancellable from outside: `check` is asked at every
+    /// step boundary and before every tool call, and a cancelled drive
+    /// clears its checkpoint and ends the turn without its partial messages
+    /// rather than leaving a run for the next arrival to resume.
+    pub fn with_cancel(mut self, check: CancelCheck<'a>) -> Self {
+        self.cancel = Some(check);
+        self
+    }
+
+    /// Clear the run in flight for `conversation`, if one is checkpointed,
+    /// without driving it: answers whether there was one. The cancelled
+    /// turn's partial messages are not appended — the transcript stands as
+    /// it was before the turn, exactly as a drive cancelled at a boundary
+    /// leaves it. This is for a run nobody is driving right now (one left
+    /// waiting on its caller, or by a process that stopped); a drive that
+    /// is running is cancelled through [`Driver::with_cancel`].
+    pub async fn cancel_run(&self, conversation: &str) -> Result<bool> {
+        let stored = self.store.load(conversation).await?;
+        if stored.run.is_none() {
+            return Ok(false);
+        }
+        self.store
+            .save(conversation, TurnState::finished(&stored.messages))
+            .await?;
+        Ok(true)
+    }
+
+    /// Compact `conversation` now: summarize the span before the kept tail and
+    /// record it, so the next drive reads summary + recent entries.
+    ///
+    /// The manual trigger beside the automatic one in [`Driver::drive`]: it
+    /// runs whether or not the context currently fits, because the caller asked
+    /// — but it still summarizes nothing when everything already fits in the
+    /// kept tail. A conversation with a run in flight is refused: compaction
+    /// happens between turns, never across one. The transcript is not written
+    /// here at all, so nothing is lost or reordered however the call ends: a
+    /// failed summary is an error and the old context stands untouched.
+    pub async fn compact(
+        &self,
+        conversation: &str,
+        budget: &compact::ContextBudget,
+    ) -> Result<Compacted> {
+        let stored = self.store.load(conversation).await?;
+        if stored.run.is_some() {
+            return Err(Error::Unsupported {
+                what: "compacting a conversation while its turn is in flight",
+            });
+        }
+        let before = compact::estimate(&compact::projected(
+            &stored.messages,
+            stored.summary.as_ref(),
+        ));
+        match self
+            .summarize_new(&stored.messages, stored.summary.as_ref(), budget)
+            .await?
+        {
+            None => Ok(Compacted {
+                summary: None,
+                before,
+                after: before,
+                usage: Usage::default(),
+            }),
+            Some((summary, usage)) => {
+                let after = summary.after;
+                self.store.record_summary(conversation, &summary).await?;
+                Ok(Compacted {
+                    summary: Some(summary),
+                    before,
+                    after,
+                    usage,
+                })
+            }
+        }
+    }
+
+    /// The summary the next span of `messages` needs, and what asking cost:
+    /// `Ok(None)` when there is nothing to summarize, `Err` when the model
+    /// was asked and failed — the distinction a caller reports differently.
+    async fn summarize_new(
+        &self,
+        messages: &[Message],
+        previous: Option<&Summary>,
+        budget: &compact::ContextBudget,
+    ) -> Result<Option<(Summary, Usage)>> {
+        let Some(plan) = compact::plan(messages, previous, budget.keep_recent_tokens) else {
+            return Ok(None);
+        };
+        let before = compact::estimate(&compact::projected(messages, previous));
+        let (text, usage) = self
+            .summarize_span(&messages[plan.from..plan.through], previous, budget)
+            .await?;
+        let mut summary = Summary {
+            text,
+            from: plan.from,
+            through: plan.through,
+            before,
+            after: 0,
+        };
+        summary.after =
+            compact::estimate(&compact::projected(messages, Some(&summary)));
+        Ok(Some((summary, usage)))
+    }
+
+    /// One summarization call over `span`: the span serialized as a transcript,
+    /// fitted to the window by dropping its oldest lines (saying so in the
+    /// request, as pots tells the reader of the summary), answered in the
+    /// shape [`compact::SUMMARY_SHAPE`] asks for. An empty answer is a
+    /// failure, not a summary: folding a span into nothing would lose it
+    /// silently.
+    async fn summarize_span(
+        &self,
+        span: &[Message],
+        previous: Option<&Summary>,
+        budget: &compact::ContextBudget,
+    ) -> Result<(String, Usage)> {
+        let head = previous.map(|earlier| format!("[Earlier summary]: {}", earlier.text));
+        let mut lines = compact::serialize(span);
+        let asked = |lines: &[String], dropped: usize| {
+            let note = if dropped == 0 {
+                String::new()
+            } else {
+                format!(
+                    "_Note: the oldest {dropped} lines of this conversation did not fit \
+                     the context window of the model summarizing it and were left out \
+                     of its input, so this summary may be missing earlier history._\n\n"
+                )
+            };
+            let mut body = String::new();
+            if let Some(head) = &head {
+                body.push_str(head);
+                body.push('\n');
+            }
+            body.push_str(&lines.join("\n"));
+            format!(
+                "<conversation>\n{note}{body}\n</conversation>\n\n{}",
+                compact::SUMMARY_SHAPE
+            )
+        };
+        let mut dropped = 0;
+        while lines.len() > 1 && (asked(&lines, dropped).len() as u64) / 4 > budget.limit() {
+            lines.remove(0);
+            dropped += 1;
+        }
+        let request = CompletionRequest::new(asked(&lines, dropped))
+            .preamble(compact::SUMMARY_SYSTEM);
+        let reply = self.model.complete(request).await?;
+        let text: String = reply
+            .content
+            .iter()
+            .filter_map(|content| match content {
+                AssistantContent::Text(text) => Some(text.text.as_str()),
+                _ => None,
+            })
+            .collect();
+        let text = text.trim().to_string();
+        if text.is_empty() {
+            return Err(Error::Model(
+                "the summarizer answered with no text, so nothing was compacted".to_string(),
+            ));
+        }
+        Ok((text, reply.usage))
+    }
+
     /// Drive `conversation` to `stop`, resuming the run the store holds for it.
     ///
     /// `prompt` is used only when the store has no run in flight: a resumed run carries
@@ -163,18 +392,83 @@ impl<'a> Driver<'a> {
         prompt: impl Into<Message>,
         stop: Stop,
     ) -> Result<Outcome> {
+        self.drive_with_answers(conversation, config, prompt, stop, &[])
+            .await
+    }
+
+    /// [`Driver::drive`] with answers for calls a suspended run is waiting
+    /// on: `(call id, result text)` pairs, as the caller who reserved those
+    /// calls ([`Driver::with_external_tools`]) ran them.
+    ///
+    /// An answer is applied to its call in the run itself, at the batch
+    /// boundary and checkpointed per call like any executed call's result,
+    /// so a crash after it lands never asks for it twice. Answers for calls
+    /// no run is waiting on are refused by name rather than dropped: the
+    /// drive that resumes has somewhere to put them or it has not, and
+    /// silently reading them as chat would lose the result the model is
+    /// owed.
+    pub async fn drive_with_answers(
+        &self,
+        conversation: &str,
+        config: &RunConfig,
+        prompt: impl Into<Message>,
+        stop: Stop,
+        answers: &[(String, String)],
+    ) -> Result<Outcome> {
         let stored = self.store.load(conversation).await?;
+        if stored.run.is_none() && !answers.is_empty() {
+            let ids: Vec<&str> = answers.iter().map(|(id, _)| id.as_str()).collect();
+            return Err(Error::Tool(format!(
+                "tool results arrived for {} but no run is waiting for them",
+                ids.join(", ")
+            )));
+        }
+        let mut answered_ids: HashSet<String> = HashSet::new();
         // The transcript, whole: what the store keeps and what this turn is appended to.
         let history = stored.messages;
-        let (resumed, mut run, compaction) = match stored.run {
-            Some(checkpoint) => (true, checkpoint.into_unsettled(), None),
+        let (resumed, mut run, compaction, summary, summary_error) = match stored.run {
+            Some(checkpoint) => (true, checkpoint.into_unsettled(), None, None, None),
             None => {
-                // What the model reads: the same conversation, shaped to fit the window. The
+                // What the model reads: the same conversation, shaped to fit the window —
+                // a summary in force first, then soft trimming of what it kept. The
                 // history kept beside it is the transcript, untrimmed.
-                let mut projected = history.clone();
-                let compaction = config
+                let summary = stored.summary.clone();
+                let mut projected = compact::projected(&history, summary.as_ref());
+                let mut trimmed = config
                     .budget
                     .map(|budget| compact::soft(&mut projected, &budget));
+                // Soft trimming was not enough: ask the model to turn the page.
+                // Once per drive, before the run starts — never mid-turn, where
+                // the history in flight is rig's. A failure leaves the old
+                // context standing and the turn runs on it, told why. The
+                // decision is taken first, on a copied budget, so the arm may
+                // assign `trimmed` (a match scrutinee borrowing it would forbid
+                // the assignment; a pattern binding of the same name would
+                // shadow it).
+                let budget = config.budget;
+                let needs_summary = matches!(
+                    (budget, &trimmed),
+                    (Some(budget), Some(current)) if current.after > budget.limit()
+                );
+                let (recorded, failed) = if needs_summary {
+                    let budget = budget.expect("checked by needs_summary");
+                    match self.summarize_new(&history, summary.as_ref(), &budget).await {
+                        Ok(Some((new, _usage))) => {
+                            match self.store.record_summary(conversation, &new).await {
+                                Ok(()) => {
+                                    projected = compact::projected(&history, Some(&new));
+                                    trimmed = Some(compact::soft(&mut projected, &budget));
+                                    (Some(new), None)
+                                }
+                                Err(error) => (None, Some(error.to_string())),
+                            }
+                        }
+                        Ok(None) => (None, None),
+                        Err(error) => (None, Some(error.to_string())),
+                    }
+                } else {
+                    (None, None)
+                };
                 let settled = Run::start(prompt).with_history(projected);
                 let checkpoint = settled.checkpoint();
                 // The boundary before the first model call: a run exists, nothing has been
@@ -185,7 +479,9 @@ impl<'a> Driver<'a> {
                 (
                     false,
                     checkpoint.into_unsettled(),
-                    compaction.filter(Trimmed::any),
+                    trimmed.filter(Trimmed::any),
+                    recorded,
+                    failed,
                 )
             }
         };
@@ -193,6 +489,13 @@ impl<'a> Driver<'a> {
         let mut model_calls = 0;
         let mut tool_batches = 0;
         loop {
+            if self.cancel.is_some_and(|check| check()) {
+                let error = run.cancel("cancelled by the client");
+                self.store
+                    .save(conversation, TurnState::finished(&history))
+                    .await?;
+                return Err(error);
+            }
             match run.step(config)? {
                 Step::Model { turn: _, request } => {
                     model_calls += 1;
@@ -222,9 +525,53 @@ impl<'a> Driver<'a> {
                     tool_batches += 1;
                     let calls = batch.open();
                     let total = calls.len();
-                    for (position, call) in calls.into_iter().enumerate() {
+                    for (position, call) in calls.iter().enumerate() {
+                        if self.cancel.is_some_and(|check| check()) {
+                            let error = run.cancel("cancelled by the client");
+                            self.store
+                                .save(conversation, TurnState::finished(&history))
+                                .await?;
+                            return Err(error);
+                        }
                         if call.malformed {
                             batch.skip_malformed(call.index)?;
+                        } else if self.external.contains(&call.name) {
+                            // A call only the caller can answer: with its result in
+                            // hand, answer it in the run like any executed call;
+                            // without it, stop here — checkpointed with this call
+                            // still open — and hand the open calls back. The next
+                            // drive answers them by id and settles the batch, so no
+                            // call runs twice and none is answered by the wrong
+                            // hands.
+                            match answers
+                                .iter()
+                                .find(|(id, _)| call.id.as_deref() == Some(id.as_str()))
+                            {
+                                Some((id, output)) => {
+                                    answered_ids.insert(id.clone());
+                                    batch.answer_text(call.index, output.clone())?;
+                                }
+                                None => {
+                                    let checkpoint = run.checkpoint();
+                                    self.store
+                                        .save(
+                                            conversation,
+                                            TurnState::in_flight(&checkpoint, &history),
+                                        )
+                                        .await?;
+                                    return Ok(Outcome {
+                                        resumed,
+                                        status: Status::Suspended,
+                                        model_calls,
+                                        tool_batches,
+                                        response: None,
+                                        pending: calls[position..].to_vec(),
+                                        compaction,
+                                        summary,
+                                        summary_error,
+                                    });
+                                }
+                            }
                         } else {
                             // A tool that fails is a fact the model should see, not a dead
                             // run: the failure becomes the call's result.
@@ -269,7 +616,10 @@ impl<'a> Driver<'a> {
                                 model_calls,
                                 tool_batches,
                                 response: None,
+                                pending: calls[position + 1..].to_vec(),
                                 compaction,
+                                summary,
+                                summary_error,
                             });
                         }
                     }
@@ -280,6 +630,20 @@ impl<'a> Driver<'a> {
                     self.store
                         .save(conversation, TurnState::in_flight(&checkpoint, &history))
                         .await?;
+                    if tool_batches == 1
+                        && answers.iter().any(|(id, _)| !answered_ids.contains(id))
+                    {
+                        let waiting: Vec<&str> = answers
+                            .iter()
+                            .filter(|(id, _)| !answered_ids.contains(id))
+                            .map(|(id, _)| id.as_str())
+                            .collect();
+                        return Err(Error::Tool(format!(
+                            "tool results arrived for calls this run did not ask \
+                             about: {}",
+                            waiting.join(", ")
+                        )));
+                    }
                     if stop == Stop::AfterFirstToolBatch && tool_batches == 1 {
                         return Ok(Outcome {
                             resumed,
@@ -287,12 +651,21 @@ impl<'a> Driver<'a> {
                             model_calls,
                             tool_batches,
                             response: None,
+                            pending: Vec::new(),
                             compaction,
+                            summary,
+                            summary_error,
                         });
                     }
                     run = checkpoint.into_unsettled();
                 }
                 Step::Done(response) => {
+                    if answers.iter().any(|(id, _)| !answered_ids.contains(id)) {
+                        return Err(Error::Tool(
+                            "tool results arrived for calls this run did not ask about"
+                                .to_string(),
+                        ));
+                    }
                     // The end of a turn, in one save: the run in flight is cleared and the
                     // turn is appended, because either alone is a bug — a cleared run with
                     // no messages loses the turn, and messages without a cleared run
@@ -308,7 +681,10 @@ impl<'a> Driver<'a> {
                         model_calls,
                         tool_batches,
                         response: Some(*response),
+                        pending: Vec::new(),
                         compaction,
+                        summary,
+                        summary_error,
                     });
                 }
             }

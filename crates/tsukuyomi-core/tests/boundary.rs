@@ -12,7 +12,7 @@ use rig_core::completion::CompletionRequest;
 use tsukuyomi_core::model::has_tool_result;
 use tsukuyomi_core::{
     Checkpoint, Driver, Error, FileRunStore, Model, ModelReply, Run, RunConfig, RunSpec, RunStore,
-    Step, Stop, ToolDef, ToolHost,
+    Status, Step, Stop, ToolDef, ToolHost,
 };
 
 const CONVERSATION: &str = "boundary";
@@ -165,5 +165,130 @@ async fn what_arrives_during_a_run_is_read_with_the_next_tool_result_and_kept() 
             .unwrap()
             .contains("arrived while you worked"),
         "the transcript keeps it"
+    );
+}
+
+/// Calls a tool only the caller answers, then answers once it is answered.
+struct CallsClient;
+
+#[async_trait]
+impl Model for CallsClient {
+    async fn complete(&self, request: CompletionRequest) -> tsukuyomi_core::Result<ModelReply> {
+        if has_tool_result(&request) {
+            return Ok(ModelReply::text("done"));
+        }
+        ModelReply::tool_calls(vec![(
+            "call-x",
+            "client__lookup",
+            serde_json::json!({ "q": "x" }),
+        )])
+    }
+}
+
+/// A host that refuses the client's calls: reaching `execute` with one is
+/// the bug these tests exist to catch, so it says so rather than running it.
+struct RefusesClient;
+
+#[async_trait]
+impl ToolHost for RefusesClient {
+    async fn definitions(&self) -> tsukuyomi_core::Result<Vec<ToolDef>> {
+        Ok(vec![ToolDef::new(
+            "client__lookup",
+            "looked up by the caller",
+            serde_json::json!({}),
+        )])
+    }
+
+    async fn execute(
+        &self,
+        name: &str,
+        _arguments: &serde_json::Value,
+    ) -> tsukuyomi_core::Result<serde_json::Value> {
+        assert!(
+            !name.starts_with("client__"),
+            "the client's call ran on the agent's host: {name}"
+        );
+        Ok(serde_json::json!({ "ok": true }))
+    }
+}
+
+#[tokio::test]
+async fn a_clients_tool_call_suspends_the_run_and_its_answer_resumes_it() {
+    let scratch = tempfile::tempdir().expect("a scratch directory");
+    let store = FileRunStore::new(scratch.path().join("store"));
+    let config = RunConfig::new(RunSpec::default())
+        .with_tools(&[ToolDef::new(
+            "client__lookup",
+            "looked up by the caller",
+            serde_json::json!({}),
+        )])
+        .expect("a tool list");
+    let external = vec!["client__lookup".to_string()];
+    let driver = Driver::new(&CallsClient, &RefusesClient, &store)
+        .with_external_tools(&external);
+
+    let first = driver
+        .drive(CONVERSATION, &config, "go", Stop::AtDone)
+        .await
+        .expect("the drive suspends on the client's call");
+    assert_eq!(first.status, Status::Suspended);
+    assert_eq!(first.pending.len(), 1, "the open call is handed back");
+    assert_eq!(first.pending[0].name, "client__lookup");
+    assert_eq!(
+        first.pending[0].id.as_deref(),
+        Some("call-x"),
+        "by the id the caller answers it with"
+    );
+    let waiting = store
+        .load(CONVERSATION)
+        .await
+        .expect("a read")
+        .run
+        .expect("the run is checkpointed, call still open");
+
+    let second = driver
+        .drive_with_answers(
+            CONVERSATION,
+            &config,
+            "go",
+            Stop::AtDone,
+            &[("call-x".to_string(), "the answer".to_string())],
+        )
+        .await
+        .expect("the answer resumes the run");
+    assert!(second.resumed, "the checkpointed run, not a new one");
+    assert_eq!(second.status, Status::Done);
+    assert_eq!(
+        second.response.expect("done").output(),
+        "done",
+        "the model read the caller's result and finished"
+    );
+    assert!(
+        store
+            .load(CONVERSATION)
+            .await
+            .expect("a read")
+            .run
+            .is_none(),
+        "no run is left in flight: {waiting:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_cancelled_drive_clears_its_checkpoint_and_ends_without_the_turn() {
+    let scratch = tempfile::tempdir().expect("a scratch directory");
+    let store = FileRunStore::new(scratch.path().join("store"));
+    let cancelled = std::sync::atomic::AtomicBool::new(true);
+    let check = || cancelled.load(std::sync::atomic::Ordering::SeqCst);
+    let outcome = Driver::new(&Echoes, &Say, &store)
+        .with_cancel(&check)
+        .drive(CONVERSATION, &config(), "go", Stop::AtDone)
+        .await;
+    assert!(outcome.is_err(), "a cancelled drive does not finish");
+    let stored = store.load(CONVERSATION).await.expect("a read");
+    assert!(stored.run.is_none(), "the checkpoint is cleared, not resumed");
+    assert!(
+        stored.messages.is_empty(),
+        "the partial turn is not appended to the transcript"
     );
 }

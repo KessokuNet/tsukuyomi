@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 use async_trait::async_trait;
 use rig_core::completion::Message;
 
+use crate::compact::Summary;
 use crate::error::{Error, Result};
 use crate::run::Checkpoint;
 
@@ -30,6 +31,10 @@ pub struct Stored {
     pub run: Option<Checkpoint>,
     /// The finished turns so far: what a new run is seeded with.
     pub messages: Vec<Message>,
+    /// The latest summary compaction in force, when one has been recorded:
+    /// the span it covers is still in `messages`, and stops being sent
+    /// (see [`crate::compact::projected`]).
+    pub summary: Option<Summary>,
 }
 
 /// The pair a save writes.
@@ -72,6 +77,21 @@ pub trait RunStore: Send + Sync {
     /// Write the run state and the conversation **as one act**: either both are kept or
     /// neither is, whatever fails in between.
     async fn save(&self, conversation: &str, state: TurnState<'_>) -> Result<()>;
+
+    /// Record a summary compaction for `conversation`, durably and on its own:
+    /// the transcript is not written here at all, so recording one cannot
+    /// lose or reorder an entry, and a summary whose span was already
+    /// superseded is refused rather than recorded over a newer one.
+    ///
+    /// The default refuses: a store that keeps no summaries says so, and the
+    /// caller falls back to the unsummarized context with the refusal
+    /// reported, never to a silently dropped compaction.
+    async fn record_summary(&self, conversation: &str, summary: &Summary) -> Result<()> {
+        let _ = (conversation, summary);
+        Err(Error::Store(
+            "this store does not keep conversation summaries".to_string(),
+        ))
+    }
 }
 
 /// A [`RunStore`] of files: `<root>/<conversation>.json`, holding both of the pair.
@@ -113,49 +133,86 @@ struct FileContents {
     run: Option<String>,
     #[serde(default)]
     messages: Vec<Message>,
+    /// The summary in force, when one was recorded. Files written before
+    /// summaries existed have none, and read back as none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    summary: Option<Summary>,
+}
+
+impl FileRunStore {
+    /// What one conversation's file holds, read whole.
+    fn read(&self, conversation: &str) -> Result<FileContents> {
+        let path = self.path(conversation);
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(FileContents::default());
+            }
+            Err(error) => return Err(Error::Store(format!("{}: {error}", path.display()))),
+        };
+        serde_json::from_str(&text).map_err(|error| {
+            Error::Store(format!(
+                "{} is not a stored conversation: {error}",
+                path.display()
+            ))
+        })
+    }
+
+    /// Write `contents` for `conversation`, atomically: beside, then renamed over,
+    /// so a crash leaves the previous file intact rather than half of a new one.
+    fn write(&self, conversation: &str, contents: &FileContents) -> Result<()> {
+        let path = self.path(conversation);
+        std::fs::create_dir_all(&self.root)?;
+        let temporary = path.with_extension("json.new");
+        std::fs::write(&temporary, serde_json::to_vec_pretty(contents)?)?;
+        std::fs::rename(&temporary, &path)?;
+        Ok(())
+    }
 }
 
 #[async_trait]
 impl RunStore for FileRunStore {
     async fn load(&self, conversation: &str) -> Result<Stored> {
-        let path = self.path(conversation);
-        let text = match std::fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Stored::default());
-            }
-            Err(error) => return Err(Error::Store(format!("{}: {error}", path.display()))),
-        };
-        let contents: FileContents = serde_json::from_str(&text).map_err(|error| {
-            Error::Store(format!(
-                "{} is not a stored conversation: {error}",
-                path.display()
-            ))
-        })?;
+        let contents = self.read(conversation)?;
         Ok(Stored {
             run: match contents.run {
                 Some(json) => Some(Checkpoint::from_json(&json)?),
                 None => None,
             },
             messages: contents.messages,
+            summary: contents.summary,
         })
     }
 
     async fn save(&self, conversation: &str, state: TurnState<'_>) -> Result<()> {
-        let path = self.path(conversation);
+        // The pair is rewritten whole, but a summary is not part of a turn's save:
+        // what is stored stands unless a compaction recorded a newer one, so a
+        // save never quietly un-records a summary it did not know about.
+        let summary = self.read(conversation)?.summary;
         let contents = FileContents {
             run: match state.run {
                 Some(checkpoint) => Some(checkpoint.to_json()?),
                 None => None,
             },
             messages: state.messages.to_vec(),
+            summary,
         };
-        std::fs::create_dir_all(&self.root)?;
-        // Write beside, then rename over: the old file is replaced in one step.
-        let temporary = path.with_extension("json.new");
-        std::fs::write(&temporary, serde_json::to_vec_pretty(&contents)?)?;
-        std::fs::rename(&temporary, &path)?;
-        Ok(())
+        self.write(conversation, &contents)
+    }
+
+    async fn record_summary(&self, conversation: &str, summary: &Summary) -> Result<()> {
+        let mut contents = self.read(conversation)?;
+        if let Some(kept) = &contents.summary
+            && summary.from < kept.through
+        {
+            return Err(Error::Store(format!(
+                "conversation `{conversation}` already has a summary through {}, so a \
+                 summary starting at {} would rewrite it; refused",
+                kept.through, summary.from
+            )));
+        }
+        contents.summary = Some(summary.clone());
+        self.write(conversation, &contents)
     }
 }
 

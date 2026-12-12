@@ -14,6 +14,7 @@ use rig_core::completion::message::{
     AssistantContent, Text, ToolCall, ToolFunction, ToolResult, ToolResultContent, UserContent,
 };
 use rig_core::message::{AssistantMessage, CallId, ToolName};
+use tsukuyomi_core::compact::{SUMMARY_HEAD, Summary};
 use tsukuyomi_core::{
     ContextBudget, Driver, FileRunStore, Model, ModelReply, RunConfig, RunSpec, RunStore, Stop,
     ToolDef, ToolHost, TurnState,
@@ -43,6 +44,99 @@ impl Model for Remembers {
             .collect();
         Ok(ModelReply::text("answered"))
     }
+}
+
+/// A model that answers a summarization request with [`SUMMARY_TEXT`] (or fails
+/// it, when `fail_summary`), and any other request with a plain answer,
+/// keeping what each turn was handed so the test can read the projection.
+struct Summarizing {
+    fail_summary: bool,
+    summarized: Mutex<usize>,
+    asked: Mutex<Vec<String>>,
+}
+
+const SUMMARY_TEXT: &str = "SUMMARY: the goal was x, done is y";
+
+impl Summarizing {
+    fn new(fail_summary: bool) -> Self {
+        Self {
+            fail_summary,
+            summarized: Mutex::new(0),
+            asked: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Every non-summary request's history, flattened to its JSON text.
+    fn asked_texts(&self) -> Vec<String> {
+        self.asked.lock().expect("a lock").clone()
+    }
+}
+
+#[async_trait]
+impl Model for Summarizing {
+    async fn complete(&self, request: CompletionRequest) -> tsukuyomi_core::Result<ModelReply> {
+        // rig's `preamble(..)` builder puts the system text first in the
+        // history; there is no preamble field to read back.
+        let preamble = request
+            .chat_history
+            .first()
+            .map(|message| serde_json::to_string(&**message).unwrap_or_default())
+            .unwrap_or_default();
+        if preamble.contains("context summarization") {
+            *self.summarized.lock().expect("a lock") += 1;
+            if self.fail_summary {
+                return Err(tsukuyomi_core::Error::Model("the summarizer is down".to_string()));
+            }
+            let body: String = request
+                .chat_history
+                .iter()
+                .map(|message| serde_json::to_string(&**message).unwrap_or_default())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(body.contains("[User]:"), "serialized as a transcript: {body:.200}");
+            return Ok(ModelReply::text(SUMMARY_TEXT));
+        }
+        self.asked.lock().expect("a lock").push(
+            request
+                .chat_history
+                .iter()
+                .map(|message| serde_json::to_string(&**message).unwrap_or_default())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+        Ok(ModelReply::text("answered"))
+    }
+}
+
+/// A long plain-text conversation: soft trimming has no tool results to take,
+/// so only a summary can make it fit. The first message carries
+/// `EARLYMARKER`, the last user message `RECENTMARKER`.
+fn long_transcript() -> Vec<Message> {
+    let mut messages = Vec::new();
+    for index in 0..10 {
+        let marker = if index == 0 {
+            "EARLYMARKER "
+        } else if index == 9 {
+            "RECENTMARKER "
+        } else {
+            ""
+        };
+        messages.push(Message::user(format!(
+            "{marker}question {index} {}",
+            "u".repeat(1_500)
+        )));
+        messages.push(Message::Assistant(AssistantMessage::new(vec![
+            AssistantContent::Text(Text::new(format!("answer {index} {}", "a".repeat(1_500)))),
+        ])));
+    }
+    messages
+}
+
+/// A window the long transcript cannot fit, keeping a small tail verbatim.
+fn tight() -> ContextBudget {
+    ContextBudget::new(4_000)
+        .with_reserve(0)
+        .with_keep_recent_tokens(800)
 }
 
 /// No tools: what a turn with nothing to call has.
@@ -203,4 +297,150 @@ async fn a_profile_with_no_window_sends_the_conversation_as_it_is() {
         payloads(&model.seen.lock().expect("a lock")).len(),
         EXCHANGES
     );
+}
+
+#[tokio::test]
+async fn when_soft_trimming_is_not_enough_the_turn_summarizes_and_continues() {
+    let scratch = tempfile::tempdir().expect("a scratch directory");
+    let store = FileRunStore::new(scratch.path().join("store"));
+    let whole = long_transcript();
+    store
+        .save(CONVERSATION, TurnState::finished(&whole))
+        .await
+        .expect("the conversation is stored");
+
+    let model = Summarizing::new(false);
+    let config = RunConfig::new(RunSpec::default()).with_budget(tight());
+    let outcome = Driver::new(&model, &NoTools, &store)
+        .drive(CONVERSATION, &config, "and now?", Stop::AtDone)
+        .await
+        .expect("the turn");
+
+    let summary = outcome.summary.clone().expect("a summary was recorded");
+    assert!(summary.text.contains("SUMMARY:"), "{}", summary.text);
+    assert_eq!(summary.from, 0);
+    assert!(summary.after < summary.before, "{summary:?}");
+    assert!(outcome.summary_error.is_none());
+    assert_eq!(*model.summarized.lock().expect("a lock"), 1, "one summary call");
+
+    // The turn itself was handed summary + recent entries, never the early span.
+    let asked = model.asked_texts();
+    assert_eq!(asked.len(), 1);
+    assert!(asked[0].contains(SUMMARY_HEAD), "{}…", &asked[0][..200.min(asked[0].len())]);
+    assert!(asked[0].contains(SUMMARY_TEXT));
+    assert!(asked[0].contains("RECENTMARKER"), "the recent tail stayed verbatim");
+    assert!(!asked[0].contains("EARLYMARKER"), "the summarized span stopped being sent");
+
+    // The transcript is whole: every seeded message, unchanged, plus the turn.
+    let stored = store.load(CONVERSATION).await.expect("a read");
+    assert_eq!(stored.summary, Some(summary));
+    assert_eq!(&stored.messages[..whole.len()], &whole[..], "nothing lost or reordered");
+}
+
+#[tokio::test]
+async fn a_failed_summary_leaves_the_old_context_intact_and_the_turn_runs() {
+    let scratch = tempfile::tempdir().expect("a scratch directory");
+    let store = FileRunStore::new(scratch.path().join("store"));
+    let whole = long_transcript();
+    store
+        .save(CONVERSATION, TurnState::finished(&whole))
+        .await
+        .expect("the conversation is stored");
+
+    let model = Summarizing::new(true);
+    let config = RunConfig::new(RunSpec::default()).with_budget(tight());
+    let outcome = Driver::new(&model, &NoTools, &store)
+        .drive(CONVERSATION, &config, "and now?", Stop::AtDone)
+        .await
+        .expect("the turn still runs");
+
+    assert!(outcome.summary.is_none());
+    let error = outcome.summary_error.expect("the failure is reported");
+    assert!(error.contains("down"), "{error}");
+    // What the turn read is the old context — the early span included.
+    let asked = model.asked_texts();
+    assert!(asked[0].contains("EARLYMARKER"), "the old context stood");
+    assert!(!asked[0].contains(SUMMARY_HEAD));
+    let stored = store.load(CONVERSATION).await.expect("a read");
+    assert!(stored.summary.is_none(), "nothing was recorded");
+    assert_eq!(&stored.messages[..whole.len()], &whole[..]);
+}
+
+#[tokio::test]
+async fn a_manual_compaction_records_a_summary_a_fresh_handle_resumes_from() {
+    let scratch = tempfile::tempdir().expect("a scratch directory");
+    let root = scratch.path().join("store");
+    let whole = long_transcript();
+    FileRunStore::new(&root)
+        .save(CONVERSATION, TurnState::finished(&whole))
+        .await
+        .expect("the conversation is stored");
+
+    let model = Summarizing::new(false);
+    let store = FileRunStore::new(&root);
+    let driver = Driver::new(&model, &NoTools, &store);
+    let compacted = driver
+        .compact(CONVERSATION, &tight())
+        .await
+        .expect("the compaction");
+    let summary = compacted.summary.clone().expect("something was summarized");
+    assert!(compacted.after < compacted.before);
+    assert_eq!(compacted.after, summary.after);
+
+    // A fresh store handle over the same root resumes from the summary, and
+    // the next span starts where this one stopped when it is compacted again.
+    let fresh = FileRunStore::new(&root);
+    let stored = fresh.load(CONVERSATION).await.expect("a read");
+    assert_eq!(stored.summary, Some(summary));
+    assert_eq!(stored.messages, whole, "the transcript never moved");
+
+    // Nothing left beyond the kept tail: a second manual compaction folds the
+    // span since the first summary — and with this tail there is none.
+    let again = Driver::new(&model, &NoTools, &fresh)
+        .compact(CONVERSATION, &tight())
+        .await
+        .expect("the second compaction");
+    assert!(again.summary.is_none(), "{again:?}");
+    assert_eq!(again.before, again.after);
+}
+
+#[tokio::test]
+async fn a_second_compaction_starts_at_the_first_ones_through() {
+    let scratch = tempfile::tempdir().expect("a scratch directory");
+    let store = FileRunStore::new(scratch.path().join("store"));
+    let whole = long_transcript();
+    store
+        .save(CONVERSATION, TurnState::finished(&whole))
+        .await
+        .expect("the conversation is stored");
+    let model = Summarizing::new(false);
+    let driver = Driver::new(&model, &NoTools, &store);
+    let first = driver
+        .compact(CONVERSATION, &tight())
+        .await
+        .expect("the first")
+        .summary
+        .expect("a summary");
+    // Grow the conversation well past the kept tail again.
+    let mut grown = whole.clone();
+    for index in 0..6 {
+        grown.push(Message::user(format!("more {index} {}", "m".repeat(1_500))));
+        grown.push(Message::Assistant(AssistantMessage::new(vec![
+            AssistantContent::Text(Text::new(format!("more {index} {}", "b".repeat(1_500)))),
+        ])));
+    }
+    store
+        .save(CONVERSATION, TurnState::finished(&grown))
+        .await
+        .expect("the grown conversation is stored by appending");
+    let second = driver
+        .compact(CONVERSATION, &tight())
+        .await
+        .expect("the second")
+        .summary
+        .expect("a second summary");
+    assert_eq!(second.from, first.through, "the span starts at the previous through");
+    assert!(second.through > first.through);
+    let kept: Summary = store.load(CONVERSATION).await.expect("a read").summary.expect("a summary");
+    assert_eq!(kept, second, "the newest summary is the one in force");
 }

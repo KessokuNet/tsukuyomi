@@ -327,12 +327,14 @@ impl ToolBatch {
                 Some(match call {
                     PendingToolCall::Execute(call) => OpenCall {
                         index,
+                        id: Some(call.id().to_string()),
                         name: call.name().to_string(),
                         arguments: call.arguments(),
                         malformed: false,
                     },
                     PendingToolCall::Malformed(call) => OpenCall {
                         index,
+                        id: Some(call.id().to_string()),
                         name: call.name().to_string(),
                         arguments: serde_json::Value::Null,
                         malformed: true,
@@ -341,6 +343,7 @@ impl ToolBatch {
                     // variant, and this driver must not mistake it for a call it may run.
                     other => OpenCall {
                         index,
+                        id: None,
                         name: format!("{other:?}"),
                         arguments: serde_json::Value::Null,
                         malformed: true,

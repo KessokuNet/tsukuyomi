@@ -56,6 +56,12 @@ impl ToolDef {
 pub struct OpenCall {
     /// The call's position in its batch; answers name it.
     pub index: usize,
+    /// The provider's call id for this call, when the pending call carries
+    /// one. A caller answering from outside the loop (a client's tool
+    /// result) knows its calls by this id and by nothing else: batch
+    /// positions are the loop's own bookkeeping and change when a batch is
+    /// re-issued after a restart, ids do not.
+    pub id: Option<String>,
     /// The tool the model called.
     pub name: String,
     /// The arguments, a JSON object when `malformed` is false.

@@ -14,7 +14,9 @@
 //! trimmed result keeps its call id and its name, and loses only what it said.
 
 use rig_core::completion::Message;
-use rig_core::completion::message::{Text, ToolResult, ToolResultContent, UserContent};
+use rig_core::completion::message::{
+    AssistantContent, Text, ToolResult, ToolResultContent, UserContent,
+};
 
 /// Tokens left free below the window for the answer alone, when nothing is known about what
 /// else a request carries beside the conversation.
@@ -28,6 +30,37 @@ pub const DEFAULT_RESERVE: u64 = 16_384;
 /// The newest results are the ones the turn in flight is working from. Anthropic's
 /// `clear_tool_uses` keeps three by default, and this is the same three.
 pub const DEFAULT_KEEP_RECENT: usize = 3;
+
+/// How much recent conversation a summary leaves verbatim, in estimated tokens.
+///
+/// Pi keeps 20000 by default. The kept tail is what the next turns are mostly working
+/// from, so it stays whole; everything before the cut is what the summary replaces.
+pub const DEFAULT_KEEP_RECENT_TOKENS: u64 = 20_000;
+
+/// Characters of one tool result the summarizer is shown, beyond which it reads the
+/// length instead of the bytes: the result already happened, and the summary needs
+/// what it established, not its payload.
+const SUMMARIZED_RESULT_CHARS: usize = 2_000;
+
+/// The preamble of a summarization request, as the model is asked to answer it.
+///
+/// The shape is Pi's: a handoff the next agent can act on without re-asking, not a
+/// synopsis. Stated, not step-by-step: the model knows how to summarize.
+pub const SUMMARY_SYSTEM: &str = "\
+    You are a context summarization assistant. You will be given the conversation so far, \
+    serialized as plain text, and possibly an earlier summary of the part before it. Write \
+    a summary that lets another agent continue this conversation without re-asking the \
+    person anything.";
+
+/// The sections a summary is written in, asked for after the conversation itself.
+pub const SUMMARY_SHAPE: &str = "\
+    Write the summary in these sections: Goal; Constraints & Preferences; Progress \
+    (done, in progress, blocked); Key Decisions, with their reasons; Next Steps; \
+    Critical Context. Be concrete: names, files, values and decisions, with their \
+    reasons. Fold any earlier summary into this one rather than repeating it.";
+
+/// The head of the message a summary rides into the context as.
+pub const SUMMARY_HEAD: &str = "[Summary of the conversation so far]";
 
 /// Bytes of payload per token, which is the estimate used when nothing better is on hand.
 ///
@@ -44,6 +77,9 @@ pub struct ContextBudget {
     pub reserve: u64,
     /// How many of the newest tool results are never trimmed (see [`DEFAULT_KEEP_RECENT`]).
     pub keep_recent: usize,
+    /// How much recent conversation a summary compaction leaves verbatim, in estimated
+    /// tokens (see [`DEFAULT_KEEP_RECENT_TOKENS`]).
+    pub keep_recent_tokens: u64,
 }
 
 impl ContextBudget {
@@ -53,6 +89,7 @@ impl ContextBudget {
             window,
             reserve: DEFAULT_RESERVE,
             keep_recent: DEFAULT_KEEP_RECENT,
+            keep_recent_tokens: DEFAULT_KEEP_RECENT_TOKENS,
         }
     }
 
@@ -70,6 +107,13 @@ impl ContextBudget {
     /// measured, and a small window is spent before the first word of history is read.
     /// The prefix is an estimate, in the same bytes÷4 currency as [`estimate`];
     /// over-counting trims a little early, which is the safe direction.
+    /// The same budget, keeping about `tokens` of recent conversation verbatim when a
+    /// summary replaces the span before it.
+    pub const fn with_keep_recent_tokens(mut self, tokens: u64) -> Self {
+        self.keep_recent_tokens = tokens;
+        self
+    }
+
     pub const fn with_prefix(mut self, prefix: u64) -> Self {
         self.reserve = self.reserve.saturating_add(prefix);
         self
@@ -151,6 +195,196 @@ pub fn soft(messages: &mut [Message], budget: &ContextBudget) -> Trimmed {
         after: tokens(remaining),
         results: trimmed,
     }
+}
+
+/// One summary compaction: the span of the conversation it replaced, replaced by
+/// one written message.
+///
+/// The transcript is untouched: `from`..`through` still stand in it, in order, and
+/// only the projection changes ([`projected`]). A second summary starts where the
+/// first left off (`from` is the first summary's `through`), so the messages that
+/// survived the first pass are summarized again by the second rather than silently
+/// dropped between the two runs.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Summary {
+    /// The summary text, as the model wrote it.
+    pub text: String,
+    /// The first message index the summarized span covers: where the previous
+    /// summary stopped, or 0 for the first.
+    pub from: usize,
+    /// The first message index still sent verbatim: the span is `from..through`.
+    pub through: usize,
+    /// The estimate of the projected context before this summary, in tokens.
+    pub before: u64,
+    /// The estimate after it (summary plus the kept tail, before any soft pass),
+    /// in tokens.
+    pub after: u64,
+}
+
+/// Where a summary would cut `messages`, keeping about `keep_recent_tokens` of the
+/// tail verbatim.
+///
+/// `None` when there is nothing to summarize: the span since the previous summary
+/// is empty, or everything of it fits in the kept tail. A cut never lands on a
+/// message holding a tool result: a result has to stay with the call that asked
+/// for it, so the cut waits for the next message that can stand at the head of
+/// what is kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Plan {
+    /// The first index the summarized span covers (the previous `through`, or 0).
+    pub from: usize,
+    /// The first index kept verbatim.
+    pub through: usize,
+}
+
+/// Plan a summary over `messages`, given the summary already in force.
+pub fn plan(messages: &[Message], previous: Option<&Summary>, keep_tokens: u64) -> Option<Plan> {
+    let from = previous.map_or(0, |summary| summary.through.min(messages.len()));
+    if from + 1 >= messages.len() {
+        return None;
+    }
+    // The token estimate of every tail starting at i, smallest first: computed
+    // backwards once, because the cut is a search over tails.
+    let mut valid: Vec<usize> = (from + 1..messages.len())
+        .filter(|&index| is_cut(messages, index))
+        .collect();
+    if valid.is_empty() {
+        return None;
+    }
+    let mut tail = vec![0u64; messages.len() + 1];
+    for index in (0..messages.len()).rev() {
+        tail[index] = tail[index + 1] + tokens(bytes_of(&messages[index]));
+    }
+    // Everything from `from` already fits the kept tail: nothing to summarize.
+    if tail[from] <= keep_tokens {
+        return None;
+    }
+    // The earliest cut whose kept tail fits the keep budget summarizes the most
+    // while still keeping about `keep_tokens` verbatim. When not even the last
+    // cut's tail fits — one kept message can be bigger than the budget — the
+    // latest cut keeps the least, which is the most a summary can free.
+    let through = valid
+        .iter()
+        .find(|&&index| tail[index] <= keep_tokens)
+        .copied()
+        .unwrap_or_else(|| valid.pop().expect("not empty"));
+    (through > from).then_some(Plan { from, through })
+}
+
+/// Whether a kept context may start at `index`: never on a tool result, which
+/// answers a call the summary would have folded away.
+fn is_cut(messages: &[Message], index: usize) -> bool {
+    !matches!(
+        &messages[index],
+        Message::User { content }
+            if content.iter().any(|part| matches!(part, UserContent::ToolResult(_)))
+    )
+}
+
+/// The message a summary enters the context as: one user message, headed so the
+/// model reads it as the harness's handoff and not as something anybody said.
+pub fn summary_message(text: &str) -> Message {
+    Message::User {
+        content: vec![UserContent::Text(Text::new(format!(
+            "{SUMMARY_HEAD}\n{text}"
+        )))],
+    }
+}
+
+/// What the model reads for `messages` once `summary` is in force: the summary,
+/// then the kept tail, in their original order.
+///
+/// A `through` past the end of the conversation keeps nothing after the summary
+/// rather than panicking: the summary is the newer fact, and the transcript is
+/// not this function's to refuse.
+pub fn projected(messages: &[Message], summary: Option<&Summary>) -> Vec<Message> {
+    let Some(summary) = summary else {
+        return messages.to_vec();
+    };
+    let through = summary.through.min(messages.len());
+    let mut projected = Vec::with_capacity(messages.len() - through + 1);
+    projected.push(summary_message(&summary.text));
+    projected.extend(messages[through..].iter().cloned());
+    projected
+}
+
+/// `messages` as the summarizer reads them: one line a message, labelled, so the
+/// model summarizes a transcript instead of continuing a conversation.
+///
+/// Thinking is dropped, tool calls keep their name and arguments, and a tool
+/// result is cut to [`SUMMARIZED_RESULT_CHARS`] with the cut stated: the summary
+/// needs what a result established, and the payload is reproducible.
+pub fn serialize(messages: &[Message]) -> Vec<String> {
+    let mut lines = Vec::with_capacity(messages.len());
+    for message in messages {
+        match message {
+            Message::System { content } => lines.push(format!("[System]: {content}")),
+            Message::User { content } => {
+                for part in content {
+                    match part {
+                        UserContent::Text(text) => {
+                            lines.push(format!("[User]: {}", text.text))
+                        }
+                        UserContent::ToolResult(result) => {
+                            let mut body = String::new();
+                            for part in &result.content {
+                                match part {
+                                    ToolResultContent::Text(text) => body.push_str(&text.text),
+                                    other => {
+                                        body.push_str(
+                                            &serde_json::to_string(other).unwrap_or_default(),
+                                        )
+                                    }
+                                }
+                            }
+                            lines.push(format!(
+                                "[Tool result {}]: {}",
+                                result.name.as_str(),
+                                cut(&body, SUMMARIZED_RESULT_CHARS)
+                            ));
+                        }
+                        other => lines.push(format!(
+                            "[User]: {}",
+                            serde_json::to_string(other).unwrap_or_default()
+                        )),
+                    }
+                }
+            }
+            Message::Assistant(assistant) => {
+                for part in &assistant.content {
+                    match part {
+                        AssistantContent::Text(text) => {
+                            lines.push(format!("[Assistant]: {}", text.text))
+                        }
+                        AssistantContent::ToolCall(call) => lines.push(format!(
+                            "[Assistant tool calls]: {} {}",
+                            call.function.name.as_str(),
+                            call.function.raw_arguments()
+                        )),
+                        // Reasoning is how the model got there, not what it did.
+                        AssistantContent::Reasoning(_) => {}
+                        other => lines.push(format!(
+                            "[Assistant]: {}",
+                            serde_json::to_string(other).unwrap_or_default()
+                        )),
+                    }
+                }
+            }
+        }
+    }
+    lines
+}
+
+/// `text`, cut to `chars` characters with the cut stated when it was cut.
+fn cut(text: &str, chars: usize) -> String {
+    if text.chars().count() <= chars {
+        return text.to_string();
+    }
+    let kept: String = text.chars().take(chars).collect();
+    format!(
+        "{kept}… [{} more characters not shown]",
+        text.chars().count() - chars
+    )
 }
 
 /// The tool results of `messages` that may be trimmed, oldest first.
@@ -430,6 +664,97 @@ mod tests {
         assert_eq!(small.limit(), 50);
         assert_eq!(ContextBudget::new(1_000).with_reserve(0).limit(), 1_000);
         assert_eq!(ContextBudget::new(200_000).limit(), 183_616);
+    }
+
+    /// A user text message of `size` bytes, the valid head of a kept tail.
+    fn said(size: usize) -> Message {
+        Message::User {
+            content: vec![UserContent::Text(Text::new("u".repeat(size)))],
+        }
+    }
+
+    fn summary(through: usize) -> Summary {
+        Summary {
+            text: "earlier".to_string(),
+            from: 0,
+            through,
+            before: 0,
+            after: 0,
+        }
+    }
+
+    #[test]
+    fn a_plan_keeps_about_the_kept_tail_and_never_cuts_on_a_tool_result() {
+        // [call, result] pairs interleaved with user texts, each part ~1000 bytes.
+        let mut messages = vec![said(1_000)];
+        for index in 0..4 {
+            let id = format!("call_{index}");
+            messages.push(asking("read", &id));
+            messages.push(answered("read", &id, &"x".repeat(1_000)));
+            messages.push(said(1_000));
+        }
+        let plan = plan(&messages, None, 1_200).expect("a span to summarize");
+        assert_eq!(plan.from, 0);
+        assert!(
+            is_cut(&messages, plan.through),
+            "the cut at {} is a message that can head the kept tail",
+            plan.through
+        );
+        assert!(plan.through > 0 && plan.through < messages.len());
+        // The kept tail is about the budget: over by at most the message that
+        // heads it, and the span before is the bulk of the conversation.
+        let kept = estimate(&messages[plan.through..]);
+        assert!(kept <= 1_200 + estimate(&messages[plan.through..plan.through + 1]), "kept {kept}");
+        assert!(plan.through >= messages.len() / 2, "through {}", plan.through);
+    }
+
+    #[test]
+    fn a_plan_starts_where_the_last_summary_stopped() {
+        let messages: Vec<Message> = (0..8).map(|_| said(1_000)).collect();
+        let plan = plan(&messages, Some(&summary(3)), 600).expect("a span");
+        assert_eq!(plan.from, 3, "the next span starts at the previous through");
+        assert!(plan.through > 3);
+    }
+
+    #[test]
+    fn a_plan_is_none_when_everything_fits_in_the_kept_tail() {
+        let messages = conversation(2, 100);
+        assert!(plan(&messages, None, DEFAULT_KEEP_RECENT_TOKENS).is_none());
+        assert!(plan(&messages, Some(&summary(messages.len())), 1).is_none());
+    }
+
+    #[test]
+    fn projection_is_the_summary_then_the_kept_tail_in_order() {
+        let messages = conversation(3, 100);
+        let with_summary = projected(&messages, Some(&summary(4)));
+        assert_eq!(with_summary.len(), messages.len() - 4 + 1);
+        let Message::User { content } = &with_summary[0] else {
+            panic!("the summary opens the projection");
+        };
+        let UserContent::Text(text) = &content[0] else {
+            panic!("the summary is a text message");
+        };
+        assert!(text.text.starts_with(SUMMARY_HEAD), "{}", text.text);
+        assert!(text.text.contains("earlier"));
+        assert_eq!(&with_summary[1..], &messages[4..], "the tail, untouched");
+        // No summary, no projection.
+        assert_eq!(projected(&messages, None), messages);
+        // A through past the end keeps only the summary, and does not panic.
+        assert_eq!(projected(&messages, Some(&summary(999))).len(), 1);
+    }
+
+    #[test]
+    fn serialization_labels_parts_drops_reasoning_and_cuts_long_results() {
+        let mut messages = conversation(1, 3_000);
+        messages.push(Message::User {
+            content: vec![UserContent::Text(Text::new("hello"))],
+        });
+        let lines = serialize(&messages);
+        assert!(lines[0].starts_with("[Assistant tool calls]: read"), "{lines:?}");
+        let result = lines.iter().find(|line| line.starts_with("[Tool result read]:")).expect("the result");
+        assert!(result.contains("more characters not shown"), "cut, and says so");
+        assert!(result.len() < 3_000, "the payload did not ride along whole");
+        assert_eq!(lines.last().map(String::as_str), Some("[User]: hello"));
     }
 
     #[test]
