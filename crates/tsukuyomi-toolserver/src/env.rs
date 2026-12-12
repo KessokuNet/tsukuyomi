@@ -1,11 +1,11 @@
-//! pots' environment RPC: the half of the wire that is not a tool call.
+//! The environment RPC: the half of the wire that is not a tool call.
 //!
-//! pots' gateway does not only ask a host for `tool.call`. When a bot's runtime lives
+//! A gateway does not only ask a host for `tool.call`. When a bot's runtime lives
 //! somewhere other than its files — in a container, or on another machine — the runtime
 //! asks the host to be an [`ExecutionEnv`]: run this command, read this file, list this
 //! directory, watch it, hand me a reader I can take lines from. Those are the methods of
-//! `src/core/env-rpc.ts` on the client side and `src/agent/tool-host.ts` on the host side,
-//! and they are here, method for method, argument for argument, because a `pots` that
+//! the client side and the host side,
+//! and they are here, method for method, argument for argument, because a client that
 //! points `settings.toolHosts` at this server must not need a single change.
 //!
 //! # What is faithful and what is not
@@ -86,7 +86,7 @@ const WATCH_INTERVAL: Duration = Duration::from_secs(1);
 /// Most entries one polled snapshot walks, so a watch on a huge tree cannot eat the host.
 const WATCH_ENTRIES: usize = 50_000;
 
-/// The filesystem side of pots' environment, for one connection.
+/// The filesystem side of the environment, for one connection.
 pub struct Env {
     cwd: PathBuf,
     shell_env: BTreeMap<String, String>,
@@ -739,7 +739,7 @@ impl Env {
 
     // ── the shell ────────────────────────────────────────────────────────────────────
 
-    /// Run one command, its output as events of this call, its answer as pots' result.
+    /// Run one command, its output as events of this call, its answer as the result shape.
     async fn exec(
         &self,
         args: &Args<'_>,
@@ -827,7 +827,7 @@ impl Env {
             .kill_on_drop(true);
         if inherit_env {
             // The host's own environment, then the connection's shell overrides, then the
-            // call's: the same order pots layers them in.
+            // call's: the same order they are layered here.
             child.envs(&self.shell_env);
             if let Some(env) = options
                 .and_then(|options| options.get("env"))
@@ -1034,7 +1034,7 @@ fn changed(previous: &Snapshot, current: &Snapshot) -> Vec<String> {
     paths
 }
 
-/// File information, as pots' `FileInfo` carries it.
+/// File information, as `FileInfo` carries it.
 struct FileInfo {
     name: String,
     path: PathBuf,
@@ -1082,7 +1082,7 @@ fn info_of(path: &Path, metadata: &std::fs::Metadata) -> Result<FileInfo, ToolEr
     })
 }
 
-/// `lstat` of one path, as pots asks for it: a symlink is reported as one.
+/// `lstat` of one path: a symlink is reported as one.
 async fn file_info(path: &Path) -> Result<FileInfo, ToolError> {
     let metadata = tokio::fs::symlink_metadata(path)
         .await
@@ -1097,7 +1097,7 @@ async fn read(path: &Path) -> Result<Vec<u8>, ToolError> {
         .map_err(|error| file_error(path, &error))
 }
 
-/// One I/O failure, in the codes pots turns back into `FileError`.
+/// One I/O failure, in the codes that are turned back into `FileError`.
 fn file_error(path: &Path, error: &std::io::Error) -> ToolError {
     let code = match error.kind() {
         std::io::ErrorKind::NotFound => "not_found",
@@ -1143,7 +1143,7 @@ where
     });
 }
 
-/// A path with `.` and `..` resolved and no trailing slash: what pots' `resolve()` gives.
+/// A path with `.` and `..` resolved and no trailing slash: what `resolve()` gives.
 fn normalize(path: &Path) -> PathBuf {
     let mut result = PathBuf::new();
     for component in path.components() {
@@ -1200,7 +1200,7 @@ fn temp_name(prefix: &str, suffix: &str) -> PathBuf {
     std::env::temp_dir().join(format!("{prefix}{}{suffix}", unique()))
 }
 
-/// pots' `LineScan`, computed the way its `LineScanner` computes one.
+/// The `LineScan`, computed the way `LineScanner` computes one.
 struct LineScanner {
     start_line: usize,
     end_line: Option<usize>,

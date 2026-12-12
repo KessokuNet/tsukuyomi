@@ -8,14 +8,21 @@
 //!
 //! The client is `rmcp`'s (`3.12`), which is the reference SDK and speaks the protocol's
 //! current revision, so a server this host starts is a server anything else can start too.
-//! Child-process servers are wired today (`command`, `args`, `env`); a streamable-HTTP
-//! endpoint (`url`) is in the config and refuses clearly until the transport is wired.
+//! Child-process servers (`command`, `args`, `env`) and streamable-HTTP endpoints (`url`,
+//! with a bearer token read from the variable or file the config names) are both wired
+//! through that client, and both are connected when the host starts: a server that will
+//! not connect is reported and left out of the catalog either way.
 //!
 //! ```toml
 //! [[mcp]]
 //! name = "surrealdb"
 //! command = "surreal-mcp-server"
 //! args = ["--endpoint", "http://127.0.0.1:8000"]
+//!
+//! [[mcp]]
+//! name = "exa"
+//! url = "https://mcp.exa.ai/mcp"
+//! bearer_token_env = "EXA_API_KEY"
 //! ```
 
 use std::sync::Arc;
@@ -23,7 +30,8 @@ use std::sync::Arc;
 use rmcp::ServiceExt;
 use rmcp::model::CallToolRequestParams;
 use rmcp::service::{Peer, RoleClient, RunningService};
-use rmcp::transport::TokioChildProcess;
+use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess};
 use serde_json::{Map, Value};
 use stable_eyre::eyre::eyre;
 use tsukuyomi_core::ToolDef;
@@ -222,9 +230,19 @@ async fn connect_one(config: &McpServerConfig) -> stable_eyre::Result<Server> {
                 .map_err(|error| eyre!("{command} did not speak MCP: {error}"))?
         }
         Transport::Http { url } => {
-            stable_eyre::eyre::bail!(
-                "{url} is an HTTP endpoint, and the streamable-HTTP transport is not wired yet"
-            )
+            // rmcp's streamable-HTTP client over reqwest: it owns the session,
+            // the JSON or SSE response to each POST, and the bearer token, which
+            // its `auth_header` sends as `Authorization: Bearer …` on every
+            // request. The token is read here, from the one place the config
+            // names, and goes no further than the transport config.
+            let mut transport_config = StreamableHttpClientTransportConfig::with_uri(url.clone());
+            if let Some(token) = config.bearer_token()? {
+                transport_config = transport_config.auth_header(token);
+            }
+            let transport = StreamableHttpClientTransport::from_config(transport_config);
+            ().serve(transport)
+                .await
+                .map_err(|error| eyre!("{url} did not speak MCP: {error}"))?
         }
     };
     let tools = running

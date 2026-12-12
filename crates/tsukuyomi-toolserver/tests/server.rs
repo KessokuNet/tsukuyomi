@@ -240,7 +240,7 @@ async fn a_stdio_client_round_trips_without_a_socket() {
     assert_eq!(result["ok"], true);
     assert_eq!(result["value"], json!("over stdio"));
 
-    // A bash call answers with pots' shape, and its output arrived as events first.
+    // A bash call answers with the established shape, and its output arrived as events first.
     stdin
         .write_all(
             format!(

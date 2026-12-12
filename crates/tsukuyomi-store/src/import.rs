@@ -1,4 +1,4 @@
-//! The pots import's first slice: the log into `conversation` and `entry`.
+//! The legacy import's first slice: the log into `conversation` and `entry`.
 //!
 //! **Nothing in the binary calls this.** The migration is one pass over one export, so it is not a
 //! subcommand: there was one (`tsukuyomi import --export …`), it was removed by decision on
@@ -85,7 +85,7 @@ pub struct Report {
     pub persons_new: usize,
     /// `pi_entries` rows seen, none of them written.
     pub pi_entries: usize,
-    /// pots' `about` edges seen, and how many of them carried what a row needs.
+    /// the source's `about` edges seen, and how many of them carried what a row needs.
     pub journal_edges: usize,
     /// Edges written to `pots_about`.
     pub journal_edges_written: usize,
@@ -108,9 +108,9 @@ struct LogRow {
     channel: String,
     person: Option<String>,
     text: Option<String>,
-    /// pots' own sequence number; the entry's position in its conversation.
+    /// the source's own sequence number; the entry's position in its conversation.
     seq: i64,
-    /// Epoch milliseconds, as pots wrote it.
+    /// Epoch milliseconds, as the source wrote it.
     at: Option<i64>,
     from_me: bool,
     /// The platform's id for the message, kept as the dedupe key.
@@ -139,24 +139,24 @@ enum Field {
     Other,
 }
 
-/// One of pots' journal edges, as the export spells it.
+/// One of the journal edges, as the export spells it.
 #[derive(Debug, Clone)]
 struct AboutRow {
-    /// pots' own key for the edge (`about:<ulid>`), kept so the row can be written under it.
+    /// the source's own key for the edge (`about:<ulid>`), kept so the row can be written under it.
     key: String,
     /// Its `in`, verbatim: `journal:<id>`, and in this export also decision/finding/note/person/
     /// remediation/runbook.
     from: String,
     /// Its `out`, verbatim: `host:`, `task_ref:`, and also infra/journal/person/project/service.
     to: String,
-    /// When pots wrote one. Five of this export's twenty-one rows carry it, so it is optional.
+    /// When the source wrote one. Five of this export's twenty-one rows carry it, so it is optional.
     at: Option<String>,
 }
 
 /// Read `export` and write what the first slice converts.
 ///
 /// The file is streamed line by line, not read into one string: a full dump is a few gigabytes of
-/// text and the machine that runs the import has other things on it. A line is still whole — pots
+/// text and the machine that runs the import has other things on it. A line is still whole — the export
 /// writes one `INSERT` per line, some of them megabytes long — so the scan below is unchanged.
 pub async fn run<C>(store: &TypedStore<C>, export: &Path, options: &Options) -> Result<Report>
 where
@@ -179,7 +179,7 @@ where
             table = name.trim().to_string();
             continue;
         }
-        // pots writes relation tables as `INSERT RELATION [`, and the export's `about` edges are
+        // the export writes relation tables as `INSERT RELATION [`, and the export's `about` edges are
         // one of those. Matching only `INSERT [` would read every row except the ones this pass
         // exists for.
         if !line.starts_with("INSERT [") && !line.starts_with("INSERT RELATION [") {
@@ -232,9 +232,9 @@ where
         return Ok(report);
     }
 
-    // Job 1 of the edges (docs/import.md): pots' own edges, verbatim, before anything that could
+    // Job 1 of the edges (docs/import.md): the source's own edges, verbatim, before anything that could
     // resolve them into this schema's `about`. They are independent of the conversation walk and
-    // of its mark, because they are keyed by pots' own ids and a rerun rewrites them.
+    // of its mark, because they are keyed by the source's own ids and a rerun rewrites them.
     report.journal_edges_written = write_about(store, &about).await?;
 
     // One ordered walk over both kinds of conversation, so the mark is a single place and a run
@@ -279,10 +279,10 @@ where
                 .await
                 .map_err(|error| Error::Store(format!("clearing `{key}`'s entries: {error}")))?;
             // The entry's position is its place in this conversation, from 0, in time order —
-            // not pots' global `seq`. `TypedRunStore::load` orders by `seq` and `save` accepts a
+            // not the source's global `seq`. `TypedRunStore::load` orders by `seq` and `save` accepts a
             // turn only when the last stored entry is `entry_count - 1` and the save's message at
             // that index is the same one (`check_prefix`, runs.rs): a conversation numbered
-            // 11152… can be read but never continued. pots' `seq` is kept as the tie-breaker
+            // 11152… can be read but never continued. The source's `seq` is kept as the tie-breaker
             // because two messages can share a millisecond.
             let mut ordered: Vec<&LogRow> = messages.iter().filter(|row| row.text.is_some()).collect();
             ordered.sort_by_key(|row| (row.at.unwrap_or(i64::MAX), row.seq));
@@ -378,10 +378,10 @@ where
     Ok(report)
 }
 
-/// One of pots' edges: its key, its two addresses as strings, and its time when it has one.
+/// One of the source's edges: its key, its two addresses as strings, and its time when it has one.
 ///
 /// Nothing here is resolved into this schema's `about`: that relation is `memory ->
-/// person|place|conversation`, its endpoints are enforced, and pots' `journal -> …` edges would be
+/// person|place|conversation`, its endpoints are enforced, and the source's `journal -> …` edges would be
 /// refused and would mean something else. They are kept verbatim (0012) so the provenance exists
 /// if someone later widens `about` or models the journal.
 fn about_row(row: &str) -> Option<AboutRow> {
@@ -406,17 +406,17 @@ async fn write_about<C>(store: &TypedStore<C>, edges: &[AboutRow]) -> Result<usi
 where
     C: surrealdb::Connection,
 {
-    // UPSERT on pots' own key, so a rerun rewrites the same rows instead of adding new ones.
+    // UPSERT on the source's own key, so a rerun rewrites the same rows instead of adding new ones.
     // Batched because the edges are provenance: one request per edge would make a large dump one
     // round trip per row for rows nobody reads on the turn's path.
     let mut written = 0;
     for batch in edges.chunks(200) {
         let mut body = String::new();
         for edge in batch {
-            // The key is pots' ULID, and the two addresses are carried as strings: 0012 makes the
+            // The key is the source's ULID, and the two addresses are carried as strings: 0012 makes the
             // table schemaless on purpose, and the reader returns `in`/`out` verbatim.
             //
-            // `at` is set *and cleared*: a rerun over an export where pots dropped an edge's time
+            // `at` is set *and cleared*: a rerun over an export where the source dropped an edge's time
             // must leave the row without one, or the row keeps a time its source no longer has
             // and the import is only idempotent on the fields that happened to be present both
             // times. In a schemaless row `at = NONE` removes the field.
@@ -710,7 +710,7 @@ where
             Conversation {
                 id: None,
                 key,
-                // `kind` keeps its default: pots' rows do not say what kind of conversation
+                // `kind` keeps its default: the source's rows do not say what kind of conversation
                 // this was, and `child` would claim a lineage the row does not assert.
                 kind: ConversationKind::Channel,
                 place: None,
@@ -913,7 +913,7 @@ mod tests {
         assert!(read.text.is_none());
     }
 
-    /// pots' edges: its own key, both addresses verbatim, and a time only when pots wrote one.
+    /// the source's edges: its own key, both addresses verbatim, and a time only when the source wrote one.
     #[test]
     fn an_about_row_keeps_its_addresses_and_its_optional_time() {
         let timed = r#"{ at: d'2026-12-05T12:06:05.771918333Z', id: about:1we7, in: journal:wp3c, out: task_ref:239 }"#;

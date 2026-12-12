@@ -1,4 +1,4 @@
-//! `grep`: ripgrep's JSON, read the way pots reads it.
+//! `grep`: ripgrep's JSON, parsed into the answer's text form.
 //!
 //! shells out to `rg` (`pi-coding-agent/dist/core/tools/grep.js`) and this is that
 //! loop: the same flags, the same `path:line: text` lines, the same match limit, context

@@ -1,14 +1,14 @@
 //! `bash`: one command in the host's shell, its output streamed and its tail kept.
 //!
-//! pots' `bash` (`pi-durable/dist/tools/bash.js`) gives the model the *tail* of the
+//! The `bash` tool gives the model the *tail* of the
 //! command's combined output — the last 2000 lines or 50 KB, whichever comes first — and
-//! spills the whole thing to a file when it cuts. This does that and one thing pots does
-//! not have to: while the command runs, every chunk goes out as an `event` frame for the
+//! spills the whole thing to a file when it cuts. This does that, and one thing more:
+//! when the command runs, every chunk goes out as an `event` frame for the
 //! call it belongs to, so a client with a person watching shows output as it happens.
 //!
-//! The answer is pots' structured output for the tool: `{output, truncated,
+//! The answer is the structured output for the tool: `{output, truncated,
 //! fullOutputPath?, exitCode}`. Because the wire has no diagnostics channel, the two notes
-//! pots sends beside the result — where the full output went, and that the command exited
+//! sent beside the result — where the full output went, and that the command exited
 //! nonzero — are the last lines of `output` instead.
 
 use std::os::unix::process::ExitStatusExt;
@@ -26,7 +26,7 @@ use tsukuyomi_core::ToolDef;
 use super::truncate::truncate_tail;
 use super::{Args, EventSender, RunFuture, Session, Stream, Tool, ToolError, schema};
 
-/// Seconds in the largest timeout pots accepts, from the JS timer it has to fit.
+/// Seconds in the largest timeout accepted, from the JS timer it has to fit.
 const MAX_TIMEOUT_SECONDS: f64 = 2_147_483.0;
 
 /// How much of the output the tail is cut from: a little more than the byte limit, so the

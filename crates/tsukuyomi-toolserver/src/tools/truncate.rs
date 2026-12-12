@@ -1,6 +1,6 @@
-//! Cutting tool output down to what a model can take, the way pots cuts it.
+//! Cutting tool output down to what a model can take.
 //!
-//! Ported from pi-durable's `truncate.ts`, which is where pots' limits live: two
+//! The limits live here: two
 //! independent limits, whichever is hit first, and never a partial line — except the tail's
 //! one rescue, when the last line alone is over the byte limit.
 
@@ -41,7 +41,7 @@ pub fn byte_length(text: &str) -> usize {
     text.len()
 }
 
-/// A size the way pots writes one: `512B`, `1.5KB`, `2.0MB`.
+/// A size: `512B`, `1.5KB`, `2.0MB`.
 pub fn format_size(bytes: usize) -> String {
     if bytes < 1024 {
         format!("{bytes}B")
@@ -52,7 +52,7 @@ pub fn format_size(bytes: usize) -> String {
     }
 }
 
-/// The lines pots counts: split on `\n`, and a trailing newline adds no line, while empty
+/// The lines counted: split on `\n`, and a trailing newline adds no line, while empty
 /// text adds none at all.
 fn lines_for_counting(content: &str) -> Vec<&str> {
     if content.is_empty() {

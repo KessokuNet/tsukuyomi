@@ -1,9 +1,9 @@
-//! What the pots import kept that this runtime does not otherwise model.
+//! What the legacy import kept that this runtime does not otherwise model.
 //!
-//! `pots_about` (0012) holds pots' own edges, copied verbatim when the store was migrated. They
+//! `pots_about` (0012) holds the source's edges, copied verbatim when the store was migrated. They
 //! are provenance, not memory edges: this runtime's `about` is `IN memory OUT
 //! person|place|conversation` and refuses them (measured, not assumed). Nothing here reads them
-//! to decide anything, and nothing should: they are pots' graph, and the runtime has no journal.
+//! to decide anything, and nothing should: they are the source graph, and the runtime has no journal.
 //!
 //! What the export actually holds, measured rather than remembered: 21 edges, with `in` on
 //! `journal`, `decision`, `finding`, `note`, `person`, `remediation` and `runbook`, and `out` on
@@ -26,20 +26,20 @@ use tsukuyomi_core::{Error, Result};
 
 use crate::SurrealRunStore;
 
-/// One of pots' edges, as it was kept.
+/// One of the kept edges, as it was kept.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JournalEdge {
     /// The record id it was given on import.
     pub id: String,
-    /// Its `in`, verbatim: a `journal:<id>` in pots' own namespace.
+    /// Its `in`, verbatim: a `journal:<id>` in the source's namespace.
     pub from: String,
     /// Its `out`, verbatim: a `task_ref:<id>` or a `host:<id>`.
     pub to: String,
-    /// When the edge was made, as pots wrote it, when it wrote one.
+    /// When the edge was made, as the source wrote it, when it did.
     pub at: Option<DateTime<Utc>>,
 }
 
-/// The kept pots edges, read-only.
+/// The kept edges, read-only.
 #[derive(Debug, Clone)]
 pub struct Kept {
     store: SurrealRunStore,
@@ -53,7 +53,7 @@ impl Kept {
 
     /// At most `limit` edges, by id, oldest id first.
     ///
-    /// Ordered by id rather than time because `at` is optional here: pots wrote datetime strings
+    /// Ordered by id rather than time because `at` is optional here: the source wrote datetime strings
     /// on some rows and not others, and a missing time must not hide an edge.
     pub async fn journal_edges(&self, limit: usize) -> Result<Vec<JournalEdge>> {
         let limit = limit.max(1);
@@ -106,7 +106,7 @@ impl Kept {
 /// One kept row, or `None` when it is not an edge at all (no id, no `from`, no `to`).
 ///
 /// A missing `at` and an `at` that is not a datetime are different facts, and only one of them is
-/// fine: pots wrote a time on some rows and none on others, so absent is `None`; a present value
+/// fine: the source wrote a time on some rows and none on others, so absent is `None`; a present value
 /// that does not parse means the row was damaged somewhere, and reporting it as “no time” would
 /// hide that behind the same `None`. That case is the error, named by the edge's id.
 fn edge(row: &Value) -> std::result::Result<Option<JournalEdge>, String> {

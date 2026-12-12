@@ -2,7 +2,7 @@
 //!
 //! A command writes bytes in chunks that fall wherever the kernel's buffer ended, so a
 //! three-byte character can arrive as one byte and two. Each stream therefore keeps the
-//! incomplete tail of a character until the rest of it arrives, exactly as pots' own
+//! incomplete tail of a character until the rest of it arrives, exactly as the
 //! `StreamDecoder` does — otherwise a model reading the output would see `�` where the
 //! command wrote something.
 

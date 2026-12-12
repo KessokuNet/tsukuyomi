@@ -3,7 +3,7 @@
 //! A tool result is replayed into the model's context and written to the transcript, so a
 //! credential that a command prints, a file that `read` opens, or an MCP server that answers
 //! with one becomes a leak the moment it crosses the wire. This module is the one place that
-//! decides what may cross, porting pots' two layers (`src/core/secrets.ts` there):
+//! decides what may cross, in two layers:
 //!
 //! * **known values**, matched exactly: the values of secret-named variables this process
 //!   knows — its own environment, the shell environment a client greets with, MCP servers'
@@ -14,12 +14,12 @@
 //!   `github_pat_…`), Slack and Discord bot tokens, AWS and Google keys, JWTs, PEM blocks,
 //!   `Authorization`/`Bearer`/`Cookie` headers, credentials embedded in URLs, assignments
 //!   whose key names a secret (`api_key=…`, `"password": "…"`), and the long varied run or
-//!   64-hex run pots masks as a token-taking size.
+//!   64-hex run masked as a token-taking size.
 //!
 //! Every masked value becomes [`MASK`], so the model can see that something was there and
 //! that it is gone. Masking is conservative about ordinary output: a value under
 //! [`MIN_SECRET_LENGTH`] characters is left alone, keys that name a thing rather than unlock
-//! it (`*_PATH`, `*_NAME`, `*_ID`, `TOKEN_URL`, … — pots' naming keys) are not treated as
+//! it (`*_PATH`, `*_NAME`, `*_ID`, `TOKEN_URL`, … — the naming keys) are not treated as
 //! secret assignments, and an unquoted assignment value that looks like an ordinary
 //! identifier (letters only, under 16 characters, no digit or symbol) is left alone too, so
 //! code such as `password = hashPassword(…)` survives a read.
@@ -42,10 +42,10 @@
 //! Deliberately not masked: the catalog (`welcome`, `tool.list` definitions are masked as a
 //! result value at the server, but tool names and schemas are structure, not output),
 //! paths and spill paths (locators this host generated, which the caller must still be able
-//! to follow), image `data` (pots' rule: image bytes are not text), the environment surface's
+//! to follow), image `data` (the rule: image bytes are not text), the environment surface's
 //! binary reads (`readBinaryFile`, `readHandleBytes` return base64 bytes for a runtime, not
 //! text for a model — masking them would corrupt the transfer), and a watch event's paths.
-//! A spill file still holds the complete unmasked output on this host, as pots' does; a
+//! A spill file still holds the complete unmasked output on this host; a
 //! model that reads it back through `read` gets the masked text.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -58,7 +58,7 @@ pub const MASK: &str = "[secret]";
 /// Shorter values are not masked: they come up in other text by chance.
 pub const MIN_SECRET_LENGTH: usize = 8;
 
-/// How much of a streamed tail is held back at most, pots' `HOLD_CHARS`: more than any token
+/// How much of a streamed tail is held back at most, the `HOLD_CHARS` bound: more than any token
 /// shape needs, short enough that a line still reaches the client while it is written.
 const HOLD_CHARS: usize = 512;
 
@@ -85,7 +85,7 @@ impl Masker {
         Self { values: Vec::new() }
     }
 
-    /// A masker knowing `values`, filtered the way pots filters a secret file's: at least
+    /// A masker knowing `values`, filtered the way a secret file's values are: at least
     /// [`MIN_SECRET_LENGTH`] characters and at least four distinct characters, so a common
     /// short string is never masked everywhere it happens to appear.
     pub fn with_values(values: impl IntoIterator<Item = String>) -> Self {
@@ -96,7 +96,7 @@ impl Masker {
 
     /// The masker for a set of `NAME=value` pairs (a process environment, a client's shell
     /// environment, an MCP server's configured env): the values of the pairs whose name
-    /// is secret-shaped and does not merely name a thing, as pots reads a secrets file.
+    /// is secret-shaped and does not merely name a thing, as a secrets file is read here.
     pub fn from_env_pairs(pairs: impl IntoIterator<Item = (String, String)>) -> Self {
         Self::with_values(values_from_env_pairs(pairs))
     }
@@ -142,7 +142,7 @@ impl Masker {
     }
 
     /// Any JSON-like value with its strings masked, keys left alone: they are the shape of
-    /// the value, not its content. An image's `data` is left alone, as pots leaves it:
+    /// the value, not its content. An image's `data` is left alone:
     /// image bytes are not text, and a base64 image would not survive masking.
     pub fn mask_value(&self, value: &Value) -> Value {
         match value {
@@ -186,7 +186,7 @@ impl Default for Masker {
 }
 
 /// Text with every token-shaped value replaced by [`MASK`] and nothing else: the shape layer
-/// alone, pots' `maskTokens`. A git SHA, an id of one case, or a long ordinary name comes
+/// alone, the `maskTokens` rule. A git SHA, an id of one case, or a long ordinary name comes
 /// up in every log and is left readable.
 pub fn mask_tokens(text: &str) -> String {
     Masker::new().mask(text)
@@ -242,7 +242,7 @@ fn segments(key: &str) -> Vec<String> {
     segments
 }
 
-/// Keys whose values name or describe something rather than unlock it, pots' naming keys.
+/// Keys whose values name or describe something rather than unlock it, the naming keys.
 const NAMING_SEGMENTS: &[&str] = &[
     "name", "user", "username", "login", "email", "url", "uri", "host", "port", "region", "domain",
     "endpoint", "dir", "path", "file", "id", "type",
@@ -335,7 +335,7 @@ fn holdback_len(text: &str, masker: &Masker) -> usize {
         }
     }
     // The trailing run of token characters, which also carries `.`, `/`, `+` and `=`
-    // (a JWT's dots, base64's padding), as pots' transcript hold does.
+    // (a JWT's dots, base64's padding), as the transcript hold does here.
     let run_start = {
         let mut start = bytes.len();
         while start > 0
@@ -899,7 +899,7 @@ fn looks_like_secret_value(value: &str, quoted: bool) -> bool {
     has_digit || has_symbol || value.chars().count() >= 16
 }
 
-/// The token shapes pots knows, plus bot-token shapes (Discord, Telegram): matched at a
+/// The known token shapes, plus bot-token shapes (Discord, Telegram): matched at a
 /// word boundary, longest first by construction — a prefixed shape is tried before the
 /// generic long run it is also an instance of.
 fn mask_token_shapes(text: &str) -> String {
@@ -923,7 +923,7 @@ fn mask_token_shapes(text: &str) -> String {
     out
 }
 
-/// The end of the token shape starting at `start`, when one does: pots' shapes first.
+/// The end of the token shape starting at `start`, when one does: the known shapes first.
 fn token_shape_end(text: &str, start: usize) -> Option<usize> {
     let bytes = text.as_bytes();
     let rest = &text[start..];
@@ -1355,7 +1355,7 @@ mod tests {
 
     #[test]
     fn a_stream_masks_a_known_secret_split_between_chunks() {
-        // The known value here is a Slack-shaped token, split as pots' own test splits it.
+        // The known value here is a Slack-shaped token, split the way the shape tests split it.
         let slack = "xoxb-1234567890-abcdefABCDEF";
         let masker = Masker::with_values([slack.to_string()]);
         let mut stream = masker.stream();

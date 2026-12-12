@@ -2,7 +2,7 @@
 //! result (database/schema/0003_orchestration.surql's `child` table, 0020
 //! for push registrations).
 //!
-//! Naming: tsukuyomi says *task*, pots says *child* — same mechanism,
+//! Naming: tsukuyomi says *task*, the legacy runtime says *child* — same mechanism,
 //! deliberate naming deviation (2026-12-12, docs/a2a-native.md). The table
 //! keeps its 0003 name; every type, tool and wire word here is a task.
 //!
@@ -19,7 +19,7 @@ use tsukuyomi_core::{Error, Result};
 use crate::SurrealRunStore;
 
 /// How many tasks may work at once, shared by all of them: a task that
-/// starts tasks cannot exhaust the machine (pots' `maxChildren`, 50).
+/// starts tasks cannot exhaust the machine (the `maxChildren` cap, 50).
 pub const MAX_RUNNING: usize = 50;
 
 /// One task, as the tools and the wire list it.
@@ -292,7 +292,7 @@ impl Tasks {
         result: Option<&str>,
         error: Option<&str>,
     ) -> Result<Task> {
-        let mut fields = format!("state = {state}, ended_at = time::now()");
+        let mut fields = format!("state = {}, ended_at = time::now()", json!(state));
         if let Some(outcome) = outcome {
             fields.push_str(&format!(", outcome = {}", json!(outcome)));
         }
@@ -305,7 +305,7 @@ impl Tasks {
         let answer = self
             .store
             .execute(&format!(
-                "UPDATE {} SET {fields} RETURN <string> id;",
+                "UPDATE {} SET {fields} RETURN VALUE <string> id;",
                 record_in("child", id)?
             ))
             .await?;
@@ -439,7 +439,14 @@ fn created(value: &Value) -> Option<String> {
         Value::String(id) => Some(id.clone()),
         Value::Array(rows) => rows.first().and_then(|row| match row {
             Value::String(id) => Some(id.clone()),
-            other => other.get("id").and_then(Value::as_str).map(str::to_string),
+            // `RETURN <string> id` (no VALUE) answers an object keyed by
+            // the literal cast text; accept it so a mis-shaped RETURN
+            // reads back instead of reporting a written row unwritten.
+            other => other
+                .get("id")
+                .or_else(|| other.get("<string> id"))
+                .and_then(Value::as_str)
+                .map(str::to_string),
         }),
         other => other.get("id").and_then(Value::as_str).map(str::to_string),
     }

@@ -329,6 +329,8 @@ async fn an_mcp_result_is_masked_at_the_server() {
         args: vec![script.display().to_string()],
         env: BTreeMap::new(),
         url: None,
+        bearer_token_env: None,
+        bearer_token_file: None,
     };
     let host = Arc::new(McpHost::connect(&[config]).await);
     let server = serve(&socket, Some(Registry::builtin().with_mcp(host))).await;

@@ -52,10 +52,10 @@ use crate::tools::{EventSender, Registry, Session, ToolError};
 /// How long the greeting may take before the connection is taken for broken.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The methods this host serves besides pots' environment surface, as `welcome` lists them.
+/// The methods this host serves besides the environment surface, as `welcome` lists them.
 pub const TOOL_COMMANDS: [&str; 2] = ["tool.list", "tool.call"];
 
-/// Everything `welcome` lists: the tool methods and the environment methods pots' own host
+/// Everything `welcome` lists: the tool methods and the environment methods this host
 /// serves, so a client that is greeted knows both halves are here.
 pub fn commands() -> Vec<String> {
     TOOL_COMMANDS
@@ -552,7 +552,7 @@ impl Server {
                     .call(name, &arguments, session, events)
                     .await
             }
-            // pots' environment surface: a runtime in a container, or on another machine,
+            // the environment surface: a runtime in a container, or on another machine,
             // asks the host to be its `ExecutionEnv`.
             other if crate::env::METHODS.contains(&other) => {
                 let args = args.unwrap_or_else(|| json!({}));
@@ -574,7 +574,7 @@ struct Call {
     in_flight: Arc<Mutex<HashMap<u64, oneshot::Sender<()>>>>,
 }
 
-/// `<socket>.token`: where the token that goes beside the socket lives, as pots puts it.
+/// `<socket>.token`: where the token that goes beside the socket lives.
 pub fn token_path(socket: &Path) -> PathBuf {
     let mut path = socket.as_os_str().to_owned();
     path.push(".token");

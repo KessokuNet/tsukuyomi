@@ -16,10 +16,13 @@
 //! args = ["--url", "http://surrealdb:8000"]
 //! env = { SURREAL_USER = "root" }
 //!
-//! # An HTTP endpoint, its tools advertised as exa.web_search_exa and so on.
+//! # An HTTP endpoint, its tools advertised as exa.web_search_exa and so on. A token
+//! the endpoint asks for is named where it lives, never written here: the variable
+//! (`bearer_token_env`) or the file (`bearer_token_file`) holding it.
 //! [[mcp]]
 //! name = "exa"
 //! url = "https://mcp.exa.ai/mcp"
+//! bearer_token_env = "EXA_API_KEY"
 //! ```
 
 use std::collections::BTreeMap;
@@ -57,6 +60,14 @@ pub struct McpServerConfig {
     pub env: BTreeMap<String, String>,
     /// The endpoint, for a streamable-HTTP server.
     pub url: Option<String>,
+    /// The variable holding the bearer token an HTTP server is called with, for a
+    /// `url` server. The config names where the token is, never what it is; at most
+    /// one of this and `bearer_token_file` may be given.
+    pub bearer_token_env: Option<String>,
+    /// The file holding the bearer token an HTTP server is called with, for a `url`
+    /// server: the path, never the secret. At most one of this and
+    /// `bearer_token_env` may be given.
+    pub bearer_token_file: Option<PathBuf>,
 }
 
 impl Config {
@@ -79,17 +90,87 @@ impl Config {
 
 impl McpServerConfig {
     /// Whether this server is a child process (`command`) or an endpoint (`url`).
+    ///
+    /// A bearer token belongs to an endpoint: naming one for a child process is
+    /// refused rather than quietly ignored, as is naming both places a token is
+    /// read from — a token comes from one place, so give one.
     pub fn transport(&self) -> stable_eyre::Result<Transport> {
         match (&self.command, &self.url) {
-            (Some(command), None) => Ok(Transport::ChildProcess {
-                command: command.clone(),
-            }),
-            (None, Some(url)) => Ok(Transport::Http { url: url.clone() }),
+            (Some(command), None) => {
+                if self.bearer_token_env.is_some() || self.bearer_token_file.is_some() {
+                    stable_eyre::eyre::bail!(
+                        "mcp server {} starts a child process and names a bearer token; \
+                         tokens are for a url server, so give the token to one",
+                        self.name
+                    );
+                }
+                Ok(Transport::ChildProcess {
+                    command: command.clone(),
+                })
+            }
+            (None, Some(url)) => {
+                if let (Some(variable), Some(path)) =
+                    (&self.bearer_token_env, &self.bearer_token_file)
+                {
+                    stable_eyre::eyre::bail!(
+                        "mcp server {} names both the bearer token variable {variable} and the file {}; \
+                         a token comes from one place, so give one",
+                        self.name,
+                        path.display()
+                    );
+                }
+                Ok(Transport::Http { url: url.clone() })
+            }
             (Some(_), Some(_)) => stable_eyre::eyre::bail!(
                 "mcp server {} names both command and url; give one",
                 self.name
             ),
             (None, None) => stable_eyre::eyre::bail!("mcp server {} names neither command nor url", self.name),
+        }
+    }
+
+    /// The bearer token this server is called with, read once from the one place
+    /// the config names, or `None` when it names none (an endpoint that asks for
+    /// no token).
+    ///
+    /// The value is a secret. It is returned to the caller that builds the HTTP
+    /// client, and it is deliberately not a field of this config, so nothing
+    /// that prints the config can print it.
+    pub fn bearer_token(&self) -> stable_eyre::Result<Option<String>> {
+        let owner = format!("mcp server {}", self.name);
+        match (&self.bearer_token_env, &self.bearer_token_file) {
+            (Some(variable), Some(path)) => stable_eyre::eyre::bail!(
+                "{owner} names both the bearer token variable {variable} and the file {}; \
+                 a token comes from one place, so give one",
+                path.display()
+            ),
+            (Some(variable), None) => {
+                let value = std::env::var(variable).unwrap_or_default();
+                let value = value.trim();
+                if value.is_empty() {
+                    stable_eyre::eyre::bail!(
+                        "{owner} reads its bearer token from the variable {variable}, and it is not set"
+                    );
+                }
+                Ok(Some(value.to_string()))
+            }
+            (None, Some(path)) => {
+                let text = std::fs::read_to_string(path).map_err(|error| {
+                    stable_eyre::eyre::eyre!(
+                        "{owner} reads its bearer token from {}: {error}",
+                        path.display()
+                    )
+                })?;
+                let value = text.trim();
+                if value.is_empty() {
+                    stable_eyre::eyre::bail!(
+                        "{owner} reads its bearer token from {}, and that file is empty",
+                        path.display()
+                    );
+                }
+                Ok(Some(value.to_string()))
+            }
+            (None, None) => Ok(None),
         }
     }
 }

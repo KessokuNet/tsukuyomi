@@ -1,9 +1,9 @@
-//! `edit`: exact text replacement, apples to apples with pots' rule.
+//! `edit`: exact text replacement, with no fuzzy fallback.
 //!
-//! pots (`pi-durable/dist/tools/edit.js` and `edit-diff.js`) matches every `oldText`
+//! Each `oldText` is matched
 //! against the same original content, refuses one that is not there, refuses one that is
 //! there twice, refuses overlapping edits, and refuses a call that changes nothing — with
-//! these exact sentences. That is what this does; what it does not do is pots' fuzzy
+//! these exact sentences. That is what this does; what it does not do is a fuzzy
 //! retry (normalized quotes, dashes, trailing space), so a match here is always exact.
 
 use std::path::Path;

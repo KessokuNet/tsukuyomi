@@ -1,8 +1,8 @@
-//! `find`: files by glob, the way pots finds them.
+//! `find`: files by glob.
 //!
-//! pots shells out to `fd`; this walks with the `ignore` crate instead — the engine behind
+//! This walks with the `ignore` crate instead of shelling out to `fd` — the engine behind
 //! `fd`, `rg` and `git`, and a dependency that is already compiled for `grep`'s sibling
-//! tools. The observable parts stay pots': the pattern is a glob relative to the search
+//! tools. The observable parts stay as established: the pattern is a glob relative to the search
 //! directory, results are paths relative to it with `/` separators, `.gitignore` is
 //! respected, hidden files are included, and the answer is cut at 1000 results or 50 KB
 //! with the same notices.
@@ -95,9 +95,9 @@ fn collect(search_path: &Path, matcher: &GlobMatcher, limit: usize) -> Found {
         limit_reached: false,
     };
     let walker = WalkBuilder::new(search_path)
-        // pots passes --hidden: a dotfile is a file like any other.
+        // hidden files are included: a dotfile is a file like any other.
         .hidden(false)
-        // pots passes --no-require-git outside a repository: .gitignore counts either way.
+        // outside a repository, `.gitignore` still counts.
         .require_git(false)
         .build();
     for entry in walker {
@@ -127,7 +127,7 @@ fn collect(search_path: &Path, matcher: &GlobMatcher, limit: usize) -> Found {
     found
 }
 
-/// The answer: the paths, cut at the byte cap, with the notices pots gives.
+/// The answer: the paths, cut at the byte cap, with the established notices.
 fn render(found: &Found, limit: usize) -> String {
     let joined = found.paths.join("\n");
     let mut truncation = truncate_head_with(&joined, usize::MAX, DEFAULT_MAX_BYTES);
@@ -159,7 +159,7 @@ fn is_git_internals(relative: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// pots' fd and glob rule: a lowercase pattern matches case-insensitively (fd's smart
+/// The fd and glob rule: a lowercase pattern matches case-insensitively (fd's smart
 /// case), and `/` in the pattern anchors it at the search path.
 fn matcher(pattern: &str) -> Result<GlobMatcher, ToolError> {
     let pattern = pattern.trim_start_matches("./");

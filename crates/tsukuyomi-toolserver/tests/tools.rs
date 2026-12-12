@@ -1,4 +1,4 @@
-//! The built-ins, called the way a client calls them, with the shapes pots gives them.
+//! The built-ins, called the way a client calls them, with the established shapes.
 //!
 //! No socket here: this is the tool table itself, so a failure names the tool rather than
 //! the wire.
@@ -80,7 +80,7 @@ async fn edit_replaces_once_and_refuses_an_ambiguous_match() {
         "fn main() {\n    let x = 2;\n}\n"
     );
 
-    // The unique-match rule, in pots' words.
+    // The unique-match rule, in the established words.
     std::fs::write(&file, "same\nsame\n").expect("a file");
     let error = call(
         &session,

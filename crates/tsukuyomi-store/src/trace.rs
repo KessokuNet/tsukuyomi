@@ -11,8 +11,13 @@
 //!   `model.call` and `tool.call` spans around each call it makes, and
 //!   finishes the trace at the turn's end. A judge-declined batch is a
 //!   `wake` trace with no turn inside it. Span attributes carry facts
-//!   (names, timings, usage, outcomes) — never tool arguments or outputs,
-//!   which the transcript already keeps and a debug feed must not copy.
+//!   (names, timings, usage, outcomes) and, on `model.call`/`tool.call`
+//!   spans, the content truncated by the writer — the request projection,
+//!   reasoning, reply, tool arguments and results (a result as the host
+//!   returned it; the toolserver leg's results are masked
+//!   upstream, this process's own tools' results are streamed as returned) — because the `/trace` stream
+//!   is the turn as it streamed, for debugging: behind its bearer token,
+//!   and pruned by dreaming with the rest of the trace rows.
 //! * **Read** — [`Traces::since`] is the tail cursor the `/trace` SSE
 //!   handler polls: every trace and span at or after a point, oldest
 //!   first, with the record ids that make a stable cursor.

@@ -31,23 +31,23 @@
 //!
 //! # Tools
 //!
-//! The built-ins are pots' own, with the same JSON shapes and the same words:
+//! The built-ins are the established set, with the same JSON shapes and the same words:
 //! `read`, `write`, `edit`, `grep`, `find`, `bash`. [`tools`] says per tool where this
 //! server is faithful to the TypeScript originals and where it deliberately differs.
 //!
-//! # pots' environment surface
+//! # The environment surface
 //!
-//! A pots bot whose runtime lives somewhere other than its files asks its host to be its
+//! A bot whose runtime lives somewhere other than its files asks its host to be its
 //! `ExecutionEnv`: run this command, read this file, watch this directory. Those calls are
-//! [`env`] — pots' own `env-rpc` methods, argument for argument, so `settings.toolHosts`
-//! can point a bot at this server and `use kikuri` works with no pots change. `welcome`
+//! [`env`] — the `env-rpc` methods, argument for argument, so `settings.toolHosts`
+//! can point a bot at this server and `use kikuri` works with no client change. `welcome`
 //! lists them beside `tool.list` and `tool.call`.
 //!
 //! # This host's own MCP servers
 //!
 //! The config carries an `mcp` list of servers that belong to *this* machine — a child
-//! process speaking MCP on its stdin and stdout, or (in the config, and refusing clearly
-//! until it is wired) a streamable-HTTP endpoint. Their tools join the catalog as
+//! process speaking MCP on its stdin and stdout, or a streamable-HTTP endpoint it is
+//! called over HTTP. Their tools join the catalog as
 //! `<server>.<tool>`, so the greeting is everything a client needs: the agent prefixes the
 //! host's name when it merges catalogs, and a server never has to know about host prefixes.
 //! [`mcp`] says how a call is proxied.

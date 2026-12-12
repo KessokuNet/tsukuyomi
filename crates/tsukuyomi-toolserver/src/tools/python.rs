@@ -102,14 +102,15 @@ const MAX_TIMEOUT_SECONDS: f64 = 300.0;
 /// namespace (the worker's globals are reset per run), and a `return` in the
 /// source is the call's answer.
 const RUNNER: &str = r#"
-import sys, json
+import sys, json, io
 
 sys.stdout.reconfigure(line_buffering=True)
 sys.stdin.reconfigure(line_buffering=True)
+_protocol = sys.stdout
 
 def _send(obj):
-    sys.stdout.write(json.dumps(obj) + "\n")
-    sys.stdout.flush()
+    _protocol.write(json.dumps(obj) + "\n")
+    _protocol.flush()
 
 def _read():
     line = sys.stdin.readline()
@@ -145,14 +146,26 @@ def _run_one(request):
     namespace = {"tools": tools, "log": log, "args": request.get("arguments"),
                  "__builtins__": __builtins__}
     body = request.get("code") or ""
+    # The script's own print() must not reach the protocol stdout: capture
+    # it per run and hand it back as log frames. _send bypasses sys.stdout
+    # (it writes the saved protocol handle), so tools.* frames still
+    # reach the host while capture is installed.
+    capture = io.StringIO()
     try:
         code = compile("def _main():\n" + "\n".join(
             ("    " + line) if line.strip() else line for line in body.splitlines()) + "\n", "<python_codemode>", "exec")
         exec(code, namespace)
+        sys.stdout = capture
         value = namespace["_main"]()
     except Exception as error:
+        sys.stdout = _protocol
+        for line in capture.getvalue().splitlines():
+            _send({"log": line[:1000]})
         _send({"id": request.get("id"), "error": str(error)})
     else:
+        sys.stdout = _protocol
+        for line in capture.getvalue().splitlines():
+            _send({"log": line[:1000]})
         _send({"id": request.get("id"), "result": value})
 
 while True:
@@ -508,6 +521,26 @@ mod tests {
         .await
         .expect("the third script runs");
         assert_eq!(third.as_str(), Some(pid.as_str()), "the same worker process answered both");
+    }
+
+    #[tokio::test]
+    async fn a_script_that_prints_answers_with_its_prints_as_logs() {
+        // A script's print() shares stdout with the protocol by default:
+        // the runner captures it and returns it as log lines, so the
+        // printed text cannot corrupt the result frame (live-instance
+        // regression: "Python sent unparseable output" on print()).
+        let dir = tempfile::tempdir().expect("a scratch directory");
+        let registry = Registry::builtin();
+        let value = run(
+            &registry,
+            &session(dir.path()),
+            &json!({"code": "print('hello from python')\nreturn 42", "timeout": 10}),
+        )
+        .await
+        .expect("the script runs");
+        let text = value.as_str().expect("a string answer");
+        assert!(text.starts_with("42"), "{text}");
+        assert!(text.contains("hello from python"), "{text}");
     }
 
     #[tokio::test]

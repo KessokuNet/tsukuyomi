@@ -13,12 +13,12 @@
 //! * **`trace` with its `span`s** — one episode and the spans inside it,
 //!   deleted together, spans first. Only a *finished* episode goes
 //!   (`ended_at IS NOT NONE`): an episode still open is a turn still
-//!   running, however old its start. Pots keeps its spans seven days and
-//!   prunes hourly (`SPAN_RETENTION_DAYS` in `gateway/tracing.ts`); the
+//!   running, however old its start. Spans are kept seven days and
+//!   pruned hourly (`SPAN_RETENTION_DAYS`); the
 //!   seven days is the harness's default, not this module's.
 //! * **`routine_run`** — one firing's record, once it is no longer
 //!   `running`: the board's "the routine ran and its output was this" is
-//!   history with a window, as pots' `RUN_DAYS` already says. A firing
+//!   history with a window, as `RUN_DAYS` already says. A firing
 //!   still running is kept until it ends, however old it started.
 //! * **`step` payloads** — not the row: `raw_request`/`raw_response`, the
 //!   provider's bodies as sent and answered, are set to `NONE`. The step
@@ -45,7 +45,7 @@ use tsukuyomi_core::{Error, Result};
 use crate::{StatementResult, SurrealRunStore};
 
 /// Rows taken in one deletion request: a backlog left by an outage goes in
-/// pieces of this size, as pots pages its span import (500) and the
+/// pieces of this size, as the span import is paged (500) and the
 /// embedding sweep batches its texts.
 const BATCH: usize = 500;
 
@@ -144,7 +144,7 @@ fn trace_batch_query() -> String {
     )
 }
 
-/// One batch of finished firings: `result != 'running'` is pots' own guard
+/// One batch of finished firings: `result != 'running'` is the guard here
 /// ("one that still runs is kept until it ends").
 fn routine_run_batch_query() -> String {
     format!(

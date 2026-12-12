@@ -70,13 +70,21 @@ async fn main() -> stable_eyre::Result<()> {
     }
     // The values this host's config file hands its MCP servers under secret-shaped
     // names are known secrets here: masked in tool output, never logged. Only the
-    // names decide; see `mask::values_from_env_pairs`.
-    let configured_secrets = tsukuyomi_toolserver::mask::values_from_env_pairs(
+    // names decide; see `mask::values_from_env_pairs`. An HTTP server's bearer token
+    // is one too, from whichever place (variable or file) its config names it: read
+    // again here only to be gathered for masking, never logged.
+    let mut configured_secrets = tsukuyomi_toolserver::mask::values_from_env_pairs(
         config
             .mcp
             .iter()
             .flat_map(|server| server.env.iter())
             .map(|(name, value)| (name.clone(), value.clone())),
+    );
+    configured_secrets.extend(
+        config
+            .mcp
+            .iter()
+            .filter_map(|server| server.bearer_token().ok().flatten()),
     );
     let server = Server::new(host_name.clone())
         .with_registry(registry)
@@ -112,8 +120,8 @@ fn log() {
         .init();
 }
 
-/// The socket a run serves without being told: the user's own runtime directory, as pots
-/// does, and `/var/tmp` when there is none (a small `/tmp` is not where a socket belongs).
+/// The socket a run serves without being told: the user's own runtime directory,
+/// and `/var/tmp` when there is none (a small `/tmp` is not where a socket belongs).
 fn default_socket() -> PathBuf {
     match std::env::var_os("XDG_RUNTIME_DIR") {
         Some(runtime) => PathBuf::from(runtime).join("tsukuyomi-tools.sock"),

@@ -1,4 +1,4 @@
-//! pots' environment surface, called the way `RemoteExecutionEnv` calls it.
+//! The environment surface, called the way `RemoteExecutionEnv` calls it.
 //!
 //! The arguments and the answers here are the ones `src/core/remote-env.ts` sends and reads:
 //! a working directory relative to the one the connection named, `FileInfo` with its
@@ -57,7 +57,7 @@ async fn a_command_runs_in_the_connection_directory_and_answers_its_exit_code() 
         .expect("a command");
     assert_eq!(answer["exitCode"], 0);
 
-    // A directory that does not exist is the spawn failure pots names.
+    // A directory that does not exist is the spawn failure named here.
     let error = call(
         &env,
         3,

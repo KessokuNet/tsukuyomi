@@ -1,8 +1,8 @@
-//! `read`: a file's text, or an image, the way pots reads one.
+//! `read`: a file's text, or an image.
 //!
-//! pots' own `read` (`pi-durable/dist/tools/read.js`) is the reference: `path`, `offset`
+//! The `read` contract: `path`, `offset`
 //! from 1, `limit` lines, the head truncated to 2000 lines or 50 KB, and a notice that
-//! says where to continue. The answer is the text as a JSON string — pots'
+//! says where to continue. The answer is the text as a JSON string — the
 //! `structuredOutput` for this tool — or, for an image, `{type, data, mimeType}` so a
 //! caller with an image in hand can show it.
 
@@ -31,7 +31,7 @@ fn definition() -> ToolDef {
     )
 }
 
-/// The image types pots sends, by extension.
+/// The image types sent, by extension.
 fn image_mime(path: &Path) -> Option<&'static str> {
     let extension = path.extension()?.to_str()?.to_ascii_lowercase();
     match extension.as_str() {
@@ -68,7 +68,7 @@ async fn run(
         .await
         .map_err(|error| unreadable(&path, error))?;
     let raw = String::from_utf8_lossy(&bytes);
-    // pots' reader decodes with the BOM skipped, so a file pots considers plain text does
+    // the reader decodes with the BOM skipped, so a file considered plain text does
     // not start with an invisible character here either.
     let text = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
     Ok(Value::String(text_of(text, named, offset, limit)?))
@@ -86,7 +86,7 @@ fn unreadable(path: &Path, error: std::io::Error) -> ToolError {
     ToolError::file_at(code, path, format!("{}: {error}", path.display()))
 }
 
-/// The selected lines, cut to what a model can take, with pots' notices.
+/// The selected lines, cut to what a model can take, with the established notices.
 fn text_of(
     text: &str,
     named: &str,
@@ -99,8 +99,8 @@ fn text_of(
     }
     let total_file_lines = lines.len();
 
-    // pots converts an offset of 1 to line 0 and ignores anything below 1; `limit` is a
-    // count of lines from there, and pots truncates a fractional one toward zero.
+    // an offset of 1 becomes line 0 and anything below 1 is ignored; `limit` is a
+    // count of lines from there, and a fractional one is truncated toward zero.
     let start_line = offset.map_or(0, |offset| (offset as i64).max(1) as usize - 1);
     if start_line >= total_file_lines && total_file_lines > 0 {
         return Err(ToolError::file(

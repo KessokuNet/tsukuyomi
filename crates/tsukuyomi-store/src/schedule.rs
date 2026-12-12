@@ -47,7 +47,7 @@ pub struct Routine {
     pub command: Option<String>,
     /// How long a command firing may run, in milliseconds. `0` is a row
     /// written before the runner existed (or by a caller that gave no
-    /// timeout); the clock bounds such a run by its default (pots' 10m).
+    /// timeout); the clock bounds such a run by its default (10m).
     pub timeout_ms: i64,
     /// note, run or child: which payload this routine carries (0027), as
     /// written by `set_routine`; `None` on a row written before the column.
@@ -171,6 +171,31 @@ impl Arm {
     }
 }
 
+/// One command firing, as the background-job tools read it: its run row
+/// joined to the routine it came from, so a caller names the job by the
+/// routine's name (`bg-<name>`) and reads the command beside its end.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CommandRun {
+    /// `routine_run:<ulid>`.
+    pub id: String,
+    /// `routine:<ulid>`: the routine this firing ran.
+    pub routine: String,
+    /// The routine's name.
+    pub name: String,
+    /// The shell command the firing ran, when the routine carries one.
+    pub command: Option<String>,
+    /// `running`, `exit`, `timeout`, `error` or `stopped` (see
+    /// `routine_run.result`).
+    pub result: String,
+    /// The command's exit code, when it exited.
+    pub exit_code: Option<i64>,
+    /// The command's output tail, as settled by `command_finished`;
+    /// `None` while it runs (the tail is only kept at its end).
+    pub output: Option<String>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub ended_at: Option<DateTime<Utc>>,
+}
+
 /// How a wake's turn ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
@@ -250,7 +275,7 @@ impl Schedule {
 
     /// Arm a timer for `place` at `due`, saying `note`.
     ///
-    /// `request_id` makes it idempotent, as pots does: arming the same id twice gives back the
+    /// `request_id` makes it idempotent: arming the same id twice gives back the
     /// timer that exists rather than a second one, so a retried command does not double-arm.
     /// The id is the reservation for ever — the unique index over it does not care about state,
     /// and a retried command after the timer fired must not become a second reminder.
@@ -599,7 +624,7 @@ impl Schedule {
         created(&answer).ok_or_else(|| Error::Store("the database made no run".into()))
     }
 
-    /// Settle a command firing (pots' `finish`): the run row says how it
+    /// Settle a command firing (the `finish` operation): the run row says how it
     /// ended — `exit` with its code, `timeout`, or `error` with why in
     /// `output` — `ended_at` is stamped, and `failing` becomes `failing`
     /// (cleared by a success, set by a failure). When `wake` is given its
@@ -645,7 +670,7 @@ impl Schedule {
     }
 
     /// Settle command runs a dead process left `running` as `stopped`
-    /// (pots' startup settle), returning how many. Called once, at start,
+    /// (the startup settle), returning how many. Called once, at start,
     /// beside `requeue`: the rows are the queue, so a run nobody is
     /// executing must not keep its routine busy for ever.
     pub async fn settle_running_runs(&self) -> Result<usize> {
@@ -665,7 +690,7 @@ impl Schedule {
     /// firing it again would queue a second turn behind the first.
     pub async fn routine_busy(&self, routine: &str) -> Result<bool> {
         // A command still running (its row says so) is busy exactly as a
-        // wake still waiting is: pots skips a firing while the last run
+        // wake still waiting is: a firing is skipped while the last run
         // runs, command or wake alike.
         let running = self
             .store
@@ -855,6 +880,94 @@ impl Schedule {
             .unwrap_or(0) as usize)
     }
 
+    /// The most recent background command runs, newest first: firings of
+    /// the routines the `background` tool names `bg-<name>`, which is the
+    /// whole of what marks a command routine as a job rather than a
+    /// schedule somebody armed on purpose (there is no jobs table, and a
+    /// name prefix is the marker that already exists). The prefix filter
+    /// is this module's, over the routine rows, not the query's.
+    pub async fn command_runs(&self, limit: usize) -> Result<Vec<CommandRun>> {
+        let routines: Vec<String> = self
+            .routines()
+            .await?
+            .into_iter()
+            .filter(|routine| routine.name.starts_with("bg-"))
+            .map(|routine| routine.id)
+            .collect();
+        if routines.is_empty() {
+            return Ok(Vec::new());
+        }
+        let answer = self
+            .store
+            .execute(&format!(
+                "SELECT <string> id AS id, <string> routine AS routine_id, \
+                 routine.name AS routine_name, routine.command AS command, result, \
+                 exit_code, output, started_at, ended_at FROM routine_run \
+                 WHERE routine IN {} ORDER BY started_at DESC LIMIT {};",
+                Value::Array(routines.into_iter().map(Value::String).collect()),
+                limit,
+            ))
+            .await?;
+        Ok(answer
+            .as_array()
+            .map(|rows| rows.iter().filter_map(command_run).collect())
+            .unwrap_or_default())
+    }
+
+    /// One command run by its `routine_run:<ulid>` id.
+    pub async fn command_run(&self, id: &str) -> Result<Option<CommandRun>> {
+        let answer = self
+            .store
+            .execute(&format!(
+                "SELECT <string> id AS id, <string> routine AS routine_id, \
+                 routine.name AS routine_name, routine.command AS command, result, \
+                 exit_code, output, started_at, ended_at FROM routine_run \
+                 WHERE id = {} LIMIT 1;",
+                record_in("routine_run", id)?
+            ))
+            .await?;
+        Ok(answer
+            .as_array()
+            .and_then(|rows| rows.first())
+            .and_then(command_run))
+    }
+
+    /// The latest command run of the routine named `name`, when it has
+    /// run: what a job name resolves to when callers hold the name
+    /// `background` gave them rather than a run id.
+    pub async fn latest_command_run(&self, name: &str) -> Result<Option<CommandRun>> {
+        let answer = self
+            .store
+            .execute(&format!(
+                "SELECT <string> id AS id, <string> routine AS routine_id, \
+                 routine.name AS routine_name, routine.command AS command, result, \
+                 exit_code, output, started_at, ended_at FROM routine_run \
+                 WHERE routine.name = {} ORDER BY started_at DESC LIMIT 1;",
+                json!(name)
+            ))
+            .await?;
+        Ok(answer
+            .as_array()
+            .and_then(|rows| rows.first())
+            .and_then(command_run))
+    }
+
+    /// The routine named `name`, when there is one.
+    pub async fn routine_by_name(&self, name: &str) -> Result<Option<Routine>> {
+        let answer = self
+            .store
+            .execute(&format!(
+                "SELECT <string> id AS id, name, place, note, brief, command, kind, profile, enabled, timeout_ms, every_ms, next_at, cron, tz, failing \
+                 FROM routine WHERE name = {} LIMIT 1;",
+                json!(name)
+            ))
+            .await?;
+        Ok(answer
+            .as_array()
+            .and_then(|rows| rows.first())
+            .and_then(routine))
+    }
+
     /// The routines that came due at or before `now`.
     pub async fn due_routines(&self, now: DateTime<Utc>, limit: usize) -> Result<Vec<Routine>> {
         let answer = self
@@ -986,6 +1099,38 @@ fn routine(row: &Value) -> Option<Routine> {
         cron: row.get("cron").and_then(Value::as_str).map(str::to_string),
         tz: row.get("tz").and_then(Value::as_str).map(str::to_string),
         failing: row.get("failing").and_then(Value::as_bool).unwrap_or(false),
+    })
+}
+
+fn command_run(row: &Value) -> Option<CommandRun> {
+    let started = |key: &str| {
+        row.get(key)
+            .and_then(Value::as_str)
+            .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
+            .map(|at| at.with_timezone(&Utc))
+    };
+    Some(CommandRun {
+        id: row.get("id")?.as_str()?.to_string(),
+        routine: row
+            .get("routine_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        name: row
+            .get("routine_name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        command: row.get("command").and_then(Value::as_str).map(str::to_string),
+        result: row
+            .get("result")
+            .and_then(Value::as_str)
+            .unwrap_or("running")
+            .to_string(),
+        exit_code: row.get("exit_code").and_then(Value::as_i64),
+        output: row.get("output").and_then(Value::as_str).map(str::to_string),
+        started_at: started("started_at"),
+        ended_at: started("ended_at"),
     })
 }
 

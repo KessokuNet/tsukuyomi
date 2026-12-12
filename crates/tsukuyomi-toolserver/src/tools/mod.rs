@@ -2,25 +2,25 @@
 //!
 //! # The built-ins, and where they come from
 //!
-//! pots (`src/agent/`, and pi-durable's `tools/` under it) already has these tools and
-//! their JSON shapes are what its models and code-mode scripts are written against, so
+//! These tools already exist, and
+//! their JSON shapes are what models and code-mode scripts are written against, so
 //! this crate keeps them:
 //!
-//! | tool | faithful to pots | deliberately different |
+//! | tool | kept as established | deliberately different |
 //! |------|------------------|------------------------|
-//! | `read` | `path`/`offset` (1-indexed)/`limit`, 2000 lines or 50 KB truncated from the head, the same continuation notices, images as an `{type, data, mimeType}` block | no image resizing (pots resizes for the model before sending); a BOM is dropped instead of shown |
+//! | `read` | `path`/`offset` (1-indexed)/`limit`, 2000 lines or 50 KB truncated from the head, the same continuation notices, images as an `{type, data, mimeType}` block | no image resizing (images are resized for the model before sending); a BOM is dropped instead of shown |
 //! | `write` | creates parents, overwrites, `Successfully wrote to <path>` | — |
-//! | `edit` | exact text only, every `oldText` unique and non-overlapping, pots' error wording verbatim | no fuzzy fallback (pots retries with normalized quotes, dashes and trailing space); no diff in the answer |
-//! | `grep` | runs `rg --json` with pots' flags, its output format `path:line: text`, the match limit, context window and truncation notices | — |
+//! | `edit` | exact text only, every `oldText` unique and non-overlapping, the error wording verbatim | no fuzzy fallback (a retry with normalized quotes, dashes and trailing space is absent); no diff in the answer |
+//! | `grep` | runs `rg --json` with the established flags, its output format `path:line: text`, the match limit, context window and truncation notices | — |
 //! | `find` | glob relative to the search path, paths relative to it, 1000 results, the same notices | walks with the `ignore` crate instead of `fd` (fd is not installed everywhere, `ignore` is the engine behind it), `.git` itself is skipped |
 //! | `bash` | `bash -c`, combined stdout and stderr, the last 2000 lines or 50 KB retained, the full output spilled to a file when it is cut, `timeout` in seconds | notices (`Full output: …`, `Command exited with code N`) go in the text, because the wire has no diagnostics channel; output streams as `event` frames while the command runs |
 //!
 //! # What a call answers
 //!
-//! The `value` of a `result` frame is one JSON value, and it is the shape pots defines for
-//! the tool where pots defines one: `read` a string (or the image block), `write` a string,
-//! `grep` and `find` their text, `bash` pots' own `{output, truncated, fullOutputPath?,
-//! exitCode}`. `edit` has no pots shape of its own — pots puts its message in the content
+//! The `value` of a `result` frame is one JSON value, and it is the shape defined for
+//! the tool where one is defined: `read` a string (or the image block), `write` a string,
+//! `grep` and `find` their text, `bash` the `{output, truncated, fullOutputPath?,
+//! exitCode}`. `edit` has no shape of its own — its message goes in the content
 //! and a diff in `details` — so it answers `{output, path, replacements, firstChangedLine}`.
 
 pub mod bash;
@@ -207,7 +207,7 @@ impl ToolError {
 
 /// A tool call's arguments, checked as they are read.
 ///
-/// pots does the same thing in `Args` (`src/agent/tool-host.ts`): a client this host does
+/// the same thing is done in `Args`: a client this host does
 /// not recognise is a mistake, not a caller, so a wrong shape is a protocol failure with
 /// the key's name in it.
 #[derive(Debug, Clone, Copy)]
@@ -345,7 +345,7 @@ impl Default for Registry {
 }
 
 impl Registry {
-    /// The six built-ins of pots, and `python_codemode` beside them.
+    /// The six built-ins, and `python_codemode` beside them.
     pub fn builtin() -> Self {
         Self::of(vec![
             Box::new(read::Read),
@@ -464,7 +464,7 @@ impl Registry {
 }
 
 /// A tool's schema: every built-in takes an object, and unknown keys are passed over as
-/// pots passes them over (`{open: true}`), so a caller that adds a hint does not fail.
+/// they are passed over (`{open: true}`), so a caller that adds a hint does not fail.
 pub(crate) fn schema(properties: Value, required: &[&str]) -> Value {
     let mut object = json!({
         "type": "object",

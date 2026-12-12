@@ -1,6 +1,6 @@
 //! The bot's memory and its own tables, as the memory tools reach them.
 //!
-//! Three doors, as in pots, all over the HTTP `/sql` endpoint:
+//! Three doors, all over the HTTP `/sql` endpoint:
 //!
 //! * [`Memories::sql`] — SurrealQL as the bot writes it, every statement's answer back. The
 //!   database is freeform on purpose: the bot makes a table when the data needs one and
@@ -8,7 +8,7 @@
 //! * [`Memories::remember`] and [`Memories::forget`] — one fact in `memory`, kept on purpose,
 //!   optionally `about` a person.
 //! * [`Memories::recall`] — fulltext over `memory` and over every other table the bot has
-//!   given a `FULLTEXT` index, one pass per indexed column, merged by reciprocal rank as pots'
+//!   given a `FULLTEXT` index, one pass per indexed column, merged by reciprocal rank as the
 //!   `db_recall` merges. A table the bot makes becomes searchable the moment it indexes a
 //!   column; nothing has to be registered.
 //!
@@ -17,13 +17,13 @@
 //! the kept texts nearest in meaning, the transcript's words among them, fused with the word
 //! passes by the same rank.
 //!
-//! Fusion is pots' `db_recall` merge, then a rerank over the signals the passes already
+//! Fusion is the `db_recall` merge, then a rerank over the signals the passes already
 //! produced: each candidate's evidence is its best BM25 score, saturated, or its cosine
 //! similarity, the two combined when both matched; the exposed score blends that evidence
 //! with the fused rank. Candidates below [`RELEVANCE_FLOOR`] are dropped — similarity always
 //! has a best match, and a best match is not an answer. Within a score band the count of
-//! recalls that have returned the record (`memory_hit`, pots' hit counts) and then recency
-//! order the rest, which is pots' `byUse`. A vector whose hash no longer matches its row's
+//! recalls that have returned the record (`memory_hit`, the hit counts) and then recency
+//! order the rest, which is the `byUse` ordering. A vector whose hash no longer matches its row's
 //! text is not served at all (see [`crate::embedding`]); the row may still be found by words.
 
 use std::collections::HashMap;
@@ -42,12 +42,12 @@ use crate::{StatementResult, SurrealRunStore};
 /// showing a rule the turn already reads. The bot reads the log with SQL when it wants it.
 const UNSEARCHED: &[&str] = &["entry", "span", "trace", "step", "tool_call", "rule"];
 
-/// Reciprocal rank fusion's constant, pots' and the literature's.
+/// Reciprocal rank fusion's constant, the literature's and this store's.
 const RRF_K: f64 = 60.0;
 
 /// The relevance floor, on the reranked score in [`Hit::score`]: below this a candidate is
 /// the store answering a question it has nothing for, and is not returned — to the `recall`
-/// tool or to a turn's auto-recall card alike. Pots' version is its memory backend's
+/// tool or to a turn's auto-recall card alike. The earlier version used a memory backend's
 /// `MIN_SCORE` (0.55 on that backend's similarity); ours is on the blended score below, so
 /// 0.40 there is the same refusal of nearest-neighbour noise: a lone far vector match or one
 /// weak common word cannot reach it, a real match on either signal can.
@@ -64,7 +64,7 @@ const EVIDENCE_WEIGHT: f64 = 0.75;
 /// says something, not one common word in a long text.
 const BM25_SCALE: f64 = 0.3;
 
-/// Scores within this of each other are the same band when ordering, as pots' `byUse`:
+/// Scores within this of each other are the same band when ordering, as the `byUse` ordering:
 /// the store's decimals are noise, a record's use is not.
 const BAND: f64 = 0.05;
 
@@ -365,7 +365,7 @@ impl Memories {
         }
         // Rerank, drop what is below the floor, then attach the counts of previous
         // recalls: within a score band, what has answered more — and then what is
-        // newer — comes first, pots' `byUse`.
+        // newer — comes first, the `byUse` order.
         let mut hits = rerank(fused.into_values().collect());
         let ids: Vec<String> = hits.iter().map(|hit| hit.id.clone()).collect();
         let counts = self.hit_counts(&ids).await;
@@ -376,7 +376,7 @@ impl Memories {
         hits.truncate(limit);
         span.record("hits", hits.len());
         // This recall returning them is a use; a count not made never fails the read
-        // it came from, as pots' `MemoryHits` insists.
+        // it came from, as the hit record requires.
         let shown: Vec<String> = hits.iter().map(|hit| hit.id.clone()).collect();
         self.record_hits(&shown).await;
         Ok(hits)
@@ -606,7 +606,7 @@ fn rerank(mut hits: Vec<Hit>) -> Vec<Hit> {
 
 /// Best first, within a score band: the record that has answered more recalls
 /// first, then the newer, then the exact score, then the id so the order is
-/// stable. Pots' `byUse`, with the fused blend as the score it bands.
+/// stable. The `byUse` ordering, with the fused blend as the score it bands.
 fn order(hits: &mut [Hit]) {
     let band = |hit: &Hit| (hit.score / BAND).round() as i64;
     hits.sort_by(|a, b| {

@@ -1,6 +1,6 @@
 //! `write`: a whole file, parents and all.
 //!
-//! pots' `write` in one sentence: create the file if it is not there, overwrite it if it
+//! The `write` rule in one sentence: create the file if it is not there, overwrite it if it
 //! is, make the parent directories, answer `Successfully wrote to <path>`.
 
 use std::path::Path;

@@ -107,7 +107,7 @@ impl Auth {
         }
     }
 
-    /// Read an auth from a pots-style value: an already-encoded Basic credential, a
+    /// Read an auth from a legacy-style value: an already-encoded Basic credential, a
     /// `user:password`, or a token with a scheme in front of it.
     pub fn from_secret(secret: &str) -> Self {
         let secret = secret.trim();
@@ -148,7 +148,7 @@ pub struct SurrealConfig {
 }
 
 impl SurrealConfig {
-    /// The configuration pots itself uses, from the environment: `SURREAL_URL` (default
+    /// The configuration the legacy runtime itself uses, from the environment: `SURREAL_URL` (default
     /// `https://surreal.chi1.cappuchino.xyz`), `SURREAL_NS` and `SURREAL_DB` (default
     /// `kaguya`), and `SURREALDB_AUTH` (or `SURREAL_AUTH`) for the credential — the same
     /// variable name `/var/lib/kaguya/.pots/secrets/surrealdb-kaguya.env` holds.

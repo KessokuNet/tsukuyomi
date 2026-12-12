@@ -1,6 +1,6 @@
 //! Artifacts: a file kept past the message it came in with, on a SurrealDB bucket.
 //!
-//! The shape is pots' (`src/core/artifacts.ts`, `src/core/surreal-bucket.ts` in that tree),
+//! The shape is the established one,
 //! with the rows on this schema's typed client instead of a second connection:
 //!
 //! * **An artifact is its content.** The record's id is the first 16 hex characters of
@@ -22,7 +22,7 @@
 //!
 //! The bucket is the schema's, not this module's: `0029_artifact_bucket.surql` defines
 //! `artifacts` over the server's global bucket, and this store only ever addresses
-//! that one bucket, by [`BUCKET`]. Defining it lazily here, as pots' bucket client
+//! that one bucket, by [`BUCKET`]. Defining it lazily here, as a bucket client
 //! does, would put a second copy of the backend beside the schema's; a server without
 //! the bucket answers the file calls with that said plainly. File changes are not
 //! transactional in SurrealDB, which is why the orderings above are spelled out per
@@ -30,9 +30,13 @@
 //!
 //! Deliberately absent, as in the schema: publishing (a share id of its own, checked
 //! per viewer — that belongs to a web surface tsukuyomi does not have) and signed
-//! URLs. The tools themselves are also not here: this crate owns the store and never
-//! builds a prompt, so `artifact_put` and its siblings join the memory tools when
-//! their path semantics are settled, over exactly this API.
+//! URLs. The tools over this API (`artifact_put` and its siblings) live with the
+//! memory tools in the `tsukuyomi` crate, which is where prompts are built; this
+//! crate owns the store and never builds one. Beside put/get/list/delete it offers
+//! the linkage those tools and the A2A wire need: [`Artifacts::link`] writes the
+//! `carried` edge from a message to a file, [`Artifacts::latest_entry`] names the
+//! message a put lands on, and [`Artifacts::for_conversation`] reads a
+//! conversation's carried artifacts back.
 
 use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
@@ -49,7 +53,7 @@ use crate::typed::TypedStore;
 pub const BUCKET: &str = "artifacts";
 
 /// The largest artifact: the bytes are held in memory to be hashed and again to be
-/// sent, as in pots.
+/// sent.
 pub const MAX_ARTIFACT_BYTES: usize = 64 * 1024 * 1024;
 
 /// What [`Artifacts::put`] is asked to keep, beside the bytes themselves.
@@ -211,8 +215,7 @@ impl Artifacts {
 
     /// What artifacts exist, newest first, without fetching any bytes: `about`
     /// keeps only those whose name or description contains it (case-insensitive),
-    /// `since` only those first kept on or after it. `limit` is held to 1..=100, as
-    /// pots holds it.
+    /// `since` only those first kept on or after it. `limit` is held to 1..=100 here.
     pub async fn list(
         &self,
         about: Option<&str>,
@@ -272,6 +275,117 @@ impl Artifacts {
         Ok(Some(removed))
     }
 
+    /// Link `artifact` to the message `entry`: `entry->carried->artifact`, the
+    /// schema's "a message carried this file" (0005). Idempotent — linking the
+    /// same pair again writes nothing — so a retried put after a crash does not
+    /// stack duplicate edges. `at` is the schema's readonly default, so the edge
+    /// is written bare, as `RELATE $a->about->$b` is written for memories.
+    pub async fn link(&self, entry: RecordId, artifact: RecordId) -> Result<()> {
+        let mut response = self
+            .store
+            .client()
+            .query(
+                "SELECT VALUE id FROM carried WHERE in = $entry AND out = $artifact LIMIT 1;",
+            )
+            .bind(("entry", entry.clone()))
+            .bind(("artifact", artifact.clone()))
+            .await
+            .map_err(store_err("reading the carried links"))?;
+        let linked: Vec<RecordId> = response
+            .take(0)
+            .map_err(store_err("reading the carried links"))?;
+        if !linked.is_empty() {
+            return Ok(());
+        }
+        self.store
+            .client()
+            .query("RELATE $entry->carried->$artifact;")
+            .bind(("entry", entry))
+            .bind(("artifact", artifact))
+            .await
+            .map_err(store_err("linking the artifact to its message"))?
+            .check()
+            .map_err(store_err("linking the artifact to its message"))?;
+        Ok(())
+    }
+
+    /// The latest entry of the conversation `key`: the message a put during a
+    /// turn links to. Entries are written by the loop's saves, so mid-turn this
+    /// is the last message already stored — the brief's or an earlier step's,
+    /// never the in-progress answer, which has no row yet. `None` when the
+    /// conversation is unknown or has no entries.
+    pub async fn latest_entry(&self, key: &str) -> Result<Option<RecordId>> {
+        let Some(conversation) = self.conversation_id(key).await? else {
+            return Ok(None);
+        };
+        let mut response = self
+            .store
+            .client()
+            .query(
+                "SELECT VALUE id FROM entry WHERE conversation = $c ORDER BY seq DESC LIMIT 1;",
+            )
+            .bind(("c", conversation))
+            .await
+            .map_err(store_err("finding the conversation's latest entry"))?;
+        let rows: Vec<RecordId> = response
+            .take(0)
+            .map_err(store_err("finding the conversation's latest entry"))?;
+        Ok(rows.into_iter().next())
+    }
+
+    /// The artifacts the conversation `key` carried, in the order its messages
+    /// first carried them, each once. One conversation is one task's or one
+    /// chat's transcript, so this is every `carried` edge from its entries —
+    /// the brief's through the result's. Rows only, no bytes; [`Artifacts::get`]
+    /// fetches (and hash-checks) any one of them. An unknown conversation has
+    /// carried nothing.
+    pub async fn for_conversation(&self, key: &str) -> Result<Vec<Artifact>> {
+        let Some(conversation) = self.conversation_id(key).await? else {
+            return Ok(Vec::new());
+        };
+        let mut response = self
+            .store
+            .client()
+            .query(
+                "SELECT VALUE out FROM carried \
+                 WHERE in IN (SELECT VALUE id FROM entry WHERE conversation = $c) \
+                 ORDER BY at ASC;",
+            )
+            .bind(("c", conversation))
+            .await
+            .map_err(store_err("reading the conversation's carried artifacts"))?;
+        let linked: Vec<RecordId> = response
+            .take(0)
+            .map_err(store_err("reading the conversation's carried artifacts"))?;
+        let mut artifacts = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for record in linked {
+            if !seen.insert(record.clone()) {
+                continue;
+            }
+            if let Some(row) = self.store.select::<Artifact>(record).await? {
+                artifacts.push(row);
+            }
+        }
+        Ok(artifacts)
+    }
+
+    /// The conversation row for `key`, or `None` when there is none. Read-only:
+    /// unlike the run store, this module never creates a conversation — a put
+    /// naming an unknown place links nowhere and says so, rather than
+    /// inventing a transcript to link into.
+    async fn conversation_id(&self, key: &str) -> Result<Option<RecordId>> {
+        let mut response = self
+            .store
+            .client()
+            .query("SELECT VALUE id FROM conversation WHERE key = $key LIMIT 1;")
+            .bind(("key", key.to_string()))
+            .await
+            .map_err(store_err("finding the conversation"))?;
+        let rows: Vec<RecordId> = response.take(0).map_err(store_err("finding the conversation"))?;
+        Ok(rows.into_iter().next())
+    }
+
     /// Write `bytes` at `key` in the bucket. A file change takes effect at once and
     /// is not part of any transaction, so this is its own statement, never folded
     /// into one with the record's.
@@ -309,7 +423,7 @@ impl Artifacts {
             Value::Bytes(bytes) => Ok(Some(bytes.into_inner().to_vec())),
             Value::None => Ok(None),
             other => Err(Error::Store(format!(
-                "reading the artifact's bytes: the bucket answered {other}"
+                "reading the artifact's bytes: the bucket answered {other:?}"
             ))),
         }
     }
@@ -344,7 +458,7 @@ fn digest(bytes: &[u8]) -> String {
 }
 
 /// An artifact id: the first 16 hex characters of its sha256, which is also its
-/// record key — short enough for a memory to hold, as pots mints it.
+/// record key — short enough for a memory to hold.
 fn key_of_content(sha256: &str) -> String {
     sha256[..16].to_string()
 }
@@ -384,7 +498,7 @@ fn given(value: Option<&str>) -> Option<String> {
 }
 
 /// A content type from a file's extension, for the common ones; the rest is opaque
-/// bytes, as pots types them.
+/// bytes, typed as such.
 fn content_type_of(name: &str) -> &'static str {
     let extension = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
     match extension.as_str() {

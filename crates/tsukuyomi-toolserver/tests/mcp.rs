@@ -88,6 +88,8 @@ fn fake(name: &str) -> (Scratch, McpServerConfig) {
         args: vec![script.display().to_string()],
         env: BTreeMap::new(),
         url: None,
+        bearer_token_env: None,
+        bearer_token_file: None,
     };
     (directory, config)
 }
@@ -136,6 +138,8 @@ async fn a_server_that_will_not_start_is_left_out_and_nothing_else_fails() {
         args: Vec::new(),
         env: BTreeMap::new(),
         url: None,
+        bearer_token_env: None,
+        bearer_token_file: None,
     };
     let host = McpHost::connect(&[broken]).await;
     assert!(
@@ -152,22 +156,180 @@ async fn a_server_that_will_not_start_is_left_out_and_nothing_else_fails() {
     );
 }
 
+/// One HTTP connection to the fake endpoint below: read one request (headers, then
+/// the body its `content-length` names), note the `Authorization` it carried, and
+/// answer it as a stateless streamable-HTTP MCP server answers — JSON for
+/// `initialize` and `tools/list`, one SSE event for `tools/call`, `202` for a
+/// notification. The bearer token in the config is what the test is really about:
+/// the fake records it, and the test asserts on it.
+async fn fake_http_connection(
+    mut stream: tokio::net::TcpStream,
+    authorizations: Arc<std::sync::Mutex<Vec<String>>>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut buffer = Vec::new();
+    let header_end = loop {
+        if buffer.len() >= 4
+            && let Some(position) = buffer.windows(4).position(|window| window == b"\r\n\r\n")
+        {
+            break position;
+        }
+        let mut chunk = [0u8; 1024];
+        match stream.read(&mut chunk).await {
+            Ok(0) | Err(_) => return,
+            Ok(read) => buffer.extend_from_slice(&chunk[..read]),
+        }
+    };
+    let headers = String::from_utf8_lossy(&buffer[..header_end]).into_owned();
+    let mut content_length = 0usize;
+    let mut authorization = None;
+    for line in headers.lines().skip(1) {
+        if let Some((name, value)) = line.split_once(':') {
+            match name.trim().to_ascii_lowercase().as_str() {
+                "content-length" => content_length = value.trim().parse().unwrap_or(0),
+                "authorization" => authorization = Some(value.trim().to_string()),
+                _ => {}
+            }
+        }
+    }
+    let body_start = header_end + 4;
+    while buffer.len() < body_start + content_length {
+        let mut chunk = [0u8; 1024];
+        match stream.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(read) => buffer.extend_from_slice(&chunk[..read]),
+        }
+    }
+    let body_end = (body_start + content_length).min(buffer.len());
+    let body = &buffer[body_start..body_end];
+    let message: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+    if let Some(token) = authorization {
+        authorizations
+            .lock()
+            .expect("the recorded authorizations")
+            .push(token);
+    }
+
+    let identifier = message.get("id").cloned();
+    let response = match (message.get("method").and_then(Value::as_str), identifier) {
+        (_, None) => "HTTP/1.1 202 Accepted\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string(),
+        (Some("initialize"), Some(identifier)) => {
+            let version = message
+                .pointer("/params/protocolVersion")
+                .cloned()
+                .unwrap_or_else(|| json!("2025-06-18"));
+            http_json(&json!({
+                "jsonrpc": "2.0", "id": identifier, "result": {
+                    "protocolVersion": version,
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "fake-http", "version": "0"},
+                }
+            }))
+        }
+        (Some("tools/list"), Some(identifier)) => http_json(&json!({
+            "jsonrpc": "2.0", "id": identifier, "result": {"tools": [{
+                "name": "echo",
+                "description": "say it back",
+                "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]},
+            }]}
+        })),
+        (Some("tools/call"), Some(identifier)) => {
+            let text = message
+                .pointer("/params/arguments/text")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let event = json!({
+                "jsonrpc": "2.0", "id": identifier, "result": {
+                    "content": [{"type": "text", "text": format!("echo: {text}")}],
+                }
+            });
+            format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncache-control: no-cache\r\nconnection: close\r\n\r\ndata: {event}\n\n"
+            )
+        }
+        (_, Some(identifier)) => http_json(&json!({
+            "jsonrpc": "2.0", "id": identifier,
+            "error": {"code": -32601, "message": "no such method"}
+        })),
+    };
+    let _ = stream.write_all(response.as_bytes()).await;
+    let _ = stream.flush().await;
+}
+
+/// A JSON response carried on one connection that then closes.
+fn http_json(message: &Value) -> String {
+    let body = message.to_string();
+    format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
 #[tokio::test]
-async fn an_http_server_says_it_is_not_wired_yet() {
+async fn an_http_mcp_server_is_listed_and_called_through_the_registry() {
+    let directory = scratch("http");
+    let token_file = directory.join("token.txt");
+    std::fs::write(&token_file, "http-test-token\n").expect("a token file");
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a listener on loopback");
+    let address = listener.local_addr().expect("the listener's address");
+    let authorizations = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&authorizations);
+    let serving = tokio::spawn(async move {
+        loop {
+            match listener.accept().await {
+                Ok((stream, _)) => {
+                    let recorded = Arc::clone(&recorded);
+                    tokio::spawn(async move { fake_http_connection(stream, recorded).await });
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
     let http = McpServerConfig {
-        name: "exa".to_string(),
+        name: "remote".to_string(),
         command: None,
         args: Vec::new(),
         env: BTreeMap::new(),
-        url: Some("https://mcp.example/mcp".to_string()),
+        url: Some(format!("http://{address}/mcp")),
+        bearer_token_env: None,
+        bearer_token_file: Some(token_file),
     };
-    let error = http.transport().expect("a transport");
-    assert!(matches!(
-        error,
-        tsukuyomi_toolserver::config::Transport::Http { .. }
-    ));
-    let host = McpHost::connect(&[http]).await;
-    assert!(host.definitions().is_empty(), "and it is not advertised");
+    let host = Arc::new(McpHost::connect(&[http]).await);
+    let registry = Registry::builtin().with_mcp(Arc::clone(&host));
+
+    let tools = registry.definitions();
+    let names: Vec<&str> = tools.iter().map(|tool| tool.name.as_str()).collect();
+    assert!(
+        names.contains(&"remote.echo"),
+        "the HTTP server's tool is advertised under its prefix: {names:?}"
+    );
+    let echo = tools
+        .iter()
+        .find(|tool| tool.name == "remote.echo")
+        .expect("the echo tool");
+    assert_eq!(echo.description, "say it back");
+    assert_eq!(echo.parameters["required"], json!(["text"]));
+
+    let session = Session::new("/var/tmp");
+    let answer = registry
+        .call("remote.echo", &json!({"text": "hi"}), &session, None)
+        .await
+        .expect("a proxied call");
+    assert_eq!(answer, Value::String("echo: hi".to_string()));
+
+    let authorizations = authorizations.lock().expect("the recorded authorizations");
+    assert!(
+        !authorizations.is_empty()
+            && authorizations.iter().all(|seen| seen == "Bearer http-test-token"),
+        "every request carried the token the config named by file: {authorizations:?}"
+    );
+    drop(authorizations);
+    serving.abort();
 }
 
 #[tokio::test]
