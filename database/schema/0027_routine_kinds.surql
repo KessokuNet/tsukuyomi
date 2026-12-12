@@ -14,6 +14,7 @@
 -- before this migration fires as it always did.
 
 DEFINE FIELD IF NOT EXISTS enabled ON routine TYPE bool DEFAULT true
+  MIGRATE EXISTING ROWS AS enabled_before_0027 USING <bool> $value FALLBACK true
   COMMENT 'Whether the scheduler fires this routine; FALSE holds it without deleting it.';
 DEFINE FIELD IF NOT EXISTS kind ON routine TYPE option<string>
   COMMENT 'note, run or child: which payload this routine carries.';

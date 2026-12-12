@@ -45,13 +45,13 @@ use tsukuyomi_core::{
 use tsukuyomi_store::{Held, Memories};
 use tsukuyomi_store::verdict::Kept;
 
-use crate::channels::{Arrival, CompactError, ContextId, Steer, TurnError, Turns, Watchers};
+use crate::channels::{CompactError, ContextId, Message, Steer, TurnError, Turns, Watchers};
 use crate::judge::{Judge, Line, Verdict};
 use crate::prompt::Prompt;
 use crate::recall::Recall;
 use crate::rules::Rules;
 
-/// How many of a channel's last messages the judge is shown, as pots' `judgeContextMessages`.
+/// How many of a channel's last messages the judge is shown, the `judgeContextMessages` count.
 const RECENT: usize = 20;
 /// How many declined messages a channel keeps for its next turn.
 const UNREAD: usize = 50;
@@ -76,7 +76,7 @@ pub struct Agent {
     /// What the host serves, asked once: a run advertises the catalogue it started with.
     tools: Vec<ToolDef>,
     /// Who decides an overheard batch. `None`: every message wakes the bot, which decides
-    /// for itself whether to say anything (pots' `off`).
+    /// for itself whether to say anything (the `off` setting).
     judge: Option<Judge>,
     /// Where the judge's verdicts are kept, one per message. `None` keeps none.
     verdicts: Option<Memories>,
@@ -154,7 +154,7 @@ impl Agent {
     }
 
     /// The verdict already kept for every one of `messages`, as one: each answer the lowest
-    /// of theirs, as pots takes a batch's. `None` when any has none, or the store cannot say.
+    /// of theirs, the lowest of the batch. `None` when any has none, or the store cannot say.
     async fn kept(&self, context: &ContextId, messages: &[String]) -> Option<Verdict> {
         let store = self.verdicts.as_ref()?;
         let kept = match store.verdicts(context.as_str(), messages).await {
@@ -202,11 +202,11 @@ impl Agent {
 
     /// The gate: whether `arrivals` wake the bot. Addressed, they do; overheard, the judge
     /// says, shown the channel's last messages with these marked new.
-    async fn wakes(&self, context: &ContextId, arrivals: &[Arrival]) -> bool {
+    async fn wakes(&self, context: &ContextId, arrivals: &[Message]) -> bool {
         let Some(judge) = &self.judge else {
             return true;
         };
-        if arrivals.iter().any(|arrival| arrival.addressed) {
+        if arrivals.iter().any(|arrival| arrival.addressed()) {
             return true;
         }
         let messages: Vec<String> = arrivals
@@ -235,8 +235,8 @@ impl Agent {
             .unwrap_or_default();
         conversation.extend(arrivals.iter().map(|arrival| Line {
             id: arrival.message_id.clone(),
-            author: arrival.person.clone(),
-            text: arrival.text.clone(),
+            author: arrival.person().map(str::to_string),
+            text: arrival.text(),
             at: now,
             new: true,
         }));
@@ -288,14 +288,14 @@ impl Agent {
         }
     }
 
-    fn heard(&self, context: &ContextId, arrivals: &[Arrival]) {
+    fn heard(&self, context: &ContextId, arrivals: &[Message]) {
         let now = Utc::now();
         self.remember(
             context,
             arrivals.iter().map(|arrival| Line {
                 id: arrival.message_id.clone(),
-                author: arrival.person.clone(),
-                text: arrival.text.clone(),
+                author: arrival.person().map(str::to_string),
+                text: arrival.text(),
                 at: now,
                 new: false,
             }),
@@ -327,19 +327,20 @@ impl Agent {
     ///
     /// The address is what `send` and `react` take, so the agent can answer or react to a
     /// message; the speaker is how it tells two people in a group apart.
-    fn prompt(arrivals: &[Arrival]) -> String {
+    fn prompt(arrivals: &[Message]) -> String {
         arrivals
             .iter()
             .map(|arrival| {
-                let head = [arrival.message_id.as_deref(), arrival.person.as_deref()]
+                let head = [arrival.message_id.as_deref(), arrival.person()]
                     .into_iter()
                     .flatten()
                     .collect::<Vec<_>>()
                     .join(" ");
+                let text = arrival.text();
                 if head.is_empty() {
-                    arrival.text.clone()
+                    text
                 } else {
-                    format!("[{head}] {}", arrival.text)
+                    format!("[{head}] {text}")
                 }
             })
             .collect::<Vec<_>>()
@@ -402,7 +403,7 @@ impl Turns for Agent {
     async fn turn(
         &self,
         context: &ContextId,
-        arrivals: &[Arrival],
+        arrivals: &[Message],
         watchers: &Watchers,
         steer: &Steer,
     ) -> Result<String, TurnError> {
@@ -436,9 +437,9 @@ impl Turns for Agent {
                     .map(|arrival| {
                         Held::new(
                             arrival.message_id.clone(),
-                            arrival.person.clone(),
-                            arrival.text.clone(),
-                            arrival.addressed,
+                            arrival.person().map(str::to_string),
+                            arrival.text(),
+                            arrival.addressed(),
                         )
                     })
                     .collect();
@@ -458,7 +459,7 @@ impl Turns for Agent {
         // failed or suspended turn simply never releases them, so they
         // stand for the retry with no cache to rebuild.
         let mut held_keys: Vec<serde_json::Value> = Vec::new();
-        let mut held: Vec<Arrival> = Vec::new();
+        let mut held: Vec<Message> = Vec::new();
         // A durable read that fails — a malformed row names itself in the
         // store's error — leaves the rows standing; this turn proceeds
         // without the unread delta, and the failure is in the log by name
@@ -489,19 +490,20 @@ impl Turns for Agent {
                 {
                     continue;
                 }
-                held.push(Arrival {
-                    message_id: row.message_id,
-                    person: row.person,
-                    text: row.text,
-                    addressed: row.addressed,
-                    // Held rows are plain arrivals, judged and replayed as
-                    // text: they carry no sender's tools or answers.
-                    offered: Vec::new(),
-                    tool_answers: Vec::new(),
-                });
+                // Held rows are plain messages, judged and replayed as
+                // text: they carry no sender's tools or answers.
+                let mut held_message = Message::say(row.text);
+                held_message.message_id = row.message_id;
+                if let Some(person) = row.person {
+                    held_message = held_message.by(person);
+                }
+                if !row.addressed {
+                    held_message = held_message.overheard();
+                }
+                held.push(held_message);
             }
         }
-        let batch: Vec<Arrival> = held
+        let batch: Vec<Message> = held
             .iter()
             .cloned()
             .chain(arrivals.iter().cloned())
@@ -609,7 +611,7 @@ impl Turns for Agent {
         if watchers.any() {
             driver = driver.with_events(&emit);
         }
-        // What arrives while the bot works joins this turn, unjudged, as in pots: the bot is
+        // What arrives while the bot works joins this turn, unjudged: the bot is
         // already in the conversation.
         let steer_hook = || {
             let arrived = steer.take();

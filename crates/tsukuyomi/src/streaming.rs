@@ -214,6 +214,113 @@ impl Framer {
     }
 }
 
+/// Coalesces one turn's events into whole progress messages for a surface
+/// that renders a turn as chat messages rather than a stream.
+///
+/// The rule is per model step, decided from the same [`TurnEvent`]s every
+/// wire renders — never per token and never per chunk:
+///
+/// * answer text accumulates for the step being written; reasoning is
+///   ignored (it is internal, and a follower's artifact, not chat) and
+///   tool-argument text is never carried, and neither are tool names:
+///   a tool call contributes nothing to a chat message;
+/// * the first answer chunk of the next step (`append: false`, which the
+///   [`Framer`] emits exactly when a new model call's text begins) proves
+///   the step just ended — in tool calls, or it would have been the
+///   turn's last — and flushes it as one message: the step's own text
+///   only. Tool calls are never posted to chat: a step that said nothing
+///   posts nothing, however many tools it called;
+/// * [`Progress::finish`], at the end of the fragment stream, flushes
+///   only a step that ended in tool calls — a turn that then failed or
+///   stopped waiting on its caller. Text with no tool calls pending at
+///   the end is the finishing step: it is the answer, which the surface
+///   posts itself exactly once, so it is dropped here, never duplicated.
+///
+/// The flush therefore lands when the next step begins, not while its
+/// predecessor's tools run: the event stream carries no tool-batch-end
+/// signal to flush on sooner, and inventing one (a timer, a step event
+/// the driver does not emit) would be a second interpretation of the
+/// fragments. One consequence is accepted: a step that writes its tools
+/// before its text posts that text as its own message when the next step
+/// begins, rather than delaying it to guess which parts a reply will
+/// still write.
+#[derive(Debug, Default)]
+pub struct Progress {
+    /// The current step's accumulated answer text.
+    text: String,
+    /// The current step's tool names, in order, without repeats.
+    tools: Vec<String>,
+}
+
+impl Progress {
+    /// A fresh coalescer for one turn.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The progress message `event` completes, if any: the step it
+    /// supersedes, whole. The event itself starts the next step and is
+    /// accumulated or recorded by this same call, after the flush.
+    pub fn event(&mut self, event: &TurnEvent) -> Option<String> {
+        match event {
+            TurnEvent::Chunk {
+                artifact: ArtifactKind::Answer,
+                text,
+                append: false,
+                ..
+            } => {
+                let flushed = self.take();
+                self.text.push_str(text);
+                flushed
+            }
+            TurnEvent::Chunk {
+                artifact: ArtifactKind::Answer, text, ..
+            } => {
+                self.text.push_str(text);
+                None
+            }
+            TurnEvent::Chunk {
+                artifact:
+                    ArtifactKind::ToolCall {
+                        name, ..
+                    },
+                ..
+            } => {
+                if !name.is_empty() && !self.tools.iter().any(|seen| seen == name) {
+                    self.tools.push(name.clone());
+                }
+                None
+            }
+            // Reasoning is a follower's artifact, not chat; arguments are
+            // the model's writing toward a call, not progress; and the
+            // terminal events carry the answer the surface posts itself.
+            TurnEvent::Chunk { .. } | TurnEvent::Finished { .. } | TurnEvent::Failed { .. } => None,
+        }
+    }
+
+    /// The end of the fragment stream: what a step that ended in tool
+    /// calls (and then failed, or stopped to wait) still owes the place,
+    /// if anything. Text alone is the finishing step — the answer — and
+    /// is dropped.
+    pub fn finish(&mut self) -> Option<String> {
+        if self.tools.is_empty() {
+            self.text.clear();
+            return None;
+        }
+        self.take()
+    }
+
+    /// The pending step as one message, cleared: its own text, when it
+    /// said any. Tool names are tracked only to tell a tool-ended step
+    /// from the finishing answer ([`Progress::finish`]); they are never
+    /// posted — chat sees what the model said, never its tool calls.
+    fn take(&mut self) -> Option<String> {
+        let text = std::mem::take(&mut self.text).trim().to_string();
+        self.tools.clear();
+        (!text.is_empty()).then_some(text)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -8,7 +8,7 @@
 -- Nothing here names the namespace or the database: the runner creates those before it
 -- selects one (see docs/storage.md, "Applying it"), so a file cannot target the wrong one.
 
--- The analyzer is the recipe pots' store already uses (CLASS, not WHITESPACE, so an
+-- The analyzer is the recipe the legacy store already uses (CLASS, not WHITESPACE, so an
 -- address like discord:#1234 is one term and a bot name with a colon still matches). It is
 -- defined per database, so the new namespace needs its own copy under its own name.
 DEFINE ANALYZER IF NOT EXISTS tsukuyomi_text

@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
-"""Import Pots' routines into tsukuyomi's `routine` table (idempotent).
+"""Import the legacy routines into tsukuyomi's `routine` table (idempotent).
 
-Source (read-only): Pots' `pots_bot_routines` rows in the `kaguya` SurrealDB
-namespace, read over HTTP with the local store credential. Pots itself is
+Source (read-only): the `pots_bot_routines` rows in the `kaguya` SurrealDB
+namespace, read over HTTP with the local store credential. The legacy store is
 never written to.
 
 Target: the `tsukuyomi` namespace / `kaguya` database `routine` table — the
 shape `crates/tsukuyomi-store/src/schedule.rs` reads (`command` and
 `timeout_ms` from 0003, `brief` from 0021, `kind` and `enabled` from 0026).
 
-Kinds: Pots' `note`/`run`/`child` map to tsukuyomi's `note`/`command`/`brief`
+Kinds: the source's `note`/`run`/`child` map to tsukuyomi's `note`/`command`/`brief`
 + a `kind` column (`note`/`run`/`child`). Exactly one payload per routine,
-as Pots requires. `place` is written NONE for every row: a `run` keeps its
+as the source requires. `place` is written NONE for every row: a `run` keeps its
 output on its run row and a `child` starts an ephemeral session, but a
 `note` routine wakes nobody until a place is set on its row (the dry run
 says which those are).
@@ -21,13 +21,13 @@ whose firing belongs to the running bot until cutover. The held set is
 tsukuyomi-review-loop (the Delta review megaroutine: its child brief drives
 the migration thread, and firing it from tsukuyomi before tsukuyomi runs
 turns would double-drive the loop) and board-work (child briefs that wake
-Pots' main agent via `pots wake`; until tsukuyomi is the one running turns
+the legacy main agent via `pots wake`; until tsukuyomi is the one running turns
 they would wake the wrong bot). cappy flips `enabled` at cutover.
 
-`next_at` is carried from Pots when present and enabled; held routines keep
-their Pots next time as a record but do not fire while held (the scheduler
+`next_at` is carried from the source when present and enabled; held routines keep
+their source next time as a record but do not fire while held (the scheduler
 settles held firings and never arms their holders). Interval next times are
-recomputed from Pots' value; cron next times are the stored tsukuyomi
+recomputed from the source value; cron next times are the stored tsukuyomi
 mirror, computed by this script's cron evaluator in the machine zone so a
 dry run shows real firings.
 
@@ -229,7 +229,7 @@ def main() -> int:
         kind = "run" if r.get("run") else "child" if r.get("child") else "note"
         payload = r.get("run") or r.get("child") or r.get("note") or ""
         enabled = name not in HELD
-        # next_at: carry Pots' when present; else compute (interval from now, cron after now)
+        # next_at: carry the source's when present; else compute (interval from now, cron after now)
         nxt = parse_instant(r.get("next_at"))
         if nxt is None and r.get("cron"):
             nxt = cron_next(r["cron"], now, None)
@@ -243,7 +243,7 @@ def main() -> int:
             "row": r,
         })
 
-    print(f"pots routines: {len(plan)}  (dry-run={args.dry_run}, target {args.ns}/{args.db}.routine)")
+    print(f"routines: {len(plan)}  (dry-run={args.dry_run}, target {args.ns}/{args.db}.routine)")
     for p in plan:
         r = p["row"]
         nxt = p["next_at"].strftime("%Y-%m-%dT%H:%M:%SZ") if p["next_at"] else "NONE"

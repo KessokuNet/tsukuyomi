@@ -1,7 +1,11 @@
-#![cfg(any())] // timing suite (real-time waits): ignored by default, kept in tree
 //! The timetable against the live server: a timer armed, come due, fired into a wake, taken and
 //! settled, and a routine that repeats.
 //!
+//! No test here waits on real time: each arms its instants relative to an explicit `now`
+//! and asks what is due at that `now`, so the suite runs as fast as the store answers.
+//! The store stays live: `Schedule` speaks HTTP to a server (`SurrealRunStore` is a
+//! reqwest client), so the embedded in-memory engine the artifacts suite uses is not a
+//! drop-in for it — the contract under test is this store's, against a server.
 //! Prints `schedule: SKIPPED` without `SURREALDB_AUTH`; a skip is not a pass.
 
 use chrono::{TimeDelta, Utc};
@@ -60,7 +64,7 @@ async fn a_timer_comes_due_makes_a_wake_and_is_settled() {
     assert!(timer.is_fresh(), "a fresh id arms a timer");
     assert!(timer.id.starts_with("timer:"), "{}", timer.id);
     let timer = timer.id;
-    // Arming the same request twice is one timer, as pots' wakes are.
+    // Arming the same request twice is one timer.
     let again = schedule
         .arm(place, Utc::now(), "say hi", Some("request-1"))
         .await

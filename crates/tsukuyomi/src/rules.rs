@@ -164,7 +164,7 @@ pub fn compose(rows: &[Rule], budget: Option<ContextBudget>) -> Option<String> {
         ));
     }
     block.push('\n');
-    block.push_str(&kept.iter().map(String::as_str).collect::<Vec<_>>().join("\n"));
+    block.push_str(&kept.iter().map(|text| text.as_str()).collect::<Vec<_>>().join("\n"));
     Some(block)
 }
 

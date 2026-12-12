@@ -1,6 +1,6 @@
 -- 0004_trace — one episode, and the spans inside it.
 --
--- This is the shape pots already exports (pots_gw_spans), with two differences that matter
+-- This is the shape the legacy store already exports (pots_gw_spans), with two differences that matter
 -- for a dataset: attributes are data rather than a JSON string in a string column, and a
 -- trace is a row of its own, so "give me every episode that failed" does not mean grouping
 -- spans in the client.

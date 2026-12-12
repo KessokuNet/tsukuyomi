@@ -1,7 +1,7 @@
 -- 0013_sweep_mark — a sweep that walks ids, not time.
 --
 -- `sweep` (0011) holds `at`, the datetime an extraction pass read up to. An import does not
--- walk time: it walks pots' ids, in whatever order they come, and resumes after the last one
+-- walk time: it walks the source's ids, in whatever order they come, and resumes after the last one
 -- it committed. Without somewhere to keep that id, "resumable" was a claim the schema could
 -- not hold — so it gets a column of its own rather than overloading `at` with a string.
 --

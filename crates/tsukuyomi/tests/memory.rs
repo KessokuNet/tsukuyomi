@@ -12,7 +12,7 @@ use rig_core::completion::CompletionRequest;
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 use tsukuyomi::agent::Agent;
-use tsukuyomi::channels::{Arrival, Hub};
+use tsukuyomi::channels::{Hub, Message};
 use tsukuyomi::embed::{Embed, catch_up};
 use tsukuyomi::extract::Extractor;
 use tsukuyomi::memory::MemoryTools;
@@ -488,7 +488,7 @@ async fn a_turn_is_given_what_bears_on_its_batch() {
 
     let recall = Recall::new(memories.clone(), None);
     let section = recall
-        .section(&[Arrival::say(
+        .section(&[Message::say(
             "can we ship the deploy from the release branch?",
         )])
         .await
@@ -496,7 +496,7 @@ async fn a_turn_is_given_what_bears_on_its_batch() {
     assert!(section.contains("[memory]"), "{section}");
     assert!(section.contains("release branch"), "{section}");
     // A batch with nothing to be about asks nothing.
-    assert_eq!(recall.section(&[Arrival::say("ok")]).await, None);
+    assert_eq!(recall.section(&[Message::say("ok")]).await, None);
 
     // And the turn's prompt carries it: the section is a document rig places after the
     // preamble.
@@ -515,7 +515,7 @@ async fn a_turn_is_given_what_bears_on_its_batch() {
     let asked = hub
         .ask(
             "discord:#1",
-            Arrival::say("can we ship the deploy from the release branch?"),
+            Message::say("can we ship the deploy from the release branch?"),
         )
         .await
         .expect("a fresh hub accepts");

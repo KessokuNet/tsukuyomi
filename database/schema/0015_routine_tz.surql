@@ -2,7 +2,7 @@
 --
 -- `cron` (0003) is an expression, but an expression alone does not say nine
 -- o'clock *where*: in this machine's zone, or in the place the routine wakes?
--- Pots answers with the computer's zone, read each time so a clock change
+-- With no zone named, the computer's zone is used, read each time so a clock change
 -- shows at the next start. Here the routine may name its own IANA zone
 -- (`Asia/Tokyo`); NONE means this machine's zone, resolved at compute time
 -- (`crates/tsukuyomi/src/cron.rs`), never stored, so moving the machine

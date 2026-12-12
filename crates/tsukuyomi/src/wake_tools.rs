@@ -1,6 +1,6 @@
 //! Timers and routines as tools: what the agent arms, lists and disarms.
 //!
-//! Pots' `pots__wake` and `pots__routine` in shape, because the arguments are the part a model
+//! Shaped like `pots__wake` and `pots__routine`, because the arguments are the part a model
 //! has seen before: `in`/`at`/`note`/`id`/`list`/`cancel` for a wake, and an `action` with a
 //! name for a routine. What differs is that these take a `place`, because tsukuyomi's tools are
 //! context-free — the model copies the address it is answering in, exactly as it does for
@@ -8,14 +8,31 @@
 //!
 //! Nothing here runs a turn. A timer writes a row; the clock (`clock.rs`) turns what came due
 //! into a wake and hands it to the hub.
+//!
+//! The job tools (`background`, `jobs`, `job_output`, `job_stop`) are this
+//! surface's shell-work half, and they deliberately run on the routine
+//! machinery rather than the task machinery: `background` arms a one-shot
+//! command routine (`bg-<name>`, due now), the clock runs it with its
+//! bounded runner, and the run's row (`routine_run`) is the record — its
+//! output tail, exit code and end. A *task* is model work: an agent in its
+//! own conversation, started with a brief, answering at its end (see
+//! `tasks.rs`). A background job is shell work only — no model, no
+//! conversation of its own, nothing to brief — which is why it is a
+//! routine and not a command-typed task: the routine row already carries
+//! the command, its timeout and exactly-one-payload validation, and its
+//! wake already says how the command ended. The two surfaces meet only
+//! where they should: either can be started from inside the other (a
+//! task's turn carries these tools), and a job's end wakes `place` like
+//! any routine firing.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::{Value, json};
 use tsukuyomi_core::{Error, Result, ToolDef, ToolHost};
-use tsukuyomi_store::schedule::{RoutineSchedule, Schedule};
+use tsukuyomi_store::schedule::{CommandRun, Routine, RoutineSchedule, Schedule};
 
 use crate::scheduler::CronTrigger;
 
@@ -25,7 +42,7 @@ const LONGEST: TimeDelta = TimeDelta::days(365);
 /// How many a routine may repeat by: one second. Anything shorter is a spin, not a schedule.
 const SHORTEST_MS: i64 = 1_000;
 /// How long a command run may take when the routine gives no `timeout`:
-/// pots' default for a `--run` routine (`routines.ts`).
+/// the default for a `--run` routine.
 const DEFAULT_TIMEOUT_MS: i64 = 10 * 60_000;
 
 /// The `wake` and `routine` tools, beside every tool `tools` serves.
@@ -35,6 +52,11 @@ pub struct WakeTools {
     /// Where cron schedules are mirrored when the backend is `nats`; the
     /// clock reconciles any publish this misses.
     trigger: Option<Arc<dyn CronTrigger>>,
+    /// The clock's registry of running commands, shared with it at
+    /// wiring: what `job_stop` signals to end a running job for real.
+    /// `None` (unwired) means a running job cannot be stopped from here,
+    /// and `job_stop` says so rather than pretending.
+    commands: Option<Arc<crate::clock::RunningCommands>>,
 }
 
 impl WakeTools {
@@ -44,6 +66,7 @@ impl WakeTools {
             schedule,
             tools,
             trigger: None,
+            commands: None,
         }
     }
 
@@ -55,10 +78,24 @@ impl WakeTools {
         self
     }
 
-    /// The names this host answers itself.
-    const NAMES: [&'static str; 2] = ["wake", "routine"];
+    /// Share the clock's running-command registry with these tools, so
+    /// `job_stop` signals the runner that is executing the job.
+    pub fn with_commands(mut self, commands: Arc<crate::clock::RunningCommands>) -> Self {
+        self.commands = Some(commands);
+        self
+    }
 
-    /// The two tools, as the model sees them.
+    /// The names this host answers itself.
+    const NAMES: [&'static str; 6] = [
+        "wake",
+        "routine",
+        "background",
+        "jobs",
+        "job_output",
+        "job_stop",
+    ];
+
+    /// The timetable and job tools, as the model sees them.
     fn definitions(&self) -> Vec<ToolDef> {
         let object = |properties: Value, required: &[&str]| json!({ "type": "object", "properties": properties, "required": required });
         vec![
@@ -110,6 +147,40 @@ impl WakeTools {
                     }),
                     &["action"],
                 ),
+            ),
+            ToolDef::new(
+                "background",
+                "Run a shell command in the background and return at once: the turn stays free, and when the command ends a wake tells how it ended, with its exit code and the last lines of its output. For shell work that takes minutes — a build, a test suite, a download — when its answer can wait. This is shell work only, no model runs it: model work in parallel is a `task` with a brief, not a background job. command: one string, what bash would run, or a list of words run exactly as given. name: optional (lowercase letters, digits and dashes, starting with a letter or digit); without one it comes from the command. A name a job is still running under is not reused — a number is added. timeout: how long it may run (90s, 30m, 2h, 1d, or a number of milliseconds); default 10m, and a run past it is stopped and reported as a timeout. place: optional, the conversation its end wakes, an address copied from the message you are answering; without one no wake is made and the end is kept on the job, read with job_output. Returns the job's name: jobs lists them, job_output reads one, job_stop ends one. Not for a quick command: `bash` answers that in the same step.",
+                object(
+                    json!({
+                        "command": { "type": ["string", "array"], "items": { "type": "string" } },
+                        "name": { "type": "string" },
+                        "place": { "type": "string" },
+                        "timeout": { "type": ["string", "number"] }
+                    }),
+                    &["command"],
+                ),
+            ),
+            ToolDef::new(
+                "jobs",
+                "List your background jobs, newest first: each one's name, how it is doing (running, or how it ended — exit code, timeout, error, stopped), its command, when it started and its last line of output. These are shell commands started with `background`; model work running in parallel lists under the `task` tool, not here.",
+                object(json!({}), &[]),
+            ),
+            ToolDef::new(
+                "job_output",
+                "What a background job wrote: how it ended, and the last lines of its output. name: the job name `background` returned it under (its `routine_run` id, as `jobs` shows, also works). n: how many lines, 40 at most, 40 by default; what is kept is the last 20 lines at most. A job still running has no stored output yet — output is kept when it ends.",
+                object(
+                    json!({
+                        "name": { "type": "string" },
+                        "n": { "type": "number" }
+                    }),
+                    &["name"],
+                ),
+            ),
+            ToolDef::new(
+                "job_stop",
+                "Stop a running background job, with everything it started, so that it wakes no one. name: the job name `background` returned it under (its `routine_run` id also works). Returns how the job settled and its last output; a job that already ended is reported as ended, not stopped.",
+                object(json!({ "name": { "type": "string" } }), &["name"]),
             ),
         ]
     }
@@ -179,6 +250,361 @@ impl WakeTools {
         }))
     }
 
+    /// `background`: start one shell command now, as a one-shot command
+    /// routine due immediately (`bg-<name>`, single `command` payload, so
+    /// the store's exactly-one-payload rule holds by construction). The
+    /// clock fires it within its tick, runs it bounded by `timeout`, and
+    /// settles the run row this tool's other three read. A name still
+    /// running — or armed and not yet fired — is never reused under a new
+    /// command: numbering moves on, as pots' job names do, rather than a
+    /// second command silently replacing the first one's routine.
+    async fn background(&self, arguments: &Value) -> Result<Value> {
+        let command = match arguments.get("command") {
+            Some(Value::String(text)) => text.trim().to_string(),
+            Some(Value::Array(words))
+                if !words.is_empty() && words.iter().all(Value::is_string) => words
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(quote_word)
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            _ => {
+                return Err(Error::Tool(
+                    "background needs `command`: what bash would run, or the same words as a list"
+                        .to_string(),
+                ));
+            }
+        };
+        if command.is_empty() {
+            return Err(Error::Tool(
+                "background needs `command`: what bash would run, or the same words as a list"
+                    .to_string(),
+            ));
+        }
+        let place = arguments
+            .get("place")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|place| !place.is_empty())
+            .map(str::to_string);
+        let timeout_ms = match arguments.get("timeout") {
+            None => DEFAULT_TIMEOUT_MS,
+            Some(Value::Number(ms)) => ms
+                .as_i64()
+                .filter(|ms| *ms > 0)
+                .ok_or_else(|| Error::Tool("timeout must be more than 0".to_string()))?,
+            Some(_) => {
+                let span = asked(text(arguments, "timeout")?)?;
+                if span.num_milliseconds() <= 0 {
+                    return Err(Error::Tool("timeout must be more than 0".to_string()));
+                }
+                span.num_milliseconds()
+            }
+        };
+        let slug = match arguments.get("name").and_then(Value::as_str) {
+            Some(name) => {
+                let name = name.trim();
+                if job_name_problem(name) {
+                    return Err(Error::Tool(format!(
+                        "bad job name `{name}`: use lowercase letters, digits and \"-\", starting with a letter or digit, at most 32 characters"
+                    )));
+                }
+                name.to_string()
+            }
+            None => {
+                let derived = slug_of(&command);
+                if derived.is_empty() {
+                    "job".to_string()
+                } else {
+                    derived
+                }
+            }
+        };
+        let base: String = slug.chars().take(24).collect();
+        let base = base.trim_end_matches('-');
+        let mut chosen: Option<String> = None;
+        for index in 1..=20 {
+            let bare = if index == 1 {
+                base.to_string()
+            } else {
+                format!("{base}-{index}")
+            };
+            match self.schedule.routine_by_name(&format!("bg-{bare}")).await? {
+                None => {
+                    chosen = Some(bare);
+                    break;
+                }
+                Some(routine) => {
+                    let busy = routine.next_at.is_some()
+                        || self
+                            .schedule
+                            .routine_busy(&routine.id)
+                            .await
+                            .unwrap_or(false);
+                    if !busy {
+                        chosen = Some(bare);
+                        break;
+                    }
+                }
+            }
+        }
+        let Some(bare) = chosen else {
+            return Err(Error::Tool(format!(
+                "20 jobs named {slug} are already running; give this one another name"
+            )));
+        };
+        let routine_name = format!("bg-{bare}");
+        let id = self
+            .schedule
+            .set_routine(&RoutineSchedule {
+                name: routine_name.clone(),
+                place: place.clone(),
+                command: Some(command.clone()),
+                timeout_ms,
+                next_at: Some(Utc::now()),
+                ..Default::default()
+            })
+            .await?;
+        let wake_line = if place.is_some() {
+            " Its end wakes the place you named."
+        } else {
+            " No place was named, so its end is kept on the job: read it with job_output."
+        };
+        Ok(Value::String(format!(
+            "Started job {bare} ({routine_name}, {id}). It runs now; this turn goes on without it.\nCommand: {command}\nTimeout: {timeout_ms}ms.{wake_line}\nA wake tells you how it ended; until then, jobs lists it, job_output reads it and job_stop ends it."
+        )))
+    }
+
+    /// `jobs`: the recent background runs, newest first.
+    async fn jobs(&self) -> Result<Value> {
+        let runs = self.schedule.command_runs(20).await?;
+        if runs.is_empty() {
+            return Ok(Value::String(
+                "No background jobs yet. Start one with background.".to_string(),
+            ));
+        }
+        let lines: Vec<String> = runs
+            .iter()
+            .map(|run| {
+                let started = run
+                    .started_at
+                    .map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+                    .unwrap_or_else(|| "unknown".to_string());
+                let mut line = format!(
+                    "- {} [{}] run {} since {started}: {}",
+                    bare_name(&run.name),
+                    job_state(run),
+                    run.id,
+                    run.command.as_deref().unwrap_or_default()
+                );
+                if let Some(last) = last_output_line(run) {
+                    line.push_str(&format!("\n  last: {last}"));
+                }
+                line
+            })
+            .collect();
+        Ok(Value::String(format!(
+            "{} background job(s), newest first:\n{}",
+            runs.len(),
+            lines.join("\n")
+        )))
+    }
+
+    /// The routine and its latest run a job handle names: the name
+    /// `background` returned (`bg-<name>` also accepted), a `routine:<id>`,
+    /// or a `routine_run:<id>` for one specific run. Only `bg-` routines
+    /// are jobs — a recurring command routine somebody armed on purpose is
+    /// not one, and naming it here is refused rather than stopped or read
+    /// as a job. `(None, None)` never returns: an unknown handle is an
+    /// error; `(Some(routine), None)` is a job armed but not yet fired.
+    async fn resolve_job(
+        &self,
+        arguments: &Value,
+    ) -> Result<(Option<Routine>, Option<CommandRun>)> {
+        let handle = arguments
+            .get("name")
+            .or_else(|| arguments.get("job"))
+            .or_else(|| arguments.get("id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|handle| !handle.is_empty())
+            .ok_or_else(|| {
+                Error::Tool(
+                    "a job needs `name`: the name background gave it (or its routine_run id)"
+                        .to_string(),
+                )
+            })?;
+        if handle.starts_with("routine_run:") {
+            let run = self
+                .schedule
+                .command_run(handle)
+                .await?
+                .ok_or_else(|| Error::Tool(format!("no background job run `{handle}`")))?;
+            if !run.name.starts_with("bg-") {
+                return Err(Error::Tool(format!(
+                    "`{handle}` is not a background job"
+                )));
+            }
+            let routine = self.schedule.routine_by_name(&run.name).await?;
+            return Ok((routine, Some(run)));
+        }
+        let routine = if handle.starts_with("routine:") {
+            let routine = self
+                .schedule
+                .routine_by_id(handle)
+                .await?
+                .ok_or_else(|| Error::Tool(format!("no background job `{handle}`")))?;
+            if !routine.name.starts_with("bg-") {
+                return Err(Error::Tool(format!(
+                    "`{handle}` is not a background job"
+                )));
+            }
+            Some(routine)
+        } else {
+            let routine_name = if handle.starts_with("bg-") {
+                handle.to_string()
+            } else {
+                format!("bg-{handle}")
+            };
+            self.schedule.routine_by_name(&routine_name).await?
+        };
+        let Some(routine) = routine else {
+            return Err(Error::Tool(format!(
+                "no background job `{}`",
+                bare_name(handle)
+            )));
+        };
+        let run = self.schedule.latest_command_run(&routine.name).await?;
+        Ok((Some(routine), run))
+    }
+
+    /// `job_output`: how a job is doing, and its stored output tail.
+    async fn job_output(&self, arguments: &Value) -> Result<Value> {
+        let (routine, run) = self.resolve_job(arguments).await?;
+        let Some(run) = run else {
+            // Armed but not yet fired (the clock ticks about once a
+            // second): say so plainly rather than inventing output.
+            let name = routine
+                .as_ref()
+                .map_or_else(|| "the job".to_string(), |r| bare_name(&r.name).to_string());
+            return Ok(Value::String(format!(
+                "Job {name} has not started yet. job_output reads a job once it runs; jobs lists it when it does."
+            )));
+        };
+        let n = arguments
+            .get("n")
+            .and_then(Value::as_u64)
+            .unwrap_or(40)
+            .clamp(1, 40) as usize;
+        let started = run
+            .started_at
+            .map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+            .unwrap_or_else(|| "unknown".to_string());
+        let mut lines = vec![format!(
+            "{} [{}] run {}\nCommand: {}\nStarted: {started}",
+            bare_name(&run.name),
+            job_state(&run),
+            run.id,
+            run.command.as_deref().unwrap_or_default()
+        )];
+        if let Some(ended) = run.ended_at {
+            lines.push(format!(
+                "Ended: {}",
+                ended.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+            ));
+        }
+        let output = run.output.as_deref().unwrap_or("");
+        let kept: Vec<&str> = output.lines().collect();
+        if kept.is_empty() {
+            lines.push(if run.result == "running" {
+                "(still running — its output tail is kept when it ends)".to_string()
+            } else {
+                "(no output)".to_string()
+            });
+        } else {
+            let tail = &kept[kept.len().saturating_sub(n)..];
+            lines.extend(tail.iter().map(|line| format!("  {line}")));
+        }
+        Ok(Value::String(lines.join("\n")))
+    }
+
+    /// `job_stop`: end a running job through the runner's stop signal —
+    /// the same process-group kill its timeout uses — and report how its
+    /// row settled. A job not executing in this process (another
+    /// process's run, or no registry wired) is refused out loud: it keeps
+    /// running, and pretending it stopped would leave the caller believing
+    /// a thing is ended that is not. A job armed but not yet fired is
+    /// held so the clock never starts it. A job stopped by hand wakes no
+    /// one (the clock suppresses that run's wake).
+    async fn job_stop(&self, arguments: &Value) -> Result<Value> {
+        let (routine, run) = self.resolve_job(arguments).await?;
+        let Some(run) = run else {
+            let Some(routine) = routine else {
+                return Err(Error::Tool("no such background job".to_string()));
+            };
+            let bare = bare_name(&routine.name).to_string();
+            self.schedule
+                .set_routine(&RoutineSchedule {
+                    name: routine.name.clone(),
+                    place: routine.place.clone(),
+                    command: routine.command.clone(),
+                    timeout_ms: routine.timeout_ms,
+                    profile: routine.profile.clone(),
+                    enabled: false,
+                    next_at: None,
+                    ..Default::default()
+                })
+                .await?;
+            return Ok(Value::String(format!(
+                "Job {bare} had not started yet; it is held now and will not run."
+            )));
+        };
+        let bare = bare_name(&run.name).to_string();
+        if run.result != "running" {
+            let last = last_output_line(&run).unwrap_or("(no output)");
+            return Ok(Value::String(format!(
+                "Job {bare} already ended [{}] (run {}); nothing was stopped.\n{last}",
+                job_state(&run),
+                run.id
+            )));
+        }
+        let Some(commands) = &self.commands else {
+            return Err(Error::Tool(format!(
+                "job {bare} is running (run {}) but no command registry is wired to these tools, so it cannot be stopped from here; it keeps running until its timeout or exit",
+                run.id
+            )));
+        };
+        if !commands.request_stop(&run.id) {
+            return Err(Error::Tool(format!(
+                "job {bare} is listed running (run {}) but no such process runs in this process, so it cannot be stopped from here; it keeps running until its timeout or exit — jobs shows its state",
+                run.id
+            )));
+        }
+        // The runner kills the process group and settles the row itself;
+        // this only waits to report that settlement truthfully (the
+        // runner's own halt bound is seconds, so this is a short wait).
+        for _ in 0..50 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if let Some(settled) = self.schedule.command_run(&run.id).await?
+                && settled.result != "running"
+            {
+                let last = settled
+                    .output
+                    .as_deref()
+                    .and_then(|output| output.lines().next_back())
+                    .unwrap_or("(no output)");
+                return Ok(Value::String(format!(
+                    "Stopped job {bare} (run {}): settled as {}.\n{last}",
+                    run.id, settled.result
+                )));
+            }
+        }
+        Ok(Value::String(format!(
+            "Stop signalled for job {bare} (run {}); its row has not settled yet — jobs shows whether it has ended.",
+            run.id
+        )))
+    }
+
     /// `routine`: add, list or remove.
     async fn routine(&self, arguments: &Value) -> Result<Value> {
         let action = text(arguments, "action")?;
@@ -214,9 +640,9 @@ impl WakeTools {
                             routine.note.clone().unwrap_or_default()
                         };
                         format!(
-                            "- {name}{held}{every}{profile}, next {when}, at {}: {work}",
+                            "- {name}{held}{every}{profile}, next {when}, at {place}: {work}",
                             name = routine.name,
-                            routine.place.as_deref().unwrap_or("(no place)"),
+                            place = routine.place.as_deref().unwrap_or("(no place)"),
                         )
                     })
                     .collect();
@@ -275,7 +701,7 @@ impl WakeTools {
                     .map(str::trim)
                     .filter(|profile| !profile.is_empty())
                     .map(str::to_string);
-                // `child` is pots' name for the payload `brief` carries here.
+                // `child` is the accepted alias for the payload `brief` carries here.
                 let brief = arguments
                     .get("brief")
                     .or_else(|| arguments.get("child"))
@@ -283,7 +709,7 @@ impl WakeTools {
                     .map(str::trim)
                     .filter(|brief| !brief.is_empty())
                     .map(str::to_string);
-                // The work: pots' `--run` (here `command`, as the row names
+                // The work: the `--run` payload (here `command`, as the row names
                 // it, with `run` kept as its alias), validated before
                 // anything is armed, as cron is. A command and a brief are
                 // two different firings; giving both is a mistake to name,
@@ -310,7 +736,7 @@ impl WakeTools {
                     .get("enabled")
                     .and_then(Value::as_bool)
                     .unwrap_or(true);
-                // `timeout`: with a command, how long a run may take (pots'
+                // `timeout`: with a command, how long a run may take (the
                 // `--timeout is for --run`, default 10m). Without one it is
                 // the one-shot timing — fire once after this long — which
                 // `after`/`in` say directly.
@@ -526,6 +952,10 @@ impl ToolHost for WakeTools {
         match name {
             "wake" => self.wake(arguments).await,
             "routine" => self.routine(arguments).await,
+            "background" => self.background(arguments).await,
+            "jobs" => self.jobs().await,
+            "job_output" => self.job_output(arguments).await,
+            "job_stop" => self.job_stop(arguments).await,
             other => self.tools.execute(other, arguments).await,
         }
     }
@@ -544,6 +974,70 @@ fn text<'a>(arguments: &'a Value, name: &str) -> Result<&'a str> {
 /// wrong rather than the turn failing.
 fn asked(text: &str) -> Result<TimeDelta> {
     crate::duration::parse(text).map_err(Error::Tool)
+}
+
+/// A job's bare name: its routine name without the `bg-` prefix every
+/// background routine carries (and only those the job tools touch).
+fn bare_name(name: &str) -> &str {
+    name.strip_prefix("bg-").unwrap_or(name)
+}
+
+/// How a job run is doing, in a few words: running, its exit code, or how
+/// else it ended (timeout, error, stopped).
+fn job_state(run: &CommandRun) -> String {
+    match run.result.as_str() {
+        "running" => "running".to_string(),
+        "exit" => run
+            .exit_code
+            .map_or_else(|| "exit".to_string(), |code| format!("exit {code}")),
+        other => other.to_string(),
+    }
+}
+
+/// The last non-empty line of a run's kept output, trimmed.
+fn last_output_line(run: &CommandRun) -> Option<&str> {
+    run.output
+        .as_deref()
+        .and_then(|output| output.lines().rev().find(|line| !line.trim().is_empty()))
+        .map(str::trim)
+}
+
+/// Whether `name` cannot be a job's: it goes into a routine name beside
+/// the `bg-` prefix, so lowercase letters, digits and dashes, starting
+/// with a letter or digit, at most 32 characters (pots' job-name rule).
+fn job_name_problem(name: &str) -> bool {
+    name.is_empty()
+        || name.len() > 32
+        || !name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+/// A name from a command: "npm test -- --run" is "npm-test-run", cut at
+/// 24 characters. Empty when there is nothing to make one of.
+fn slug_of(command: &str) -> String {
+    let mut slug = String::new();
+    for c in command.chars() {
+        if c.is_ascii_alphanumeric() {
+            slug.push(c.to_ascii_lowercase());
+        } else if !slug.is_empty() && !slug.ends_with('-') {
+            slug.push('-');
+        }
+        if slug.len() >= 24 {
+            break;
+        }
+    }
+    slug.trim_end_matches('-').to_string()
+}
+
+/// One word as one bash word: single-quoted, so bash runs exactly these
+/// words and expands nothing in them (the argv shape `background` takes).
+fn quote_word(word: &str) -> String {
+    format!("'{}'", word.replace('\'', "'\\''"))
 }
 
 /// A start time: an ISO 8601 instant, or Unix milliseconds.

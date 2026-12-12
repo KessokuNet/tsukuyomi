@@ -21,7 +21,7 @@
 //! The rule this module exists for is that **each context is driven by its own task**: it
 //! takes that context's arrivals, queues them, and runs one turn at a time, so a turn waiting
 //! on a model, a tool or a person never holds up a message in another chat. One queue for
-//! every chat — what pots has — couples all of them to the slowest one.
+//! every chat couples all of them to the slowest one.
 //!
 //! What a task does with the arrivals is [`Turns`], not this module: the gate, the store write
 //! and the loop belong to the implementor. The hub owns only that the turns of one context
@@ -83,8 +83,8 @@ pub const REMEMBERED: usize = 256;
 /// The identity of a conversation: the string the loop and the store are keyed by, and the
 /// A2A `contextId` every message in a channel carries — `discord:#1472633405316268043`,
 /// `terminal:kaguya`.
-#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct ContextId(Arc<str>);
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+pub struct ContextId(#[serde(with = "arc_str")] Arc<str>);
 
 impl ContextId {
     /// The context a channel writes into, as the messenger spells it.
@@ -122,62 +122,274 @@ impl From<String> for ContextId {
     }
 }
 
+/// Serde for [`ContextId`]'s `Arc<str>`: the string as itself.
+mod arc_str {
+    use std::sync::Arc;
+
+    use serde::Deserialize as _;
+
+    pub fn serialize<S: serde::Serializer>(value: &Arc<str>, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(value)
+    }
+
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Arc<str>, D::Error> {
+        String::deserialize(deserializer).map(Arc::from)
+    }
+
+}
+
+/// Who a message is between: the A2A `role`, mirrored with owned types so the
+/// canonical message carries no SDK dependency (see [`Message`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum Role {
+    /// Sent to the agent.
+    #[default]
+    User,
+    /// Sent by the agent.
+    Agent,
+}
+
+/// Where a file part's bytes live: inline, or at a URI the turn is told.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum FileSource {
+    /// The bytes themselves.
+    Bytes(Vec<u8>),
+    /// A URI (a Discord attachment's CDN URL, say) naming the bytes.
+    Uri(String),
+}
+
+/// A file carried by a [`Part`]: the A2A file shape (name, media type, source).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct FilePart {
+    /// The file's name, when the surface that brought it has one.
+    pub name: Option<String>,
+    /// The file's media type, when known.
+    pub mime_type: Option<String>,
+    /// Where the bytes are.
+    pub source: FileSource,
+}
+
+/// One piece of a [`Message`]'s body: text, a file, or structured data.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Part {
+    /// What the piece is.
+    pub content: PartContent,
+    /// Surface-local notes on this piece (an attachment's platform id, say).
+    #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub metadata: std::collections::HashMap<String, serde_json::Value>,
+}
+
+/// What a [`Part`] is.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum PartContent {
+    /// Words, verbatim.
+    Text(String),
+    /// A file: bytes inline or at a URI.
+    File(FilePart),
+    /// Structured data, told to the turn as its JSON.
+    Data(serde_json::Value),
+}
+
+impl Part {
+    /// A piece that is only words.
+    pub fn text(text: impl Into<String>) -> Self {
+        Self {
+            content: PartContent::Text(text.into()),
+            metadata: Default::default(),
+        }
+    }
+
+    /// A piece that is a file at `uri`, named and typed as the surface knows it.
+    pub fn file_uri(
+        uri: impl Into<String>,
+        name: Option<String>,
+        mime_type: Option<String>,
+    ) -> Self {
+        Self {
+            content: PartContent::File(FilePart {
+                name,
+                mime_type,
+                source: FileSource::Uri(uri.into()),
+            }),
+            metadata: Default::default(),
+        }
+    }
+
+    /// A piece that is a file held inline, named and typed as the producer knows it.
+    pub fn file_bytes(
+        name: Option<String>,
+        mime_type: Option<String>,
+        bytes: Vec<u8>,
+    ) -> Self {
+        Self {
+            content: PartContent::File(FilePart {
+                name,
+                mime_type,
+                source: FileSource::Bytes(bytes),
+            }),
+            metadata: Default::default(),
+        }
+    }
+
+    /// A piece that is structured data.
+    pub fn data(value: serde_json::Value) -> Self {
+        Self {
+            content: PartContent::Data(value),
+            metadata: Default::default(),
+        }
+    }
+}
+
+/// The metadata key carrying who a message is from (`{"from": "discord:@2545…"}`),
+/// only ever written by a surface this process vouches for.
+pub const PERSON_METADATA_KEY: &str = "from";
+
+/// The metadata key carrying `"addressed": false` when a message was overheard
+/// rather than meant for the bot. Absent, a message is meant for it.
+pub const ADDRESSED_METADATA_KEY: &str = "addressed";
+
 /// One thing that arrived for a context: a message, a button, a timer, a child's answer.
-#[derive(Debug, Clone)]
-pub struct Arrival {
+///
+/// This is the canonical internal message, A2A-shaped with owned types (no SDK
+/// dependency here): `role`, `parts` (text / file / data), `context_id`,
+/// `task_id` / `reference_task_ids`, `message_id`, `metadata` and
+/// `extensions`. Every surface funnels through it — Discord and the terminal
+/// build it directly, the A2A wire converts an SDK `Message` into it one
+/// field at a time (`crate::wire`), and the hub, judge, recall and agent read
+/// it. Platform facts that A2A has no field for ride in `metadata` under
+/// [`PERSON_METADATA_KEY`] and [`ADDRESSED_METADATA_KEY`]; attachments are
+/// file parts. `offered` and `tool_answers` are not A2A fields: they are the
+/// client-tool round-trip's, carried beside the A2A core because a sender's
+/// own tools and their answers are this process's contract with its callers,
+/// not a wire message's content.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct Message {
+    /// Who sent it.
+    pub role: Role,
+    /// The body, in the order it was said.
+    pub parts: Vec<Part>,
     /// The platform's id for it, when it has one: the dedupe key, so a retried send is the
-    /// same arrival rather than a second turn.
+    /// same arrival rather than a second turn. A2A requires one; internal
+    /// producers with no platform id (a timer, a test) leave it `None`, and
+    /// the hub then dedupes nothing for it, as it always has.
     pub message_id: Option<String>,
-    /// Who it is from, as an address such as `discord:@254542844197470209`. `None` for a
-    /// timer, a routine or a bus message, which are the bot's own.
-    pub person: Option<String>,
-    /// What the turn is told, verbatim.
-    pub text: String,
-    /// Whether it was meant for the bot: a DM, a mention, a click on its own component, or
-    /// anything on a wire that is talking to the bot. A message it only overheard is not, and
-    /// waits on the judge.
-    pub addressed: bool,
+    /// The conversation it belongs to, once a wire has named it. The hub is
+    /// handed the context beside the message; this is the message's own copy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_id: Option<ContextId>,
+    /// The task it belongs to, when it continues one. No message may continue
+    /// a spawned task today (the wire refuses one carrying a task id).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    /// Tasks whose earlier work this message builds on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reference_task_ids: Vec<String>,
+    /// Extension metadata: who it is from and whether it was addressed to the
+    /// bot ([`PERSON_METADATA_KEY`], [`ADDRESSED_METADATA_KEY`]), and whatever
+    /// the next such fact turns out to be.
+    #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub metadata: std::collections::HashMap<String, serde_json::Value>,
+    /// Extension URIs relevant to this message.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extensions: Vec<String>,
     /// Tools the sender brings for the model to call itself, answered by the
     /// sender: advertised to this turn's run beside the agent's own, and
     /// never executed by the agent's host. Empty on every wire that brings
     /// no tools of its own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub offered: Vec<tsukuyomi_core::ToolDef>,
     /// Results for tool calls a suspended run is waiting on, as
     /// `(call id, output text)`: answered into that run by call id when its
     /// turn resumes, as any executed tool's result is read. Empty unless
     /// the sender is answering calls earlier turns of its own presented.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_answers: Vec<(String, String)>,
 }
 
-impl Arrival {
-    /// An arrival that is only text: a timer's note, or a test's message.
+impl Message {
+    /// A message that is only text: a timer's note, or a test's message.
     pub fn say(text: impl Into<String>) -> Self {
         Self {
+            role: Role::User,
+            parts: vec![Part::text(text)],
             message_id: None,
-            person: None,
-            text: text.into(),
-            addressed: true,
+            context_id: None,
+            task_id: None,
+            reference_task_ids: Vec::new(),
+            metadata: Default::default(),
+            extensions: Vec::new(),
             offered: Vec::new(),
             tool_answers: Vec::new(),
         }
     }
 
-    /// The same arrival, overheard rather than meant for the bot.
+    /// Who it is from, as an address such as `discord:@254542844197470209`.
+    /// `None` for a timer, a routine or a bus message, which are the bot's own.
+    pub fn person(&self) -> Option<&str> {
+        self.metadata
+            .get(PERSON_METADATA_KEY)
+            .and_then(serde_json::Value::as_str)
+    }
+
+    /// Whether it was meant for the bot: a DM, a mention, a click on its own
+    /// component, or anything on a wire that is talking to the bot. A message
+    /// it only overheard is not, and waits on the judge.
+    pub fn addressed(&self) -> bool {
+        self.metadata.get(ADDRESSED_METADATA_KEY).and_then(serde_json::Value::as_bool) != Some(false)
+    }
+
+    /// What the turn is told, verbatim: the parts in order, one per line —
+    /// text as it was said, data as its JSON, a file as the line naming it
+    /// (its name, type and where it is; its bytes are not dumped into the
+    /// prompt).
+    pub fn text(&self) -> String {
+        parts_text(&self.parts)
+    }
+
+    /// The same message, overheard rather than meant for the bot.
     pub fn overheard(mut self) -> Self {
-        self.addressed = false;
+        self.metadata
+            .insert(ADDRESSED_METADATA_KEY.to_string(), false.into());
         self
     }
 
-    /// The same arrival with the platform's id attached.
+    /// The same message with the platform's id attached.
     pub fn identified(mut self, message_id: impl Into<String>) -> Self {
         self.message_id = Some(message_id.into());
         self
     }
 
-    /// The same arrival with the person it came from.
+    /// The same message with the person it came from.
     pub fn by(mut self, person: impl Into<String>) -> Self {
-        self.person = Some(person.into());
+        self.metadata
+            .insert(PERSON_METADATA_KEY.to_string(), person.into().into());
         self
+    }
+}
+
+/// The parts as one text, in order (see [`Message::text`]): the projection a
+/// text-only surface sends, and the text a recorded send keeps.
+pub(crate) fn parts_text(parts: &[Part]) -> String {
+    parts.iter().map(part_text).collect::<Vec<_>>().join("\n")
+}
+
+/// One part as the turn is told it (see [`Message::text`]).
+pub(crate) fn part_text(part: &Part) -> String {
+    match &part.content {
+        PartContent::Text(text) => text.clone(),
+        PartContent::Data(value) => value.to_string(),
+        PartContent::File(file) => {
+            let name = file.name.as_deref().unwrap_or("unnamed");
+            let mime = file
+                .mime_type
+                .as_deref()
+                .map(|mime| format!(" ({mime})"))
+                .unwrap_or_default();
+            match &file.source {
+                FileSource::Uri(uri) => format!("[file: {name}{mime} {uri}]"),
+                FileSource::Bytes(bytes) => format!("[file: {name}{mime} {} bytes]", bytes.len()),
+            }
+        }
     }
 }
 
@@ -185,12 +397,40 @@ impl Arrival {
 pub type TurnError = Box<dyn std::error::Error + Send + Sync>;
 
 /// What one turn said: the bot's answer to every arrival in its batch.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Answer {
     /// Minted once per turn, so every waiter in a batch holds the same id.
     pub message_id: String,
-    /// What the model finally said. Empty when it chose to say nothing.
+    /// What the model finally said, as text. Empty when it chose to say nothing.
+    /// Kept in step with [`Answer::parts`] (its [`parts_text`] projection) for
+    /// the readers that speak only text; a platform that can attach files
+    /// renders the parts themselves.
     pub text: String,
+    /// What the model finally said, part by part: one text part for an answer
+    /// built with [`Answer::new`], file and data parts included when a turn
+    /// produced them ([`Answer::from_parts`]).
+    pub parts: Vec<Part>,
+}
+
+impl Answer {
+    /// An answer that is only words: `text` whole, as one text part.
+    pub fn new(message_id: impl Into<String>, text: impl Into<String>) -> Self {
+        let text = text.into();
+        Self {
+            message_id: message_id.into(),
+            parts: vec![Part::text(text.clone())],
+            text,
+        }
+    }
+
+    /// An answer of parts, its `text` the parts' projection ([`parts_text`]).
+    pub fn from_parts(message_id: impl Into<String>, parts: Vec<Part>) -> Self {
+        Self {
+            text: parts_text(&parts),
+            parts,
+            message_id: message_id.into(),
+        }
+    }
 }
 
 /// What a waiter is handed: the turn's answer, or why the turn failed.
@@ -229,7 +469,39 @@ impl Watchers {
     }
 }
 
-/// A watched arrival: the turn's fragments as they come, then its answer.
+/// Where a turn's progress is said, whole messages to a chat place.
+///
+/// A surface that renders a turn as chat messages (a Discord channel, a
+/// terminal) cannot use a [`Watch`]: on a bus wire there is nobody local
+/// to hand fragments to, and the gateway that carries the arrival is
+/// owed only the answer. So a hub with a progress poster watches its
+/// own chat turns internally — the same fragments, framed by
+/// `crate::streaming` — and says each completed step at the turn's
+/// context, which for those surfaces *is* the place (`discord:#123`,
+/// `terminal:kaguya`). The final answer is untouched: the surface still
+/// posts it, once, from the reply it was always owed.
+///
+/// Gating lives in [`ProgressPoster::wants`]: a place whose platform
+/// takes no progress (the A2A/OpenAI endpoint, whose callers already
+/// stream the turn; an internal context no platform owns) gets no
+/// internal watcher at all, so its turns run exactly as they did —
+/// unstreamed unless a real watcher asked. Posting is best-effort by
+/// contract: [`ProgressPoster::progress`] drops what it cannot say and
+/// never reports it as the turn's failure, and progress is drained off
+/// the turn's own path, so a slow or refusing place delays nothing.
+#[async_trait]
+pub trait ProgressPoster: Send + Sync + 'static {
+    /// Whether `place` — a turn's context, said as a place address — is
+    /// said to with whole progress messages. Asked once per turn, before
+    /// any watcher is attached for it.
+    fn wants(&self, place: &str) -> bool;
+
+    /// Say `text` at `place`, whole. What cannot be said is logged and
+    /// dropped by the implementation, never handed back as an error.
+    async fn progress(&self, place: &str, text: &str);
+}
+
+/// One watched arrival: the turn's fragments as they come, then its answer.
 ///
 /// `fragments` ends when the turn does — its sender is dropped before `reply` is sent — so a
 /// reader drains it and then awaits the answer. An arrival that is answered from the dedupe
@@ -266,7 +538,7 @@ pub trait Turns: Send + Sync + 'static {
     fn turn(
         &self,
         context: &ContextId,
-        arrivals: &[Arrival],
+        arrivals: &[Message],
         watchers: &Watchers,
         steer: &Steer,
     ) -> impl Future<Output = Result<String, TurnError>> + Send;
@@ -316,17 +588,23 @@ pub enum CompactError {
 ///
 /// [`Hub`] is the implementation; the trait exists so a wire holds `Arc<dyn Inbox>` and not a
 /// `Hub<T>`, which keeps the turn's type out of every platform that carries a wire.
+///
+/// `cfg(test)` generates `MockInbox` beside the trait for this crate's own
+/// unit tests (mockall must precede `#[async_trait]`). Integration suites
+/// are separate crates and cannot see a `cfg(test)` mock, so they make
+/// their double with `mockall::mock!` instead (see `tests/clock.rs`).
+#[cfg_attr(test, mockall::automock)]
 #[async_trait]
 pub trait Inbox: Send + Sync + 'static {
     /// [`Hub::ask`].
     async fn ask(
         &self,
         context: ContextId,
-        arrival: Arrival,
+        message: Message,
     ) -> Result<oneshot::Receiver<Reply>, Error>;
 
     /// [`Hub::watch`].
-    async fn watch(&self, context: ContextId, arrival: Arrival) -> Result<Watch, Error>;
+    async fn watch(&self, context: ContextId, message: Message) -> Result<Watch, Error>;
 
     /// [`Hub::follow`].
     async fn follow(
@@ -360,13 +638,13 @@ impl<T: Turns> Inbox for Hub<T> {
     async fn ask(
         &self,
         context: ContextId,
-        arrival: Arrival,
+        message: Message,
     ) -> Result<oneshot::Receiver<Reply>, Error> {
-        Hub::ask(self, context, arrival).await
+        Hub::ask(self, context, message).await
     }
 
-    async fn watch(&self, context: ContextId, arrival: Arrival) -> Result<Watch, Error> {
-        Hub::watch(self, context, arrival).await
+    async fn watch(&self, context: ContextId, message: Message) -> Result<Watch, Error> {
+        Hub::watch(self, context, message).await
     }
 
     async fn follow(
@@ -406,6 +684,8 @@ pub struct Hub<T: Turns> {
     turns: Arc<T>,
     capacity: usize,
     debounce: Option<Debounce>,
+    /// Where chat turns' progress is said, when a poster is wired in.
+    progress: Option<Arc<dyn ProgressPoster>>,
     contexts: Mutex<HashMap<ContextId, Running>>,
     closed: AtomicBool,
 }
@@ -437,7 +717,7 @@ struct Running {
 
 /// An arrival in a context's queue, and whoever is waiting for its answer or watching its turn.
 struct Pending {
-    arrival: Arrival,
+    message: Message,
     reply: Option<oneshot::Sender<Reply>>,
     watcher: Option<mpsc::UnboundedSender<Fragment>>,
 }
@@ -454,6 +734,7 @@ impl<T: Turns> Hub<T> {
             turns: Arc::new(turns),
             capacity: capacity.max(1),
             debounce: None,
+            progress: None,
             contexts: Mutex::new(HashMap::new()),
             closed: AtomicBool::new(false),
         }
@@ -462,6 +743,15 @@ impl<T: Turns> Hub<T> {
     /// The same hub, letting a batch nobody addressed wait as `debounce` says before its turn.
     pub fn with_debounce(mut self, debounce: Debounce) -> Self {
         self.debounce = Some(debounce);
+        self
+    }
+
+    /// The same hub, saying each chat turn's progress — whole messages,
+    /// one per completed model step — at the turn's place through
+    /// `progress` (see [`ProgressPoster`]). Turns at places the poster
+    /// does not want are unaffected, watcher or no watcher.
+    pub fn with_progress(mut self, progress: Arc<dyn ProgressPoster>) -> Self {
+        self.progress = Some(progress);
         self
     }
 
@@ -513,12 +803,12 @@ impl<T: Turns> Hub<T> {
     pub async fn deliver(
         &self,
         context: impl Into<ContextId>,
-        arrival: Arrival,
+        message: Message,
     ) -> Result<(), Error> {
         self.enqueue(
             context.into(),
             Pending {
-                arrival,
+                message,
                 reply: None,
                 watcher: None,
             },
@@ -534,13 +824,13 @@ impl<T: Turns> Hub<T> {
     pub async fn ask(
         &self,
         context: impl Into<ContextId>,
-        arrival: Arrival,
+        message: Message,
     ) -> Result<oneshot::Receiver<Reply>, Error> {
         let (reply, answer) = oneshot::channel();
         self.enqueue(
             context.into(),
             Pending {
-                arrival,
+                message,
                 reply: Some(reply),
                 watcher: None,
             },
@@ -637,14 +927,14 @@ impl<T: Turns> Hub<T> {
     pub async fn watch(
         &self,
         context: impl Into<ContextId>,
-        arrival: Arrival,
+        message: Message,
     ) -> Result<Watch, Error> {
         let (reply, answer) = oneshot::channel();
         let (watcher, fragments) = mpsc::unbounded_channel();
         self.enqueue(
             context.into(),
             Pending {
-                arrival,
+                message,
                 reply: Some(reply),
                 watcher: Some(watcher),
             },
@@ -718,6 +1008,7 @@ impl<T: Turns> Hub<T> {
             context.clone(),
             queue,
             self.debounce,
+            self.progress.clone(),
             Arc::clone(&followers),
             Arc::clone(&answered),
             Arc::clone(&steer_slot),
@@ -754,10 +1045,10 @@ impl<T: Turns> Hub<T> {
     }
 }
 
-/// How long a context waits for people to stop before it hands a batch over, as pots' waker.
+/// How long a context waits for people to stop before it hands a batch over, the waker's wait.
 ///
 /// A batch with nothing addressed to the bot waits until `quiet` has passed with no new
-/// arrival, and never longer than `most` after its first. An addressed arrival ends the wait
+/// message, and never longer than `most` after its first. An addressed arrival ends the wait
 /// at once: a mention or a DM is answered now, with whatever came before it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Debounce {
@@ -801,7 +1092,7 @@ impl Steer {
     }
 
     /// The arrivals waiting now, which join the running turn.
-    pub fn take(&self) -> Vec<Arrival> {
+    pub fn take(&self) -> Vec<Message> {
         let mut steering = self.lock();
         let (taken, watched): (Vec<Pending>, Vec<Pending>) = std::mem::take(&mut steering.waiting)
             .into_iter()
@@ -809,7 +1100,7 @@ impl Steer {
         steering.waiting = watched;
         let arrivals = taken
             .iter()
-            .map(|pending| pending.arrival.clone())
+            .map(|pending| pending.message.clone())
             .collect();
         steering.taken.extend(taken);
         arrivals
@@ -845,11 +1136,40 @@ impl Steer {
 }
 
 /// One context's task: take arrivals in order, run one turn at a time, answer the waiters.
+/// Say one watched turn's progress at its place, whole message by whole
+/// message: fragments framed the one way (`crate::streaming`), coalesced
+/// one step at a time (`crate::streaming::Progress`), posted in the order
+/// the steps completed. Ends when the turn's fragments end — its senders
+/// drop before the answer is sent — flushing a step that ended in tool
+/// calls, and nothing else: the finishing step is the answer, which the
+/// place's own surface posts from the reply. A post that cannot be made
+/// is the poster's to log and drop; this drain only ever awaits it off
+/// the turn's path.
+async fn drain_progress(
+    mut fragments: mpsc::UnboundedReceiver<Fragment>,
+    poster: Arc<dyn ProgressPoster>,
+    place: String,
+) {
+    let mut framer = crate::streaming::Framer::new();
+    let mut progress = crate::streaming::Progress::new();
+    while let Some(fragment) = fragments.recv().await {
+        if let Some(event) = framer.frame(fragment)
+            && let Some(text) = progress.event(&event)
+        {
+            poster.progress(&place, &text).await;
+        }
+    }
+    if let Some(text) = progress.finish() {
+        poster.progress(&place, &text).await;
+    }
+}
+
 async fn serve<T: Turns>(
     turns: Arc<T>,
     context: ContextId,
     mut queue: mpsc::Receiver<Pending>,
     debounce: Option<Debounce>,
+    progress: Option<Arc<dyn ProgressPoster>>,
     followers: Arc<Mutex<Following>>,
     answered_cache: Arc<Mutex<Answered>>,
     steer_slot: Arc<Mutex<Option<Arc<Steer>>>>,
@@ -874,7 +1194,7 @@ async fn serve<T: Turns>(
         if let Some(debounce) = debounce {
             let started = tokio::time::Instant::now();
             let latest = started + debounce.most;
-            while open && !batch.iter().any(|pending| pending.arrival.addressed) {
+            while open && !batch.iter().any(|pending| pending.message.addressed()) {
                 let until = (tokio::time::Instant::now() + debounce.quiet).min(latest);
                 match tokio::time::timeout_at(until, queue.recv()).await {
                     Ok(Some(next)) => batch.push(next),
@@ -889,12 +1209,12 @@ async fn serve<T: Turns>(
         let mut watchers = Watchers::none();
         let mut ids: Vec<String> = Vec::new();
         for Pending {
-            arrival,
+            message,
             reply,
             watcher,
         } in batch
         {
-            if let Some(id) = arrival.message_id.as_deref() {
+            if let Some(id) = message.message_id.as_deref() {
                 // Already answered: the same answer again, and no turn — so nothing to watch,
                 // and the watcher's stream ends empty when it is dropped here.
                 if let Some((_, answer)) = answered.iter().find(|(seen, _)| seen == id) {
@@ -924,7 +1244,7 @@ async fn serve<T: Turns>(
             }
             waiters.extend(reply);
             watchers.0.extend(watcher);
-            arrivals.push(arrival);
+            arrivals.push(message);
         }
         {
             // Followers of ids in this batch: the wire that published and
@@ -943,6 +1263,25 @@ async fn serve<T: Turns>(
                 continue;
             }
             break;
+        }
+
+        // A chat place with a poster gets an internal watcher of its own:
+        // the turn streams (as it would for any watcher), and the drain
+        // below says each completed step there as it completes. Detached
+        // and sequential in fragment order, so a slow place never delays
+        // the turn or its answer, and progress keeps its order. Places
+        // the poster does not want — a streaming endpoint's contexts, an
+        // internal one — attach nothing and run unstreamed, as before.
+        if let Some(poster) = &progress
+            && poster.wants(context.as_str())
+        {
+            let (sender, fragments) = mpsc::unbounded_channel();
+            watchers.0.push(sender);
+            tokio::spawn(drain_progress(
+                fragments,
+                Arc::clone(poster),
+                context.to_string(),
+            ));
         }
 
         // While the turn runs, what arrives is offered to it rather than left in the queue.
@@ -980,8 +1319,8 @@ async fn serve<T: Turns>(
         drop(watchers);
         let (taken, left) = steer.into_parts();
         carried = left;
-        for Pending { arrival, reply, .. } in taken {
-            if let Some(id) = &arrival.message_id {
+        for Pending { message, reply, .. } in taken {
+            if let Some(id) = &message.message_id {
                 let mut waiting = followers
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -990,13 +1329,10 @@ async fn serve<T: Turns>(
                 }
             }
             waiters.extend(reply);
-            ids.extend(arrival.message_id);
+            ids.extend(message.message_id);
         }
         let reply: Reply = match turn {
-            Ok(text) => Ok(Arc::new(Answer {
-                message_id: crate::id().to_string(),
-                text,
-            })),
+            Ok(text) => Ok(Arc::new(Answer::new(crate::id().to_string(), text))),
             Err(error) => {
                 tracing::error!(
                     context = %context,
@@ -1107,11 +1443,11 @@ mod tests {
         async fn turn(
             &self,
             context: &ContextId,
-            arrivals: &[Arrival],
+            arrivals: &[Message],
             watchers: &Watchers,
             _steer: &Steer,
         ) -> Result<String, TurnError> {
-            let texts: Vec<String> = arrivals.iter().map(|it| it.text.clone()).collect();
+            let texts: Vec<String> = arrivals.iter().map(|it| it.text()).collect();
             let answer = format!("{context} heard {}", texts.join(" + "));
             // Watched, the answer leaves in two fragments before the turn returns it.
             if watchers.any() {
@@ -1164,7 +1500,7 @@ mod tests {
         let gate = Arc::new(Semaphore::new(0));
         let hub = Hub::new(Scripted::new(notes).gated("slow", gate.clone()));
 
-        hub.deliver("slow", Arrival::say("one"))
+        hub.deliver("slow", Message::say("one"))
             .await
             .expect("a fresh hub accepts");
         assert_eq!(
@@ -1176,7 +1512,7 @@ mod tests {
         );
 
         // The other context answers while the first is still inside its turn.
-        hub.deliver("fast", Arrival::say("two"))
+        hub.deliver("fast", Message::say("two"))
             .await
             .expect("a fresh hub accepts");
         assert_eq!(
@@ -1194,7 +1530,7 @@ mod tests {
 
         hub.shutdown().await;
         assert_eq!(hub.running(), 0);
-        assert!(hub.deliver("slow", Arrival::say("three")).await.is_err());
+        assert!(hub.deliver("slow", Message::say("three")).await.is_err());
     }
 
     #[tokio::test]
@@ -1204,11 +1540,11 @@ mod tests {
             quiet: Duration::from_millis(200),
             most: Duration::from_secs(4),
         });
-        hub.deliver("room", Arrival::say("one").overheard())
+        hub.deliver("room", Message::say("one").overheard())
             .await
             .unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
-        hub.deliver("room", Arrival::say("two").overheard())
+        hub.deliver("room", Message::say("two").overheard())
             .await
             .unwrap();
         assert_eq!(
@@ -1230,10 +1566,10 @@ mod tests {
             quiet: Duration::from_secs(30),
             most: Duration::from_secs(60),
         });
-        long.deliver("room", Arrival::say("chatter").overheard())
+        long.deliver("room", Message::say("chatter").overheard())
             .await
             .unwrap();
-        long.deliver("room", Arrival::say("@bot hi")).await.unwrap();
+        long.deliver("room", Message::say("@bot hi")).await.unwrap();
         assert_eq!(
             next(&mut saw).await,
             Saw::Turn {
@@ -1253,13 +1589,13 @@ mod tests {
         async fn turn(
             &self,
             _: &ContextId,
-            arrivals: &[Arrival],
+            arrivals: &[Message],
             _: &Watchers,
             steer: &Steer,
         ) -> Result<String, TurnError> {
             self.gate.acquire().await.expect("never closed").forget();
-            let mut texts: Vec<String> = arrivals.iter().map(|it| it.text.clone()).collect();
-            texts.extend(steer.take().into_iter().map(|it| it.text));
+            let mut texts: Vec<String> = arrivals.iter().map(|it| it.text()).collect();
+            texts.extend(steer.take().into_iter().map(|it| it.text()));
             Ok(texts.join(" + "))
         }
     }
@@ -1269,12 +1605,12 @@ mod tests {
         let gate = Arc::new(Semaphore::new(0));
         let hub = Hub::new(Steered { gate: gate.clone() });
         let first = hub
-            .ask("room", Arrival::say("deploy it").identified("m1"))
+            .ask("room", Message::say("deploy it").identified("m1"))
             .await
             .unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
         let second = hub
-            .ask("room", Arrival::say("the staging one").identified("m2"))
+            .ask("room", Message::say("the staging one").identified("m2"))
             .await
             .unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1300,7 +1636,7 @@ mod tests {
         let gate = Arc::new(Semaphore::new(0));
         let hub = Hub::new(Scripted::new(notes).gated("chat", gate.clone()));
 
-        hub.deliver("chat", Arrival::say("one"))
+        hub.deliver("chat", Message::say("one"))
             .await
             .expect("a fresh hub accepts");
         assert_eq!(
@@ -1313,8 +1649,8 @@ mod tests {
 
         // Two more arrive while the first turn is still inside its gate: no second turn
         // starts, and the next one is handed both of them.
-        hub.deliver("chat", Arrival::say("two")).await.unwrap();
-        hub.deliver("chat", Arrival::say("three")).await.unwrap();
+        hub.deliver("chat", Message::say("two")).await.unwrap();
+        hub.deliver("chat", Message::say("three")).await.unwrap();
         gate.add_permits(2);
 
         assert_eq!(next(&mut saw).await, Saw::Done("chat".into()));
@@ -1335,7 +1671,7 @@ mod tests {
         let (notes, mut saw) = mpsc::unbounded_channel();
         let hub = Hub::new(Scripted::new(notes).failing(1));
 
-        hub.deliver("chat", Arrival::say("one"))
+        hub.deliver("chat", Message::say("one"))
             .await
             .expect("a fresh hub accepts");
         assert_eq!(
@@ -1347,7 +1683,7 @@ mod tests {
         );
         assert_eq!(next(&mut saw).await, Saw::Failed("chat".into()));
 
-        hub.deliver("chat", Arrival::say("two"))
+        hub.deliver("chat", Message::say("two"))
             .await
             .expect("the context is still open");
         assert_eq!(
@@ -1376,7 +1712,7 @@ mod tests {
         let hub = Hub::new(Scripted::new(notes));
 
         let slot = hub
-            .ask("chat", Arrival::say("hello").identified("m1"))
+            .ask("chat", Message::say("hello").identified("m1"))
             .await
             .expect("a fresh hub accepts");
         let answer = answered(slot).await.expect("the turn succeeded");
@@ -1392,11 +1728,11 @@ mod tests {
         let gate = Arc::new(Semaphore::new(0));
         let hub = Hub::new(Scripted::new(notes).gated("chat", gate.clone()));
 
-        let first = hub.ask("chat", Arrival::say("one")).await.unwrap();
+        let first = hub.ask("chat", Message::say("one")).await.unwrap();
         next(&mut saw).await;
         // Both wait behind the first turn, so they are one batch and one turn.
-        let second = hub.ask("chat", Arrival::say("two")).await.unwrap();
-        let third = hub.ask("chat", Arrival::say("three")).await.unwrap();
+        let second = hub.ask("chat", Message::say("two")).await.unwrap();
+        let third = hub.ask("chat", Message::say("three")).await.unwrap();
         gate.add_permits(2);
 
         let first = answered(first).await.expect("the first turn");
@@ -1416,7 +1752,7 @@ mod tests {
         let hub = Hub::new(Scripted::new(notes));
 
         let first = hub
-            .ask("chat", Arrival::say("hello").identified("m1"))
+            .ask("chat", Message::say("hello").identified("m1"))
             .await
             .unwrap();
         let first = answered(first).await.expect("the turn");
@@ -1425,12 +1761,12 @@ mod tests {
 
         // The retry, then something new: only the new one is a turn.
         let retry = hub
-            .ask("chat", Arrival::say("hello").identified("m1"))
+            .ask("chat", Message::say("hello").identified("m1"))
             .await
             .unwrap();
         assert_eq!(answered(retry).await.expect("the cached answer"), first);
         let fresh = hub
-            .ask("chat", Arrival::say("again").identified("m2"))
+            .ask("chat", Message::say("again").identified("m2"))
             .await
             .unwrap();
         answered(fresh).await.expect("a new turn");
@@ -1466,7 +1802,7 @@ mod tests {
         let hub = Hub::new(Scripted::new(notes));
 
         let mut watch = hub
-            .watch("chat", Arrival::say("hello").identified("m1"))
+            .watch("chat", Message::say("hello").identified("m1"))
             .await
             .expect("a fresh hub accepts");
         let streamed = drained(&mut watch.fragments).await;
@@ -1475,7 +1811,7 @@ mod tests {
 
         // The same id again is answered from the dedupe: no turn, so nothing streams.
         let mut again = hub
-            .watch("chat", Arrival::say("hello").identified("m1"))
+            .watch("chat", Message::say("hello").identified("m1"))
             .await
             .unwrap();
         assert_eq!(drained(&mut again.fragments).await, "");
@@ -1485,7 +1821,7 @@ mod tests {
         );
 
         // Asked rather than watched, the turn is not streamed and answers the same way.
-        let asked = hub.ask("chat", Arrival::say("plain")).await.unwrap();
+        let asked = hub.ask("chat", Message::say("plain")).await.unwrap();
         assert_eq!(
             answered(asked).await.expect("the turn").text,
             "chat heard plain"
@@ -1500,13 +1836,13 @@ mod tests {
         let hub = Hub::new(Scripted::new(notes).failing(1));
 
         let failed = hub
-            .ask("chat", Arrival::say("hello").identified("m1"))
+            .ask("chat", Message::say("hello").identified("m1"))
             .await
             .unwrap();
         assert!(answered(failed).await.is_err());
         // The same id again is a real retry, not a remembered failure.
         let retried = hub
-            .ask("chat", Arrival::say("hello").identified("m1"))
+            .ask("chat", Message::say("hello").identified("m1"))
             .await
             .unwrap();
         assert_eq!(
@@ -1515,5 +1851,106 @@ mod tests {
         );
 
         hub.shutdown().await;
+    }
+
+    /// A turn that thinks in two steps: words and a tool call, then the answer.
+    struct TwoSteps;
+
+    impl Turns for TwoSteps {
+        async fn turn(
+            &self,
+            _context: &ContextId,
+            _arrivals: &[Message],
+            watchers: &Watchers,
+            _steer: &Steer,
+        ) -> Result<String, TurnError> {
+            let fragments = [
+                (1, Delta::Text("looking ".into())),
+                (1, Delta::Text("up".into())),
+                (1, Delta::ToolCall { part: 0, name: "lookup".into() }),
+                (1, Delta::Arguments { part: 0, json: "{\"q\":1}".into() }),
+                (
+                    1,
+                    Delta::ToolCalled {
+                        part: 0,
+                        id: "c1".into(),
+                        name: "lookup".into(),
+                        arguments: "{\"q\":1}".into(),
+                    },
+                ),
+                (2, Delta::Text("the ".into())),
+                (2, Delta::Text("answer".into())),
+            ];
+            for (call, delta) in fragments {
+                watchers.emit(Fragment { call, delta });
+            }
+            Ok("the answer".into())
+        }
+    }
+
+    /// A poster that records what it was asked to say at chat places.
+    struct Recording(Arc<Mutex<Vec<(String, String)>>>);
+
+    #[async_trait]
+    impl ProgressPoster for Recording {
+        fn wants(&self, place: &str) -> bool {
+            place.starts_with("discord:")
+        }
+
+        async fn progress(&self, place: &str, text: &str) {
+            self.0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push((place.to_string(), text.to_string()));
+        }
+    }
+
+    /// The flush rule, end to end: a step that ends in a tool call is said
+    /// once, whole — its words and the tool's name, never its arguments —
+    /// the finishing step is not said at all (it is the answer, posted by
+    /// the surface), and a place the poster does not want hears nothing.
+    #[tokio::test]
+    async fn a_chat_turns_completed_step_is_said_once_and_its_answer_is_not() {
+        let said = Arc::new(Mutex::new(Vec::new()));
+        let hub = Hub::new(TwoSteps).with_progress(Arc::new(Recording(Arc::clone(&said))));
+
+        let asked = hub
+            .ask("discord:#123", Message::say("look it up"))
+            .await
+            .unwrap();
+        assert_eq!(
+            answered(asked).await.expect("the turn").text,
+            "the answer",
+            "the answer resolves exactly as it did without progress"
+        );
+
+        // The one progress message arrives off the answer's path; wait for
+        // the drain to say it rather than assuming its scheduling.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if !said
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_empty()
+            {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "no progress was said");
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            *said.lock().unwrap_or_else(|poisoned| poisoned.into_inner()),
+            [("discord:#123".to_string(), "looking up".to_string())]
+        );
+
+        // Elsewhere the same turn says no progress at all.
+        let elsewhere = hub.ask("a2a:caller", Message::say("look it up")).await.unwrap();
+        assert_eq!(answered(elsewhere).await.expect("the turn").text, "the answer");
+        hub.shutdown().await;
+        assert_eq!(
+            said.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).len(),
+            1,
+            "a place the poster does not want hears nothing"
+        );
     }
 }

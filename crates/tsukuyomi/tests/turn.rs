@@ -11,7 +11,7 @@ use std::time::Duration;
 use rig_agent::run::RunSpec;
 use tokio::time::timeout;
 use tsukuyomi::agent::Agent;
-use tsukuyomi::channels::{Arrival, Hub};
+use tsukuyomi::channels::{Hub, Message};
 use tsukuyomi::offline::{ANSWER, NoteToolHost, OfflineModel};
 use tsukuyomi_core::{FileRunStore, RunStore};
 
@@ -34,11 +34,11 @@ async fn a_batch_of_arrivals_is_one_turn_and_both_are_answered() {
 
     let hub = Hub::new(agent);
     let first = hub
-        .ask("terminal:kaguya", Arrival::say("hello").by("kaguya"))
+        .ask("terminal:kaguya", Message::say("hello").by("kaguya"))
         .await
         .expect("a fresh hub accepts");
     let second = hub
-        .ask("terminal:kaguya", Arrival::say("and again"))
+        .ask("terminal:kaguya", Message::say("and again"))
         .await
         .expect("a fresh hub accepts");
 

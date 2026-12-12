@@ -3,8 +3,8 @@
 //! A **platform** is one connection to the outside — a terminal, a Discord gateway, the HTTP
 //! endpoint other agents call — and every one of them has the same shape: it reads its
 //! connection, names each message's context the way its platform does (a Discord channel, a
-//! terminal user, an API caller's `contextId`), hands it to its [`Wire`] as a
-//! `SendMessageRequest`, and renders the `Message` it is answered with. It never runs a turn,
+//! terminal user, an API caller's `contextId`), hands it to its [`Wire`] as the canonical
+//! [`Message`], and renders the `Message` it is answered with. It never runs a turn,
 //! never touches the store, and never knows another platform exists: the wire is the only
 //! door, and the hub behind it is what keeps one context from waiting on another.
 //!
@@ -35,9 +35,9 @@
 //!
 //! What a platform can do is more than answering: edit a message, open a thread, pin, upload.
 //! None of that is a tool of ours — the agent calls the platform's API as the platform
-//! documents it, through `call`, the way pots does: `channel` names the platform, `method` and
+//! documents it, through `call`: `channel` names the platform, `method` and
 //! `params` are the API's own, and the token never leaves the platform ([`Platform::call`]).
-//! Beside it are pots' other channel actions, `send` and `react`, which take an address — the
+//! Beside it are the other channel actions, `send` and `react`, which take an address — the
 //! platform's name, a colon, and what only the platform reads ([`Actions`]). A model was trained on Discord's REST API; it was not trained on a
 //! `pin_message` we would have invented.
 //!
@@ -52,10 +52,9 @@ pub mod openai;
 pub mod trace;
 pub mod terminal;
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::Arc;
 
-use ::a2a::{Message, Part, Role, SendMessageRequest};
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use tokio::sync::watch;
@@ -63,7 +62,8 @@ use tsukuyomi_core::{ToolDef, ToolHost};
 
 use tsukuyomi_store::Memories;
 
-use crate::wire::{FROM, Wire};
+use crate::channels::{Message, Part, parts_text};
+use crate::wire::Wire;
 
 /// One send, as the outbox keeps it: the row is written before the platform
 /// is called and settled by its answer (0017).
@@ -95,7 +95,39 @@ impl Sending {
         to: &str,
         text: &str,
     ) -> Result<String, Error> {
-        let recorded = match &self.memories {
+        let recorded = self.record(platform, place, to, text).await;
+        let outcome = platform.send(to, text).await;
+        self.settle(place, recorded.as_deref(), &outcome).await;
+        outcome
+    }
+
+    /// Say `parts` at `to` on `platform`, recording the attempt first.
+    ///
+    /// The row keeps the parts' text projection ([`parts_text`]), exactly as
+    /// a text send keeps its text; the parts themselves go to the platform,
+    /// which attaches what it can and says the rest in words.
+    pub async fn send_parts(
+        &self,
+        platform: &Arc<dyn Platform>,
+        place: &str,
+        to: &str,
+        parts: &[Part],
+    ) -> Result<String, Error> {
+        let recorded = self.record(platform, place, to, &parts_text(parts)).await;
+        let outcome = platform.send_parts(to, parts).await;
+        self.settle(place, recorded.as_deref(), &outcome).await;
+        outcome
+    }
+
+    /// The attempt's record, or `None` when there is no store (or it refused).
+    async fn record(
+        &self,
+        platform: &Arc<dyn Platform>,
+        place: &str,
+        to: &str,
+        text: &str,
+    ) -> Option<String> {
+        match &self.memories {
             Some(memories) => match memories
                 .record_send(place, platform.name(), to, text)
                 .await
@@ -107,10 +139,18 @@ impl Sending {
                 }
             },
             None => None,
-        };
-        let outcome = platform.send(to, text).await;
-        if let (Some(memories), Some(id)) = (&self.memories, &recorded) {
-            let settled = match &outcome {
+        }
+    }
+
+    /// Settle the attempt's row by how the platform answered.
+    async fn settle(
+        &self,
+        place: &str,
+        recorded: Option<&str>,
+        outcome: &Result<String, Error>,
+    ) {
+        if let (Some(memories), Some(id)) = (&self.memories, recorded) {
+            let settled = match outcome {
                 Ok(sent) => memories.mark_sent(id, sent).await,
                 Err(error) => memories.mark_failed(id, &error.to_string()).await,
             };
@@ -118,7 +158,6 @@ impl Sending {
                 tracing::warn!(%error, place, "a send's end was not kept");
             }
         }
-        outcome
     }
 }
 
@@ -151,6 +190,16 @@ pub trait Platform: Send + Sync + 'static {
         true
     }
 
+    /// Whether a turn taking place in one of this platform's contexts may
+    /// be said there as it goes — whole progress messages, one per
+    /// completed model step, ahead of the answer the surface posts
+    /// itself (see `crate::channels::ProgressPoster`). A chat gateway
+    /// does; a streaming endpoint does not, because its callers already
+    /// receive the turn's events on their own connection.
+    fn posts_progress(&self) -> bool {
+        false
+    }
+
     /// Serve the platform until its connection closes or `stop` turns `true`.
     ///
     /// Returning means the platform is done and every answer it was owed has been rendered.
@@ -163,6 +212,17 @@ pub trait Platform: Send + Sync + 'static {
     async fn send(&self, to: &str, text: &str) -> Result<String, Error> {
         let _ = (to, text);
         Err(format!("`{}` cannot send on its own; it only answers", self.name()).into())
+    }
+
+    /// Say `parts` at `to`: the parts-aware twin of [`Platform::send`].
+    ///
+    /// The default is the text a platform has always sent — the parts'
+    /// projection ([`parts_text`]: text verbatim, data as its JSON, a file
+    /// named in a line) through `send`, so a platform that cannot attach
+    /// files (the terminal, Delta) keeps working unchanged. A platform that
+    /// can attach overrides this and uploads the file parts it can.
+    async fn send_parts(&self, to: &str, parts: &[Part]) -> Result<String, Error> {
+        self.send(to, &parts_text(parts)).await
     }
 
     /// Add `emoji` to the message at `message` (an address without the name), or take it away.
@@ -184,7 +244,7 @@ pub trait Platform: Send + Sync + 'static {
 /// How much of a platform's answer the `call` tool hands back whole, in characters.
 const CALL_OUTPUT_CHARS: usize = 16_000;
 
-/// The tools a turn has: the host's, plus pots' channel actions — `send`, `react` and `call` —
+/// The tools a turn has: the host's, plus the channel actions — `send`, `react` and `call` —
 /// each routed to the platform an address or a name points at.
 pub struct Actions {
     platforms: BTreeMap<String, Arc<dyn Platform>>,
@@ -396,20 +456,32 @@ impl Seen {
     }
 }
 
-/// A person's message as the request a platform sends: text, its context, who said it.
+/// A person's message as the canonical message a platform hands its wire
+/// ([`Wire::deliver`]): its parts, and who said it.
 ///
-/// The `messageId` is fresh; a platform with ids of its own sets it to the platform's, which
-/// is what makes a redelivered message the same arrival rather than a second turn.
-pub fn request(context: &str, from: &str, text: &str) -> SendMessageRequest {
-    let mut message = Message::new(Role::User, vec![Part::text(text)]);
-    message.context_id = Some(context.to_string());
-    message.metadata = Some(HashMap::from([(FROM.to_string(), from.into())]));
-    SendMessageRequest {
-        message,
-        configuration: None,
-        metadata: None,
-        tenant: None,
+/// No `contextId` and no `messageId` yet: the wire takes the context the
+/// platform names beside it and namespaces both. A platform with ids of its
+/// own sets `messageId` to the platform's, which is what makes a
+/// redelivered message the same arrival rather than a second turn.
+pub fn incoming(from: &str, parts: Vec<Part>) -> Message {
+    Message {
+        role: crate::channels::Role::User,
+        parts,
+        message_id: None,
+        context_id: None,
+        task_id: None,
+        reference_task_ids: Vec::new(),
+        metadata: Default::default(),
+        extensions: Vec::new(),
+        offered: Vec::new(),
+        tool_answers: Vec::new(),
     }
+    .by(from.to_string())
+}
+
+/// [`incoming`] with one text part: the platform that has only words.
+pub fn incoming_text(from: &str, text: &str) -> Message {
+    incoming(from, vec![Part::text(text)])
 }
 
 #[cfg(test)]

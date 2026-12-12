@@ -1,7 +1,7 @@
 //! The judge: whether messages that were not addressed to the bot are ones it should wake for
 //! (docs/parity.md, decision 10).
 //!
-//! pots' judge, as it is: a configured model is shown the conversation as people see it (its
+//! The judge: a configured model is shown the conversation as people see it (its
 //! last messages, the new ones marked), who the bot is and what it is responsible for, and
 //! asked two yes-or-no questions — is this about the bot, and does the bot need to respond —
 //! answering each as a probability. The gate wakes the bot when both reach the threshold. A
@@ -12,7 +12,7 @@
 //! questions directly, which is the cheaper call: TypeSafe's System One (`/systemone`: Jev, or
 //! Kev on llama.cpp, or OpenRouter's route) through `rig-typesafeai`, or OpenAI's Decisions
 //! API (`/decisions`, [`crate::decisions`]). A judgment that fails is asked again after 2s and
-//! after 8s, as pots does; one that still fails is the caller's to decide on.
+//! after 8s; one that still fails is the caller's to decide on.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -27,10 +27,10 @@ use tsukuyomi_core::{Error, Model, Result};
 
 use crate::decisions::{self, DecisionsConfig, Predicate};
 
-/// pots' `CHAT_JUDGE_PROMPT`.
+/// The `CHAT_JUDGE_PROMPT`.
 const SYSTEM: &str = "You judge events in a team chat for one team member. The user message is JSON: \"state\" has the team member, what they are responsible for, the time now, the place, its conversation as people see it (messages in time order, the new ones marked) and the new events; \"questions\" has two yes-or-no questions about the new events.\nFor each question, give the probability from 0 to 1 that the answer is yes. Answer with only this JSON: {\"related\": <probability>, \"respond\": <probability>}";
 
-/// pots' `JUDGE_RETRY_MS`: a failed judgment is asked again after each of these.
+/// The `JUDGE_RETRY_MS`: a failed judgment is asked again after each of these.
 const RETRIES: [Duration; 2] = [Duration::from_secs(2), Duration::from_secs(8)];
 
 /// One message of the conversation, as the judge is shown it.
@@ -58,7 +58,7 @@ pub struct Verdict {
 }
 
 impl Verdict {
-    /// pots' rule: both answers at least `threshold`.
+    /// The rule: both answers at least `threshold`.
     pub fn wakes(&self, threshold: f64) -> bool {
         self.related >= threshold && self.respond >= threshold
     }
@@ -255,7 +255,7 @@ impl<R: Query, S: Query> Query for Questions<R, S> {
     }
 }
 
-/// One of pots' questions: what is asked, and what a yes and a no mean.
+/// One of the questions: what is asked, and what a yes and a no mean.
 struct Asked {
     id: &'static str,
     instructions: String,
@@ -263,7 +263,7 @@ struct Asked {
     no: String,
 }
 
-/// pots' `judgeQuestions`.
+/// The `judgeQuestions`.
 fn asked(bot: &str) -> [Asked; 2] {
     [
         Asked {
@@ -314,7 +314,7 @@ fn probabilities(related: f64, respond: f64) -> Result<Verdict> {
     }
 }
 
-/// pots' `judgeState`: who the bot is, what it is responsible for, and the conversation.
+/// The `judgeState`: who the bot is, what it is responsible for, and the conversation.
 fn state(bot: &str, responsibilities: &str, place: &str, conversation: &[Line]) -> Value {
     let at = |time: &DateTime<Utc>| time.to_rfc3339_opts(SecondsFormat::Secs, true);
     let lines: Vec<Value> = conversation
@@ -348,7 +348,7 @@ fn state(bot: &str, responsibilities: &str, place: &str, conversation: &[Line]) 
     })
 }
 
-/// The chat judge's user message: pots' `{state, questions}`.
+/// The chat judge's user message: the `{state, questions}` shape.
 fn input(state: &Value, asked: &[Asked; 2]) -> String {
     let questions: serde_json::Map<String, Value> = asked
         .iter()

@@ -72,6 +72,10 @@ rig-cassette.workspace = true
 rig-core = { workspace = true, features = ["test-utils"] }
 tempfile.workspace = true
 ciborium.workspace = true
+# Trait doubles: `MockInbox` beside the trait for this crate's own unit
+# tests (`cfg_attr(test, automock)` in channels.rs), and `mock!` doubles in
+# the integration suites, which cannot see a `cfg(test)` mock (see there).
+mockall.workspace = true
 # The shard's tests bound every wait, so a broken hub fails instead of hanging.
 tokio = { workspace = true, features = ["time"] }
 # The embedded in-memory engine (`connect("memory")`), for tests that prove store

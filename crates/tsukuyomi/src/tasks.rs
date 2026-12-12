@@ -1,8 +1,8 @@
 //! Tasks: the same agent, started with a brief, working while this one talks.
 //!
 //! A task is not a thread: it has its own conversation, its own run and its
-//! own tools, and it ends by answering. Pots calls the same mechanism a
-//! *child*; tsukuyomi says *task* throughout (2026-12-12 ruling, deliberate
+//! own tools, and it ends by answering. The same mechanism was called a
+//! *child* elsewhere; tsukuyomi says *task* throughout (2026-12-12 ruling, deliberate
 //! naming deviation — the schema table keeps its 0003 name `child`).
 //!
 //! * **a cap** on how many run at once, shared by all of them, so a task
@@ -28,11 +28,12 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
+use surrealdb::types::RecordIdKey;
 use tsukuyomi_core::{Error, Result, ToolDef, ToolHost};
 use tsukuyomi_store::schedule::Schedule;
 use tsukuyomi_store::tasks::{Push, Task, Tasks as Store};
 
-use crate::channels::{Arrival, ContextId, Inbox};
+use crate::channels::{ContextId, Inbox, Message};
 
 /// How long a `wait` may block one tool call: none by default (until the
 /// tasks end); `seconds` caps it. A wait that times out says so.
@@ -54,6 +55,11 @@ pub struct TaskTools {
     /// requests): a push is awaited on a task's transition, and an
     /// unbounded poster could stall the runner on a dead webhook.
     poster: reqwest::Client,
+    /// The bucket store whose artifacts a task's conversation carried render
+    /// as its returns, when wired in (see [`TaskTools::with_artifacts`]).
+    /// Absent, a task's artifacts are its synthetic result text alone, as
+    /// before.
+    artifacts: Option<tsukuyomi_store::Artifacts>,
     /// Tasks currently running under this process, by id: what `stop`
     /// aborts. A task started elsewhere (after a restart) is not in here;
     /// stopping it settles its row — its run, resumed by no one, ends
@@ -69,6 +75,7 @@ impl TaskTools {
             schedule,
             inbox: Mutex::new(None),
             inner,
+            artifacts: None,
             poster: reqwest::Client::builder()
                 .timeout(Duration::from_secs(15))
                 .build()
@@ -89,6 +96,14 @@ impl TaskTools {
         *self.inbox.lock().unwrap() = Some(inbox);
     }
 
+    /// Render bucket artifacts on this runner's returns: `tasks/get`,
+    /// `tasks/list`, subscribe and the push events include the artifacts
+    /// `task`'s conversation carried (see [`TaskTools::bucket_artifacts`]).
+    pub fn with_artifacts(mut self, artifacts: tsukuyomi_store::Artifacts) -> Self {
+        self.artifacts = Some(artifacts);
+        self
+    }
+
     /// The names this host answers itself.
     const NAMES: [&str; 1] = ["task"];
 
@@ -107,7 +122,8 @@ impl TaskTools {
              message; while you wait you do nothing else. \
              stop: stops a task and everything it started. \
              A task's end wakes its parent conversation with one line naming it. \
-             All tasks share the cap.",
+             All tasks share the cap. A task is model work with a brief; a long \
+             shell command (a build, a test suite) is `background`, not a task.",
             json!({
                 "type": "object",
                 "properties": {
@@ -203,7 +219,7 @@ impl TaskTools {
             self.store.mark_working(&id).await?;
             self.push(&id).await;
             let from = format!("restart: the task {id} was started with this brief");
-            let arrival = Arrival::say(format!("[brief from {from}]\n{brief}"));
+            let arrival = Message::say(format!("[brief from {from}]\n{brief}"));
             let slot = inbox
                 .ask(ContextId::from(context.clone()), arrival)
                 .await
@@ -290,7 +306,8 @@ impl TaskTools {
         let Some(task) = self.store.task(task_id).await.ok().flatten() else {
             return;
         };
-        let events = push_events(&task);
+        let bucket = self.bucket_artifacts(&task).await;
+        let events = push_events(&task, bucket);
         for push in &pushes {
             let authorization = push_authorization(push);
             if let Some(authorization) = &authorization
@@ -336,9 +353,45 @@ impl TaskTools {
             schedule: self.schedule.clone(),
             inbox: Mutex::new(self.inbox.lock().unwrap().clone()),
             inner: Arc::clone(&self.inner),
+            artifacts: self.artifacts.clone(),
             poster: self.poster.clone(),
             running: Arc::clone(&self.running),
         }
+    }
+
+    /// The bucket artifacts `task`'s conversation carried, as A2A artifacts:
+    /// every artifact a `carried` edge links from the task conversation's
+    /// entries, fetched hash-verified and mapped by the wire's
+    /// [`crate::wire::bucket_artifact`] (text, data and file parts within its
+    /// inline cap; name and metadata without bytes past it). Empty when no
+    /// store is wired, none link, or the store does not answer — rendering
+    /// then falls back to the synthetic result artifact, never fails for a
+    /// bucket.
+    pub async fn bucket_artifacts(&self, task: &Task) -> Vec<::a2a::Artifact> {
+        let Some(artifacts) = &self.artifacts else {
+            return Vec::new();
+        };
+        let rows = match artifacts.for_conversation(&task.context).await {
+            Ok(rows) => rows,
+            Err(error) => {
+                tracing::warn!(%error, task = task.id, "a task's carried artifacts could not be read");
+                return Vec::new();
+            }
+        };
+        let mut rendered = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let id = row.id.as_ref().map(bare_id).unwrap_or_default();
+            let bytes = match artifacts.get(&id).await {
+                Ok(Some(got)) => Some(got.bytes),
+                Ok(None) => None,
+                Err(error) => {
+                    tracing::warn!(%error, task = task.id, artifact = id, "a carried artifact's bytes could not be read");
+                    None
+                }
+            };
+            rendered.push(crate::wire::bucket_artifact(row, bytes.as_deref()));
+        }
+        rendered
     }
 
     /// One task row by id (the wire's `tasks/get`).
@@ -561,33 +614,51 @@ fn text<'a>(arguments: &'a Value, key: &str) -> Result<&'a str> {
         .ok_or_else(|| Error::Tool(format!("this tool needs `{key}`, a string")))
 }
 
+/// An artifact record id's bare key, as `Artifacts::get` takes it; artifact
+/// ids are sixteen hex characters with string keys.
+fn bare_id(id: &surrealdb::types::RecordId) -> String {
+    match &id.key {
+        RecordIdKey::String(key) => key.clone(),
+        other => format!("{other:?}"),
+    }
+}
+
 /// The `StreamResponse`s a transition of `task` pushes, in stream order:
-/// the answer as an artifact update when there is one (the same
-/// `<id>:result` artifact `tasks/get` renders), then the status update —
-/// a failed task's reason as its status message, as on the wire.
-fn push_events(task: &Task) -> Vec<::a2a::StreamResponse> {
+/// its artifacts as artifact updates when it answered — the bucket artifacts
+/// its conversation carried (`bucket`, fetched by [`TaskTools::push`]), or,
+/// when none link, the same synthetic `<id>:result` artifact `tasks/get`
+/// renders — then the status update: a failed task's reason as its status
+/// message, as on the wire.
+fn push_events(task: &Task, bucket: Vec<::a2a::Artifact>) -> Vec<::a2a::StreamResponse> {
     use ::a2a::{
         Artifact, Message, Part, Role, StreamResponse, TaskArtifactUpdateEvent,
         TaskStatus, TaskStatusUpdateEvent,
     };
     let state = crate::wire::task_state(&task.state);
     let mut events = Vec::new();
-    if let Some(result) = &task.result {
-        events.push(StreamResponse::ArtifactUpdate(TaskArtifactUpdateEvent {
+    let update = |artifact: Artifact| {
+        StreamResponse::ArtifactUpdate(TaskArtifactUpdateEvent {
             task_id: task.id.clone(),
             context_id: task.context.clone(),
-            artifact: Artifact {
+            artifact,
+            append: Some(false),
+            last_chunk: Some(true),
+            metadata: None,
+        })
+    };
+    if bucket.is_empty() {
+        if let Some(result) = &task.result {
+            events.push(update(Artifact {
                 artifact_id: format!("{}:result", task.id),
                 name: Some("result".to_string()),
                 description: None,
                 parts: vec![Part::text(result.clone())],
                 metadata: None,
                 extensions: None,
-            },
-            append: Some(false),
-            last_chunk: Some(true),
-            metadata: None,
-        }));
+            }));
+        }
+    } else {
+        events.extend(bucket.into_iter().map(update));
     }
     let message = match (&task.error, &state) {
         (Some(error), ::a2a::TaskState::Failed) => {
@@ -681,7 +752,7 @@ mod tests {
             result: Some("the answer".to_string()),
             error: None,
         };
-        let events = push_events(&task);
+        let events = push_events(&task, Vec::new());
         let bodies: Vec<String> = events
             .iter()
             .map(|event| serde_json::to_string(event).expect("renderable"))

@@ -10,7 +10,7 @@
 //! folder may hold its own `prompt.md.tera` instead. A section appears only when its fact
 //! does, so the prompt never points at something the bot does not have.
 //!
-//! The bot folder is the bot's own, like pots' `~/.pots/bots/<id>/`:
+//! The bot folder is the bot's own, like the legacy bot folder:
 //!
 //! ```text
 //! <folder>/AGENTS.md         the persona, read again for every turn

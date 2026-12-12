@@ -25,8 +25,13 @@
 //! Events: `trace.created`, `span.started`, `span.finished`,
 //! `trace.finished`, and `trace.failed` for an episode that ended in an
 //! error. A span's `parent` names its parent span's tracer id; the root
-//! span is the episode's own name (`turn`, `wake`). Facts only — the same
-//! redaction the writer keeps: no tool arguments or outputs, no words.
+//! span is the episode's own name (`turn`, `wake`). Span attributes carry
+//! the turn's content as the writer kept it — the request projection, the
+//! reasoning, the reply text and its calls, tool arguments and results,
+//! each capped by the writer with the cut stated — because this stream
+//! is the turn as it streamed, for debugging. `span_body` emits the
+//! span's stored attributes whole, so what the writer kept is what a
+//! reader gets (on the `span.finished` frame, where the writer set them).
 //!
 //! **History, then live.** On connect the handler replays episodes that
 //! started at or after `?after=` (an RFC3339 instant; default: the last
@@ -39,8 +44,9 @@
 //! The platform reads traces; it never writes them. The source is injected
 //! ([`TraceSource`]) and wired in `bot.rs` to the store's reader, exactly
 //! as `/v1` is wired to a `Wire` it does not own. Behind the same bearer
-//! token as every other route here: a trace says what the bot did, which
-//! is not for anonymous readers.
+//! token as every other route here: a trace says what the bot did — and,
+//! in its span attributes, what it was told, thought and answered —
+//! which is not for anonymous readers.
 
 use std::convert::Infallible;
 use std::sync::Arc;

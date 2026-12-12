@@ -1,5 +1,5 @@
 //! What the store says about a turn before it runs: the memories the batch brings up, put
-//! into the prompt (pots' auto-recall card).
+//! into the prompt (the auto-recall card).
 //!
 //! A turn is a prompt, and what the store knows bears on it. The search starts when the turn
 //! starts, the turn reads the answer if it is ready, and a store that is slow or down costs
@@ -16,11 +16,11 @@ use std::time::{Duration, Instant};
 
 use tsukuyomi_store::{Hit, Memories, RELEVANCE_FLOOR};
 
-use crate::channels::Arrival;
+use crate::channels::Message;
 use crate::embed::Embed;
 use crate::text::cut;
 
-/// How long a turn waits for its own search before going without it, as pots' `RECALL_MS`:
+/// How long a turn waits for its own search before going without it, the `RECALL_MS` bound:
 /// about twice a healthy recall (an embedding over the network, then the queries), and small
 /// enough that a silent store cannot hold an answer much past the moment it was ready.
 const WAIT: Duration = Duration::from_millis(2_500);
@@ -70,7 +70,7 @@ impl Recall {
         skip_all,
         fields(question = tracing::field::Empty, hits = tracing::field::Empty)
     )]
-    pub async fn section(&self, arrivals: &[Arrival]) -> Option<String> {
+    pub async fn section(&self, arrivals: &[Message]) -> Option<String> {
         let question = question(arrivals)?;
         let span = tracing::Span::current();
         span.record("question", question.as_str());
@@ -138,10 +138,10 @@ impl Recall {
 
 /// What the batch asks: the last few things people said, in order, cut to [`QUESTION_CHARS`].
 /// `None` when there is nothing to ask about.
-fn question(arrivals: &[Arrival]) -> Option<String> {
-    let said: Vec<&str> = arrivals
+fn question(arrivals: &[Message]) -> Option<String> {
+    let said: Vec<String> = arrivals
         .iter()
-        .map(|arrival| arrival.text.trim())
+        .map(|arrival| arrival.text().trim().to_string())
         .filter(|text| !text.is_empty())
         .collect();
     if !worth_asking(&said.join("\n")) {
@@ -194,7 +194,7 @@ fn section(hits: &[Hit]) -> Option<String> {
         .filter(|hit| hit.score >= RELEVANCE_FLOOR && !hit.text.trim().is_empty())
     {
         // How many recalls have returned it before this one, said only when there are
-        // some, as pots' card says "(4×)" beside the score.
+        // some, and the card says "(4×)" beside the score.
         let times = if hit.hits > 0 {
             format!(" ({}×)", hit.hits)
         } else {

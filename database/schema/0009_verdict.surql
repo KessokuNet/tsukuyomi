@@ -1,6 +1,6 @@
 -- 0009_verdict — what the judge answered about a message, kept so it is paid for once.
 --
--- pots persists a verdict per `channel:eventId` before it decides (docs/parity.md, decision
+-- A verdict is persisted per `channel:eventId` before deciding (docs/parity.md, decision
 -- 10): a message delivered again, or a batch judged again after a restart, takes the verdict
 -- it already had instead of asking the judge a second time. The row is keyed
 -- `verdict:[conversation, message_id]`, so the key is the lookup. Only an answer is kept: a

@@ -69,8 +69,6 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use a2a::SendMessageResponse;
-use a2a_server::RequestHandler;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -79,7 +77,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tsukuyomi_store::SurrealRunStore;
 
-use super::{Error, Platform, Stop, request, stopped};
+use super::{Error, Platform, Stop, incoming_text, stopped};
 use crate::wire::Wire;
 
 /// The producer name Delta records this agent under.
@@ -462,14 +460,9 @@ impl DeltaThread {
                 .author
                 .map(|author| format!("delta:@{author}"))
                 .unwrap_or_else(|| "delta:someone".to_string());
-            let sent = request(&self.thread, &from, &wake.text);
-            let params = a2a_server::ServiceParams::new();
-            let answer = match wire.send_message(&params, sent).await {
-                Ok(SendMessageResponse::Message(answer)) => answer,
-                Ok(SendMessageResponse::Task(task)) => {
-                    tracing::warn!(task = %task.id, "a Delta message was answered with a task");
-                    continue;
-                }
+            let sent = incoming_text(&from, &wake.text);
+            let answer = match wire.deliver(&self.thread, sent).await {
+                Ok(answer) => answer,
                 Err(error) => {
                     tracing::error!(%error, thread = %self.thread, "a Delta message was not answered");
                     continue;

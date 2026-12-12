@@ -33,7 +33,7 @@ impl Parts {
     ///
     /// The store's address is resolved by [`Config::store`] — environment, then
     /// `tsukuyomi.toml`, then the default — so the runtime and `migrate` cannot disagree
-    /// about which database they mean; the tool host needs the socket pots serves and the
+    /// about which database they mean; the tool host needs the served socket and the
     /// token beside it.
     pub async fn open(
         socket: impl AsRef<Path>,

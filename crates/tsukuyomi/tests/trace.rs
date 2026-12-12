@@ -6,8 +6,8 @@
 //! * the Responses-shaped envelope: named events (`trace.created`,
 //!   `span.started`, `span.finished`, `trace.finished`), each carrying
 //!   `type` and a monotonic `sequence_number`, `trace_id`/`span_id`
-//!   tying a span to its episode, and facts only — no words, no tool
-//!   arguments in the frame.
+//!   tying a span to its episode, and each span's stored attributes
+//!   carried whole in the frame.
 //! * a failed episode ends `trace.failed`, not `trace.finished`;
 //! * a bad `after` is a 400 with the OpenAI error shape, an untokened
 //!   caller is refused when the endpoint has a token, and a source that

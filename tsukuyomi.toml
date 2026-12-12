@@ -10,7 +10,7 @@
 
 [store]
 url = "http://127.0.0.1:8000"
-# The schema's home. Not `kaguya`, which is the pair store pots still runs on.
+# The schema's home. Not `kaguya`, which is the pair the legacy store still runs on.
 namespace = "tsukuyomi"
 database = "kaguya"
 
@@ -103,7 +103,7 @@ url = "nats://127.0.0.1:4222"
 # (TSUKUYOMI_DREAMING_EVERY wins over `every`). A window is a duration such
 # as `7d`, or `off` to keep a kind forever; the environment wins the same way
 # (TSUKUYOMI_DREAMING_TRACES, _ROUTINE_RUNS, _STEP_PAYLOADS). Defaults are
-# pots' windows: traces and routine runs seven days, step payloads thirty.
+# The retention windows: traces and routine runs seven days, step payloads thirty.
 # Pruned: finished traces with their spans, routine firings no longer running,
 # and the raw payloads of old steps (the step rows stand). Never pruned: the
 # transcript, memory, or a live vector — see crates/tsukuyomi-store/src/dreaming.rs.

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Count what in pots' pi_entries can be attached to the gateway log.
+"""Count what in the legacy pi_entries can be attached to the gateway log.
 
-Run against a pots `.surql` export (or its gunzipped text):
+Run against a legacy `.surql` export (or its gunzipped text):
 
     scripts/count-pi-joins.py kaguya-20261211T182700Z.surql.gz
 

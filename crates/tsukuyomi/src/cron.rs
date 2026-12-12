@@ -1,6 +1,6 @@
 //! Cron expressions: what a routine's `cron` means, and when it fires next.
 //!
-//! The shape is the one pots takes (`routines.ts`, effect's `Cron.parse`):
+//! The shape is the usual one (effect's `Cron.parse`):
 //! five fields — minute, hour, day of month, month, day of week — each a
 //! list of values, ranges (`1-5`), steps (`*/3`, `8-22/3`) or `*`, with
 //! month and weekday names (`jan`, `mon`). Day of month and day of week
@@ -10,12 +10,12 @@
 //!
 //! A routine's zone is stored with the routine: an IANA name such as
 //! `Asia/Tokyo`, or `None` for this machine's zone, read each time it is
-//! needed so a change shows at the next start — pots' rule, and the reason
+//! needed so a change shows at the next start — the rule, and the reason
 //! a clock change does not shift a routine an hour permanently. `chrono-tz`
 //! carries its database in the binary, so the shipped image needs no
 //! `tzdata` package for this to work.
 //!
-//! [`next_after`] is strictly after its argument, like pots' `Cron.next`:
+//! [`next_after`] is strictly after its argument, like `Cron.next`:
 //! a firing that is already due is the caller's to settle, and asking again
 //! from the same instant gives the same answer.
 

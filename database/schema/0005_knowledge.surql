@@ -124,7 +124,7 @@ DEFINE FIELD IF NOT EXISTS at ON embedding TYPE datetime DEFAULT time::now() REA
 -- One embedding per record and column: re-embedding is an UPSERT, not a second row.
 DEFINE INDEX IF NOT EXISTS embedding_source_column ON embedding FIELDS source, column UNIQUE;
 DEFINE INDEX IF NOT EXISTS embedding_kind_at ON embedding FIELDS kind, at;
--- 1024 is embed.qwen3's dimension, and the same as the fleet's pots store uses for the
+-- 1024 is embed.qwen3's dimension, and the same as the fleet's legacy store uses for the
 -- same worker.
 -- DISKANN, cosine: what the server (4.0.1) supports and what that store already runs.
 DEFINE INDEX IF NOT EXISTS embedding_vector ON embedding FIELDS embedding

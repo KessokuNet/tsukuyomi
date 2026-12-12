@@ -17,7 +17,7 @@
 --   contract and replay their whole history from the client.
 --
 -- Deleted conversations delete their response rows with them, in the same
--- request. `/v1/responses/compact` is not here: pots 501s it (it needs a
+-- request. `/v1/responses/compact` is not here: it needs a
 -- compaction entry point behind the session API), and summary compaction is
 -- its own slice; the route answers the same 501 until then.
 

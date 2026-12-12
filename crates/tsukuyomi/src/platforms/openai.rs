@@ -10,11 +10,11 @@
 //!
 //! # Which conversation a request continues
 //!
-//! The way pots answers it (`src/channels/openai/chat.ts`, `index.ts`), on a wire whose
+//! How a request picks its conversation, on a wire whose
 //! contexts live under `openai:` and never under another platform's name:
 //!
 //! * **Chat Completions** is stateless: a client sends its whole history every time, so the
-//!   conversation is a key — the `x-tsukuyomi-conversation` header (or pots' own
+//!   conversation is a key — the `x-tsukuyomi-conversation` header (or the legacy
 //!   `x-pots-conversation`), then a `conversation` field, then `prompt_cache_key`, then a hash
 //!   of `user` and the first user message, which a replaying client sends unchanged for the
 //!   life of a chat. The turn is told what the client added after its last assistant message.
@@ -33,7 +33,7 @@
 //! The agent's calls stream as they are written — on Responses as
 //! `function_call` items named `tsukuyomi__<tool>` in the `tsukuyomi` namespace, so a client
 //! that matches calls against its own registry cannot mistake one for its own; Chat Completions
-//! has no place for a call the client must not run, and leaves them out, as pots does.
+//! has no place for a call the client must not run, and leaves them out.
 //! A client's tools on Responses are advertised to the model under a
 //! `client__` prefix the client never sees, and answered by the client, never by the agent's
 //! host: when the model calls one, the turn stops at that call — checkpointed with it still
@@ -74,15 +74,15 @@ use sha2::{Digest, Sha256};
 use tsukuyomi_core::ToolDef;
 use tsukuyomi_store::Memories;
 
-use crate::channels::{Answer, Arrival, Watch};
+use crate::channels::{Answer, Message, Watch};
 use crate::streaming::{ArtifactKind, Framer, TurnEvent};
 use crate::wire::Wire;
 
 /// How long a stream may be quiet before a comment says it is still alive.
 pub const KEEPALIVE: Duration = Duration::from_secs(15);
 
-/// The headers a client names its conversation with: ours, and pots' so a client set up for
-/// pots keeps its conversations.
+/// The headers a client names its conversation with: ours, and the legacy gateway's, so a client set up for
+/// it keeps its conversations.
 const CONVERSATION_HEADERS: [&str; 2] = ["x-tsukuyomi-conversation", "x-pots-conversation"];
 
 /// The longest key taken from a client, in characters.
@@ -311,14 +311,9 @@ impl Openai {
         offered: Vec<ToolDef>,
         tool_answers: Vec<(String, String)>,
     ) -> Result<Watch, Refusal> {
-        let arrival = Arrival {
-            message_id: None,
-            person: None,
-            text,
-            addressed: true,
-            offered,
-            tool_answers,
-        };
+        let mut arrival = Message::say(text);
+        arrival.offered = offered;
+        arrival.tool_answers = tool_answers;
         self.wire
             .watch(key, arrival)
             .await
@@ -1602,7 +1597,7 @@ async fn cancel_response(
 /// name, because this endpoint compacts the server-side conversation, which
 /// a client replaying its own copy cannot rewrite. A conversation nothing
 /// was summarized from (everything fits in the kept tail) answers completed
-/// with an empty output, as pots' `/compact` reports `compacted: false`.
+/// with an empty output, and `compacted: false`.
 async fn compact(State(state): State<Arc<Openai>>, body: Bytes) -> Response {
     let served = async {
         let body = object(&body)?;
@@ -2315,7 +2310,7 @@ mod tests {
     }
 
     fn called(writer: &mut ResponseWriter, name: &str, call_id: &str) {
-        let frames = writer.event(TurnEvent::Chunk {
+        let frames = <ResponseWriter as Writer>::event(writer, TurnEvent::Chunk {
             artifact: ArtifactKind::ToolCall {
                 call: 1,
                 part: 0,

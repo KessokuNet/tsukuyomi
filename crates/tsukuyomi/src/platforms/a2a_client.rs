@@ -1,22 +1,22 @@
 //! Calling another agent: the outbound half of A2A.
 //!
-//! Pots' `src/a2a/client.ts`, re-cut in this crate's shapes: a peer is a URL named in
+//! A peer is a URL named in
 //! `[a2a.peers.<name>]` ([`crate::config::Config::a2a_peers`]), its card is fetched from
 //! `/.well-known/agent-card.json` (then `/.well-known/agent.json` on a 0.3 peer) and cached
 //! for five minutes, and JSON-RPC goes to the interface the card names — `message/send`,
 //! or `SendMessage` with an `A2A-Version: 1.0` header where the card says protocol 1.x.
 //! Results are read as raw JSON, never as this crate's wire types, so a 0.3 peer (bare
 //! `kind`-tagged tasks and messages) and a 1.x peer (`{task}` / `{message}` wrappers) are
-//! the same answer here, exactly as pots reads them.
+//! the same answer here.
 //!
-//! Pots does not stream to a peer (`message/stream` is never used by its client), so this
+//! A peer is not streamed to (`message/stream` is never used), so this
 //! does not either: a send that comes back as a still-working task is polled with
 //! `tasks/get` until it settles or the wait bound runs out. Every request carries the
 //! peer's own timeout (30 s unless `[a2a.peers.<name>] timeout` says otherwise), so no
 //! call here can hang a turn; a timeout, an HTTP refusal and a JSON-RPC error all surface
 //! as one error carrying the peer's name and reason.
 //!
-//! The model reaches this through the [`A2aTools`] `a2a` tool — pots gives its model the
+//! The model reaches this through the [`A2aTools`] `a2a` tool — a model gets the
 //! same reach indirectly, as a `task` on the `a2a:<peer>` backend; here a task lists only
 //! local work, so the remote send is its own tool beside `task`.
 
@@ -34,14 +34,14 @@ const CARD_PATHS: [&str; 2] = [
     "/.well-known/agent-card.json",
     "/.well-known/agent.json",
 ];
-/// How long a fetched card is trusted, as pots' client trusts it.
+/// How long a fetched card is trusted.
 const CARD_CACHE: Duration = Duration::from_secs(5 * 60);
 /// How often a working task is looked at again while waiting.
 const DEFAULT_POLL: Duration = Duration::from_secs(1);
 /// How long a tool's send or wait blocks before saying the task is still working.
 const DEFAULT_WAIT: Duration = Duration::from_secs(120);
 /// The longest a tool's send or wait may block, however it is asked: thirty minutes,
-/// pots' own backend bound for one peer message.
+/// the backend bound for one peer message.
 const MAX_WAIT: Duration = Duration::from_secs(30 * 60);
 /// How much of a peer's answer body an error message carries.
 const SNIPPET_CHARS: usize = 200;
@@ -75,7 +75,7 @@ impl fmt::Debug for Peer {
 }
 
 /// What a peer's card says, reduced to what a caller needs: where to send, which dialect
-/// it speaks, and whether it streams (recorded, as pots records it; not used).
+/// it speaks, and whether it streams (recorded; not used).
 #[derive(Debug, Clone)]
 pub struct Card {
     pub name: Option<String>,
@@ -99,7 +99,7 @@ impl Card {
     }
 }
 
-/// A task's state, normalized the way pots normalizes it: a 0.3 `working`, a 1.x
+/// A task's state, normalized to one vocabulary: a 0.3 `working`, a 1.x
 /// `TASK_STATE_WORKING` and a bare `completed` are one vocabulary here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskState {
@@ -192,7 +192,7 @@ fn failed(peer: &str, what: impl fmt::Display) -> Error {
 
 /// What one send carries besides its text: the conversation and task to continue, and
 /// the message id a peer dedupes on when the caller names one (a fresh one is minted
-/// otherwise, so a retry is a new message, as pots' is).
+/// otherwise, so a retry is a new message).
 #[derive(Debug, Default)]
 pub struct Outgoing<'a> {
     pub context_id: Option<&'a str>,
@@ -531,7 +531,7 @@ fn card_of(json: &Value) -> Result<Card, String> {
     })
 }
 
-/// One RPC `result` as an [`Answer`], in whichever wrapper the peer used — pots'
+/// One RPC `result` as an [`Answer`], in whichever wrapper the peer used — the
 /// `parseResult`, field for field: `{task}` or a bare task, `{message}` or a bare
 /// message, and the two stream-update shapes a peer may answer a send with.
 fn parse_result(peer: &str, method: &str, result: &Value) -> Result<Answer, Error> {
@@ -809,7 +809,7 @@ impl A2aTools {
         )
     }
 
-    /// The client for `peer` — its configured name, or (as pots names a backend)
+    /// The client for `peer` — its configured name, or (as a backend is named)
     /// `a2a:<name>`.
     fn client(&self, peer: &str) -> CoreResult<&A2aClient> {
         let name = peer.strip_prefix("a2a:").unwrap_or(peer);

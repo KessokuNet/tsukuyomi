@@ -5,13 +5,11 @@
 
 use std::sync::{Arc, Mutex};
 
-use a2a::SendMessageResponse;
-use a2a_server::RequestHandler;
 use async_trait::async_trait;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::task::JoinSet;
 
-use super::{Error, Platform, Seen, Stop, request, stopped};
+use super::{Error, Platform, Seen, Stop, incoming_text, stopped};
 use crate::wire::Wire;
 
 /// The terminal, for one user.
@@ -30,6 +28,10 @@ impl Terminal {
 impl Platform for Terminal {
     fn name(&self) -> &'static str {
         "terminal"
+    }
+
+    fn posts_progress(&self) -> bool {
+        true
     }
 
     /// The terminal has one person, so `send` can only be to them: a line on stdout.
@@ -57,11 +59,11 @@ impl Platform for Terminal {
                 continue;
             }
             let (wire, seen) = (Arc::clone(&wire), Arc::clone(&seen));
-            let request = request(&self.user, &from, text);
+            let message = incoming_text(&from, text);
+            let user = self.user.clone();
             sends.spawn(async move {
-                let params = a2a_server::ServiceParams::new();
-                match wire.send_message(&params, request).await {
-                    Ok(SendMessageResponse::Message(answer)) => {
+                match wire.deliver(&user, message).await {
+                    Ok(answer) => {
                         let first = seen
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -74,9 +76,6 @@ impl Platform for Terminal {
                                 answer.context_id.as_deref().unwrap_or_default()
                             );
                         }
-                    }
-                    Ok(SendMessageResponse::Task(task)) => {
-                        tracing::warn!(task = %task.id, "the terminal was answered with a task");
                     }
                     Err(error) => tracing::error!(%error, "a message was not answered"),
                 }

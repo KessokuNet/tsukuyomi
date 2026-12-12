@@ -13,6 +13,7 @@
 //! * the task methods say there is no such task, because a message is not one;
 //! * with a token, nothing but the card answers a caller that does not present it.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -23,11 +24,23 @@ use tsukuyomi::agent::Agent;
 use tsukuyomi::channels::Hub;
 use tsukuyomi::offline::{ANSWER, NoteToolHost, OfflineModel};
 use tsukuyomi::platforms::a2a::{card, router};
-use tsukuyomi::platforms::request;
 use tsukuyomi::wire::Wire;
 use tsukuyomi_core::{FileRunStore, RunStore};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
+
+/// A `SendMessageRequest` from `context`, as a caller on the wire builds it.
+fn request(context: &str, from: &str, text: &str) -> a2a::SendMessageRequest {
+    let mut message = a2a::Message::new(a2a::Role::User, vec![a2a::Part::text(text)]);
+    message.context_id = Some(context.to_string());
+    message.metadata = Some(HashMap::from([(tsukuyomi::wire::FROM.to_string(), from.into())]));
+    a2a::SendMessageRequest {
+        message,
+        configuration: None,
+        metadata: None,
+        tenant: None,
+    }
+}
 
 /// A running HTTP wire over an offline agent, and what the test inspects afterwards.
 struct Served {

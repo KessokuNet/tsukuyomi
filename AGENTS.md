@@ -1,7 +1,7 @@
 # Rules for coding agents
 
 1. Read `README.md` first, then `docs/spec.md` (the design and what is
-   deliberately late) and `docs/parity.md` (what actually runs, against pots).
+   deliberately late) and `docs/parity.md` (what actually runs).
 2. Keep the layers apart. `tsukuyomi-core` owns the loop and the checkpoint rule
    and depends on no other tsukuyomi crate; `tsukuyomi-store` owns SurrealDB and
    never builds a prompt; the hub owns one task per context and never parses a
@@ -72,4 +72,4 @@
 
 ## Workflow (Delta)
 
-In Delta, work by spawning a subagent with a forked worktree from the current one: implement the change there and merge it back to the parent thread. Merging is cheap — converge and reconcile at the merge, and let that convergence step be the gate. A gate running on the parent tree should not block feature work in a fork.
+In Delta, work by spawning a subagent with a forked worktree from the current one: implement the change there and merge it back to the parent thread. Merging is cheap — converge and reconcile at the merge, and let that convergence step be the gate. A gate running on the parent tree should not block feature work in a fork. Commit and push every landed change incrementally — each merge-back and each fix gets its own commit, pushed right away, never batched to the end.

@@ -11,8 +11,9 @@
 //! Its answer is what settles the row — `done` when it said something, `skipped` when it chose
 //! silence — which is the same distinction the gate makes, kept where the wake is.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -23,7 +24,7 @@ use tokio::time::{MissedTickBehavior, interval};
 use tsukuyomi_core::Error;
 use tsukuyomi_store::schedule::{Outcome, Pending, Routine, Schedule};
 
-use crate::channels::{Arrival, ContextId, Inbox};
+use crate::channels::{ContextId, Inbox, Message, Part, parts_text};
 use crate::cron::Cron;
 use crate::platforms::{Platform, Stop, stopped};
 use crate::scheduler::{CronTrigger, NatsTrigger};
@@ -73,29 +74,38 @@ const RECONCILE_EVERY: TimeDelta = TimeDelta::seconds(60);
 /// How late a firing may be and still be made up.
 ///
 /// A process that was down for an hour has not missed an hour of work it should now do in a
-/// burst: the firings that came due while nobody was listening are settled, not replayed, as
-/// pots settles them. A tick that is a second or two late still fires.
+/// burst: the firings that came due while nobody was listening are settled, not replayed;
+/// A tick that is a second or two late still fires.
 const LATE: TimeDelta = TimeDelta::seconds(60);
 
-/// How long a command run may take when its routine gives no timeout: pots'
-/// default (`routines.ts`), and the bound a stored `timeout_ms` of 0 (a row
+/// How long a command run may take when its routine gives no timeout: the
+/// default, and the bound a stored `timeout_ms` of 0 (a row
 /// written by an older caller, where 0 meant no limit) takes here — a
 /// command run is never unbounded.
 const DEFAULT_TIMEOUT_MS: i64 = 10 * 60_000;
-/// What is kept of a command's output, pots' bounds: its last lines, at most
+/// What is kept of a command's output, its bounds: its last lines, at most
 /// this many and this many characters.
 const OUTPUT_LINES: usize = 20;
 const OUTPUT_CHARS: usize = 4_000;
 /// How long a timed-out command is given to die after being stopped, before
-/// its run settles as `timeout` whatever it is doing (pots' `HALT_MS`).
+/// its run settles as `timeout` whatever it is doing (`HALT_MS`).
 const HALT: Duration = Duration::from_secs(5);
 
-/// Where a wake's answer is said, when the turn ended.
+/// Where a wake's answer is said, when the turn ended — and where a chat
+/// turn's progress is said, while it runs.
 ///
 /// A turn's answer reaches Discord because the Discord wire answers the request it sent. A
 /// wake has no such request: the clock asked, not a person. So the answer is posted to the
 /// place by the platform that owns it — the part of `discord:#123` before the colon — which is
 /// what makes a reminder a reminder rather than a sentence written to nobody.
+///
+/// The same poster carries progress for the turns themselves
+/// ([`crate::channels::ProgressPoster`]): the hub asks it to say each
+/// completed step at the turn's context, and it says it through the same
+/// record-before-send path ([`crate::platforms::Sending`]) as a wake's
+/// answer. A wake's own turn therefore shows its steps at its place
+/// ahead of the one answer message the clock posts when it settles;
+/// that final message keeps its exact shape, here and everywhere.
 pub struct Poster {
     platforms: BTreeMap<String, Arc<dyn Platform>>,
     /// How sends are recorded before they are made (see
@@ -144,6 +154,131 @@ impl Poster {
             .await
             .map_err(|error| format!("`{name}` could not say it at `{to}`: {error}"))
     }
+
+    /// Say `parts` at `place`: a wake's answer with its file parts attached
+    /// where the platform can attach them (see [`Platform::send_parts`]).
+    /// Recorded, like [`Poster::post`], as the parts' text projection.
+    pub async fn post_parts(&self, place: &str, parts: &[Part]) -> Result<String, String> {
+        let (name, to) = self.route(place)?;
+        let platform = &self.platforms[name];
+        self.sending
+            .send_parts(platform, place, to, parts)
+            .await
+            .map_err(|error| format!("`{name}` could not say it at `{to}`: {error}"))
+    }
+
+    /// Whether `place`'s platform takes progress messages at all: it owns
+    /// the place and says it can be spoken in mid-turn (see
+    /// [`Platform::posts_progress`]). Decided before anything is recorded,
+    /// so a place that takes none leaves no trace in the outbox.
+    fn progress_place(&self, place: &str) -> bool {
+        match self.route(place) {
+            Ok((name, _)) => self.platforms[name].posts_progress(),
+            Err(_) => false,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::channels::ProgressPoster for Poster {
+    fn wants(&self, place: &str) -> bool {
+        self.progress_place(place)
+    }
+
+    /// Say one step's progress at `place`, whole. Best-effort by contract:
+    /// a platform that cannot say it — over a length limit, down, refusing
+    /// the place — costs a warning naming the place, and nothing else:
+    /// never the turn, never its answer, never a retry.
+    async fn progress(&self, place: &str, text: &str) {
+        if text.trim().is_empty() || !self.progress_place(place) {
+            return;
+        }
+        if let Err(error) = self.post(place, text).await {
+            tracing::warn!(%error, place, "a progress message was dropped");
+        }
+    }
+}
+
+/// One running command's stop signal: set by [`RunningCommands::request_stop`],
+/// watched by the runner beside its timeout, so a stop by hand takes the same
+/// process-group kill a timeout does and settles the run `stopped` — the
+/// process is really ended, never merely marked.
+struct StopSignal {
+    stopped: AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+impl StopSignal {
+    fn new() -> Self {
+        Self {
+            stopped: AtomicBool::new(false),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn request(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst)
+    }
+}
+
+/// The command runs this process is executing, by `routine_run` id: what a
+/// caller's stop (`job_stop`, in `wake_tools`) signals. A run started by
+/// another process is not in here — after a restart its row is settled
+/// `stopped` at start (`settle_running_runs`) — so `request_stop` saying
+/// `false` is the honest answer to "can this be stopped from here", and
+/// callers must not pretend otherwise.
+#[derive(Default)]
+pub struct RunningCommands {
+    runs: Arc<Mutex<HashMap<String, Arc<StopSignal>>>>,
+}
+
+impl RunningCommands {
+    /// An empty registry.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Register `run` before its command is spawned, so a stop that lands
+    /// in that gap is seen by the runner's first check rather than lost.
+    fn register(&self, run: &str) -> Arc<StopSignal> {
+        let signal = Arc::new(StopSignal::new());
+        self.runs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(run.to_string(), Arc::clone(&signal));
+        signal
+    }
+
+    /// Signal the command running as `run` to stop, process group and all,
+    /// as its timeout would. Answers whether such a run is executing here.
+    pub fn request_stop(&self, run: &str) -> bool {
+        let signal = self
+            .runs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(run)
+            .map(Arc::clone);
+        match signal {
+            Some(signal) => {
+                signal.request();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Forget `run`, once its end has been settled (or tried).
+    fn finish(&self, run: &str) {
+        self.runs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(run);
+    }
 }
 
 /// The timetable, the inbox its wakes run through, and the places their answers go.
@@ -178,6 +313,19 @@ pub struct Scheduler {
     /// deployment, near-zero in tests so a published fire is read promptly
     /// instead of at the batch's expiry. The test seam `Bus` has.
     fetch_expires: Duration,
+    /// Where "now" comes from on the tick and fire paths: the wall clock
+    /// in production, a test's fake in tests (see `with_now`). Every
+    /// due-time decision in this module reads through it, so a test can
+    /// step time past a due instant and tick once instead of waiting on
+    /// real time. The long-running loop's pacing (`interval(TICK)`) and a
+    /// command run's timeout stay real-time: they bound work, they do not
+    /// decide what is due.
+    now_fn: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>,
+    /// The command runs this process is executing, handed to the job tools
+    /// (`job_stop`) beside `with_commands` so a stop reaches the runner:
+    /// one registry, shared — a second one would answer stops for runs it
+    /// is not executing.
+    commands: Arc<RunningCommands>,
 }
 
 impl Scheduler {
@@ -202,12 +350,37 @@ impl Scheduler {
             trigger,
             reconciled: Mutex::new(None),
             fetch_expires: Duration::from_secs(30),
+            now_fn: Arc::new(Utc::now),
+            commands: Arc::new(RunningCommands::new()),
         }
+    }
+
+    /// Drive the tick paths' due-time decisions from `now_fn` instead of
+    /// the wall clock (tests; see the field). Production never calls this,
+    /// so an unwired clock reads `Utc::now` exactly as before.
+    pub fn with_now(
+        mut self,
+        now_fn: impl Fn() -> DateTime<Utc> + Send + Sync + 'static,
+    ) -> Self {
+        self.now_fn = Arc::new(now_fn);
+        self
+    }
+
+    /// The instant the tick and fire paths judge due-ness by.
+    fn now(&self) -> DateTime<Utc> {
+        (self.now_fn)()
     }
 
     /// Shorten the fire fetch batch (tests; see the field).
     pub fn with_fetch_expires(mut self, expires: Duration) -> Self {
         self.fetch_expires = expires;
+        self
+    }
+
+    /// Share `commands` with the job tools: the registry `fire_command`
+    /// registers every run in and `job_stop` signals through.
+    pub fn with_commands(mut self, commands: Arc<RunningCommands>) -> Self {
+        self.commands = commands;
         self
     }
 
@@ -269,7 +442,7 @@ impl Scheduler {
             Err(error) => tracing::warn!(%error, "the wake queue could not be replayed"),
         }
         // Command runs a previous process was executing when it died settle
-        // as `stopped`, as pots settles them: nobody is running them, and a
+        // as `stopped`: nobody is running them, and a
         // row left `running` would keep its routine busy for ever.
         match self.schedule.settle_running_runs().await {
             Ok(0) => {}
@@ -344,7 +517,7 @@ impl Scheduler {
     /// (the server stamps the *following* fire in `Nats-Schedule-Next`; this
     /// fire was due at what the mirror already held). Older than
     /// [`crate::scheduler::STALE_AFTER`] by the time it is read, the firing
-    /// was missed while down: advance the mirror, make no wake — the pots
+    /// was missed while down: advance the mirror, make no wake — the
     /// rule, enforced here because the server fires recovered schedules
     /// immediately. The message is acked either way: its content is now
     /// rows, and a redelivery would wake twice.
@@ -360,7 +533,7 @@ impl Scheduler {
         let next_at = header("Nats-Schedule-Next")
             .and_then(|value| DateTime::parse_from_rfc3339(&value).ok())
             .map(|at| at.with_timezone(&Utc));
-        let now = Utc::now();
+        let now = self.now();
         let settled = async {
             let Some(id) = id.as_deref() else {
                 tracing::warn!(subject = %message.subject, "a cron fire named no routine");
@@ -454,6 +627,14 @@ impl Scheduler {
             {
                 tracing::warn!(%error, routine = %routine.name, "a cron fire made no wake");
                 let _ = self.schedule.routine_failed(&routine.id, None).await;
+            } else {
+                tracing::debug!(
+                    routine = %routine.name,
+                    routine_id = %routine.id,
+                    kind = %routine.kind_of(),
+                    next = ?mirrored,
+                    "a cron fire made its wake"
+                );
             }
         };
         settled.await;
@@ -474,7 +655,7 @@ impl Scheduler {
         *self
             .reconciled
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Utc::now());
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(self.now());
         let routines = match self.schedule.routines().await {
             Ok(routines) => routines,
             Err(error) => {
@@ -504,8 +685,10 @@ impl Scheduler {
     /// cron routines itself — their `next_at` is a mirror, and firing from
     /// it would double every wake the server sends.
     async fn tick(&self) -> Result<(), Error> {
-        let now = Utc::now();
-        for timer in self.schedule.due_timers(now, BATCH).await? {
+        let now = self.now();
+        let timers = self.schedule.due_timers(now, BATCH).await?;
+        let timers_len = timers.len();
+        for timer in timers {
             if let Err(error) = self
                 .schedule
                 .fire(&timer.id, &timer.place, &timer.text)
@@ -514,7 +697,14 @@ impl Scheduler {
                 tracing::warn!(%error, timer = %timer.id, "a timer came due and did not fire");
             }
         }
-        for routine in self.schedule.due_routines(now, BATCH).await? {
+        let routines = self.schedule.due_routines(now, BATCH).await?;
+        tracing::debug!(
+            backend = %self.backend.name(),
+            due_timers = timers_len,
+            due_routines = routines.len(),
+            "clock tick"
+        );
+        for routine in routines {
             match self.backend {
                 Backend::DbPoll => self.fire_routine(&routine, now).await,
                 Backend::Nats if routine.cron.is_none() => {
@@ -530,7 +720,13 @@ impl Scheduler {
         if self.backend == Backend::Nats && self.due_to_reconcile(now) {
             self.reconcile().await;
         }
-        for wake in self.schedule.pending(BATCH).await? {
+        let pending = self.schedule.pending(BATCH).await?;
+        tracing::debug!(
+            backend = %self.backend.name(),
+            pending_wakes = pending.len(),
+            "pending wakes handed off"
+        );
+        for wake in pending {
             self.dispatch(wake).await;
         }
         Ok(())
@@ -543,6 +739,13 @@ impl Scheduler {
         // missed one, and `due_routines` does not even surface it. The
         // guard stays for a fire that arrives by the other door.
         if !routine.enabled {
+            tracing::debug!(
+                routine = %routine.name,
+                routine_id = %routine.id,
+                kind = %routine.kind_of(),
+                next = ?next,
+                "a held routine's firing settles without firing"
+            );
             self.advance(routine, next).await;
             return;
         }
@@ -554,6 +757,15 @@ impl Scheduler {
                 late_seconds = (now - due).num_seconds(),
                 "a routine's missed firing was settled rather than replayed"
             );
+            tracing::debug!(
+                routine = %routine.name,
+                routine_id = %routine.id,
+                kind = %routine.kind_of(),
+                due = ?due,
+                next = ?next,
+                late_seconds = (now - due).num_seconds(),
+                "a routine's missed firing settles"
+            );
             self.advance(routine, next).await;
             return;
         }
@@ -562,6 +774,13 @@ impl Scheduler {
                 tracing::info!(
                     routine = %routine.name,
                     "a routine's last firing has not finished; this one waits"
+                );
+                tracing::debug!(
+                    routine = %routine.name,
+                    routine_id = %routine.id,
+                    kind = %routine.kind_of(),
+                    next = ?next,
+                    "a busy routine's firing is skipped"
                 );
                 self.advance(routine, next).await;
                 return;
@@ -578,6 +797,14 @@ impl Scheduler {
         // model work (`fire_child`); a note or command firing starts no
         // model run, so its wake turn runs under the place's normal
         // profile whatever the row carries.
+        tracing::debug!(
+            routine = %routine.name,
+            routine_id = %routine.id,
+            kind = %routine.kind_of(),
+            next = ?next,
+            has_place = routine.place.is_some(),
+            "a routine firing dispatches by kind"
+        );
         match routine.kind_of() {
             "child" => {
                 self.fire_child(routine, next).await;
@@ -596,7 +823,15 @@ impl Scheduler {
                     .fire_routine(&routine.id, place, note, next)
                     .await
                 {
-                    Ok(_) => {}
+                    Ok(_) => {
+                        tracing::debug!(
+                            routine = %routine.name,
+                            routine_id = %routine.id,
+                            kind = %routine.kind_of(),
+                            next = ?next,
+                            "a note routine firing made its wake"
+                        );
+                    }
                     Err(error) => {
                         // One complaint per failure streak: the flag is what makes the second
                         // failure of the same run quiet, and a successful firing clears it.
@@ -618,6 +853,14 @@ impl Scheduler {
                         routine = %routine.name,
                         "a routine needs a place and a note to wake anyone; this one has not both"
                     );
+                } else {
+                    tracing::debug!(
+                        routine = %routine.name,
+                        routine_id = %routine.id,
+                        kind = %routine.kind_of(),
+                        next = ?next,
+                        "a routine failing again has no place or note to wake with"
+                    );
                 }
                 // A routine that cannot fire is failing, not idle: the flag is what makes the
                 // next attempt quiet instead of a warning every tick.
@@ -634,13 +877,13 @@ impl Scheduler {
     /// With a place and the task runner wired, the child is a task forked
     /// from that place (0021): durable, named in the firing row through
     /// `routine_started`, its end waking the place. Without a place to
-    /// fork from — the shape an imported pots `--child` routine has
+    /// fork from — the shape an imported `--child` routine has
     /// (`place` NONE) — the
     /// child is an ephemeral session through the [`ChildStarter`]
     /// (`crate::children`): a fresh context per firing, the brief as its
     /// one arrival, settling `child` at once with the child's id. A
     /// starter that reports an earlier child still working
-    /// ([`ChildStarted::Working`]) skips this firing, as pots skips it:
+    /// ([`ChildStarted::Working`]) skips this firing:
     /// no run row is kept. With no starter wired the firing settles
     /// failing, naming the missing piece, rather than falling through to
     /// a note wake the routine does not carry.
@@ -658,6 +901,15 @@ impl Scheduler {
                 routine.profile.as_deref(),
                 &self.profile_models,
                 &self.tasks_model,
+            );
+            tracing::debug!(
+                routine = %routine.name,
+                routine_id = %routine.id,
+                path = "durable_task",
+                profile = ?routine.profile.as_deref(),
+                resolved_profile = ?profile.as_deref(),
+                model = %model,
+                "a brief firing chose the durable task path"
             );
             match tasks
                 .start_routine(&routine.id, place, brief, profile.as_deref(), &model)
@@ -681,6 +933,13 @@ impl Scheduler {
             return;
         }
         let Some(brief) = routine.brief.as_deref() else {
+            tracing::debug!(
+                routine = %routine.name,
+                routine_id = %routine.id,
+                kind = %routine.kind_of(),
+                has_place = routine.place.is_some(),
+                "a child firing has no brief; it settles without starting a child"
+            );
             self.advance(routine, next).await;
             return;
         };
@@ -689,6 +948,14 @@ impl Scheduler {
                 tracing::warn!(
                     routine = %routine.name,
                     "a brief routine has no place to fork a task from and no child starter is wired; it cannot run"
+                );
+            } else {
+                tracing::debug!(
+                    routine = %routine.name,
+                    routine_id = %routine.id,
+                    kind = %routine.kind_of(),
+                    has_place = routine.place.is_some(),
+                    "a brief routine failing again has no child starter wired"
                 );
             }
             if let Err(error) = self.schedule.routine_failed(&routine.id, None).await {
@@ -708,6 +975,15 @@ impl Scheduler {
             routine.profile.as_deref(),
             &self.profile_models,
             &self.tasks_model,
+        );
+        tracing::debug!(
+            routine = %routine.name,
+            routine_id = %routine.id,
+            path = "ephemeral_child",
+            profile = ?routine.profile.as_deref(),
+            resolved_profile = ?resolved_profile.as_deref(),
+            has_place = routine.place.is_some(),
+            "a brief firing chose the ephemeral child path"
         );
         if let (Some(wanted), Some(_)) = (&routine.profile, &resolved_profile) {
             tracing::warn!(
@@ -748,11 +1024,17 @@ impl Scheduler {
     /// settle their rows quietly until one succeeds.
     async fn fire_command(&self, routine: &Routine, next: Option<DateTime<Utc>>) {
         let Some(command) = routine.command.clone() else {
+            tracing::debug!(
+                routine = %routine.name,
+                routine_id = %routine.id,
+                kind = %routine.kind_of(),
+                "a command firing has no command; it settles without running"
+            );
             return;
         };
         // A place is where the output wake goes; it is not what the
-        // command runs for. A placeless routine — the shape an imported
-        // pots `--run` routine has — still runs: its run row is the
+        // command runs for. A placeless routine — the shape
+        // an imported `--run` routine has — still runs: its run row is the
         // record, and only the wake is dropped.
         let place = routine.place.clone();
         let run = match self.schedule.command_started(&routine.id, next).await {
@@ -770,24 +1052,56 @@ impl Scheduler {
             }
         };
         tracing::info!(routine = %routine.name, %run, "a routine firing runs its command");
+        tracing::debug!(
+            routine = %routine.name,
+            routine_id = %routine.id,
+            %run,
+            timeout_ms = routine.timeout_ms,
+            has_place = place.is_some(),
+            "a command firing started its run row"
+        );
         let schedule = self.schedule.clone();
         let routine_id = routine.id.clone();
         let name = routine.name.clone();
         let timeout_ms = routine.timeout_ms;
         let failing = routine.failing;
+        // Registered before the spawn, so a stop landing between the run
+        // row and the command starting is seen by the runner, not lost
+        // in the gap (and then faked as a stop that never happened).
+        let commands = Arc::clone(&self.commands);
+        let signal = commands.register(&run);
+        let run_id = run.clone();
         tokio::spawn(async move {
-            let ended = run_command(&command, &name, timeout_ms).await;
+            let ended = run_command(&command, &name, timeout_ms, signal).await;
             let result = ended.result;
             let failed = ended.failed();
             // A success always wakes (its output is the news, and it ends a
             // failure streak); a failure wakes only the first time — when
             // the routine is not already failing — and the wake says the
             // later ones will not.
-            let wake = place.clone().filter(|_| !failed || !failing).map(|place| {
+            // A run stopped by hand wakes no one (pots' rule for its
+            // jobs): the caller who stopped it is told by the stop itself,
+            // and a wake would report a failure nobody had.
+            let wake = if ended.result == "stopped" {
+                None
+            } else {
+                place.clone().filter(|_| !failed || !failing)
+            }
+            .map(|place| {
                 let text = command_wake(&name, &command, timeout_ms, &ended, failed);
                 (place, text)
             });
             let wake_ref = wake.as_ref().map(|(place, text)| (place.as_str(), text.as_str()));
+            tracing::debug!(
+                routine = %name,
+                %run,
+                result,
+                exit_code = ?ended.exit_code,
+                output_len = ended.output.len(),
+                failed,
+                wake_present = wake.is_some(),
+                "a routine's command finished"
+            );
             if failed {
                 if failing {
                     tracing::debug!(routine = %name, result, "a routine's command failed again");
@@ -809,13 +1123,24 @@ impl Scheduler {
             {
                 tracing::warn!(%error, routine = %name, "a command run's end was not kept");
             }
+            commands.finish(&run_id);
         });
     }
 
     /// Move a routine on without a wake, saying so if the write fails.
     async fn advance(&self, routine: &Routine, next: Option<DateTime<Utc>>) {
-        if let Err(error) = self.schedule.advance_routine(&routine.id, next).await {
-            tracing::warn!(%error, routine = %routine.name, "a routine's next time was not kept");
+        match self.schedule.advance_routine(&routine.id, next).await {
+            Ok(()) => tracing::debug!(
+                routine = %routine.name,
+                routine_id = %routine.id,
+                kind = %routine.kind_of(),
+                previous = ?routine.next_at,
+                next = ?next,
+                "a routine's next time was advanced"
+            ),
+            Err(error) => {
+                tracing::warn!(%error, routine = %routine.name, "a routine's next time was not kept")
+            }
         }
     }
 
@@ -829,18 +1154,17 @@ impl Scheduler {
             tracing::warn!(%error, wake = %wake.id, "a wake could not be taken");
             return;
         }
+        tracing::debug!(
+            wake = %wake.id,
+            context = %wake.place,
+            transition = "pending->running",
+            "a pending wake was handed off"
+        );
         let schedule = self.schedule.clone();
         let inbox = Arc::clone(&self.inbox);
         let poster = Arc::clone(&self.poster);
         tokio::spawn(async move {
-            let arrival = Arrival {
-                message_id: None,
-                person: None,
-                text: wake.text.clone(),
-                addressed: true,
-                offered: Vec::new(),
-                tool_answers: Vec::new(),
-            };
+            let arrival = Message::say(wake.text.clone());
             let asked = inbox.ask(ContextId::from(wake.place.clone()), arrival).await;
             let reply = match asked {
                 Ok(reply) => reply,
@@ -852,11 +1176,10 @@ impl Scheduler {
             };
             let outcome = match reply.await {
                 Ok(Ok(answer)) => {
-                    let text = answer.text.trim();
-                    if text.is_empty() {
+                    if parts_text(&answer.parts).trim().is_empty() {
                         Outcome::Silent
                     } else {
-                        match poster.post(&wake.place, &answer.text).await {
+                        match poster.post_parts(&wake.place, &answer.parts).await {
                             Ok(_) => {}
                             Err(error) => tracing::warn!(
                                 %error,
@@ -918,7 +1241,7 @@ fn routine_task_model(
 /// Given the routine's name and its brief: either a child was started
 /// (its id), or an earlier child of the same routine still works (its
 /// id), or starting failed with a reason. The routine name is the child's
-/// identity for the still-works question, as pots keeps it.
+/// identity for the still-works question.
 #[async_trait::async_trait]
 pub trait ChildStarter: Send + Sync + 'static {
     /// Start a child for `routine` with `brief`, or say why not.
@@ -937,15 +1260,17 @@ pub enum ChildStarted {
 
 /// Record a wake's outcome, saying so if the write fails.
 async fn settle(schedule: &Schedule, wake: &str, outcome: Outcome) {
+    tracing::debug!(%wake, outcome = ?outcome, "a wake settled");
     if let Err(error) = schedule.finished(wake, outcome).await {
         tracing::warn!(%error, %wake, "a wake's end was not kept");
     }
 }
 
 /// How a command run ended, as its `routine_run.result` says it: `exit`
-/// with the code, `timeout` when the runner stopped it at the timeout, or
+/// with the code, `timeout` when the runner stopped it at the timeout,
+/// `stopped` when a caller stopped it by hand through the same kill, or
 /// `error` when the command could not start (`output` says why). A run the
-/// gateway stopped is `stopped`, written at startup for rows nobody ran.
+/// gateway stopped is also `stopped`, written at startup for rows nobody ran.
 struct CommandRun {
     result: &'static str,
     exit_code: Option<i32>,
@@ -953,7 +1278,7 @@ struct CommandRun {
 }
 
 impl CommandRun {
-    /// A failed run, pots' rule (`routines.ts` `failed`): a non-zero exit,
+    /// A failed run, the rule (`failed`): a non-zero exit,
     /// a timeout, or a command that could not start.
     fn failed(&self) -> bool {
         self.result == "timeout"
@@ -967,12 +1292,26 @@ impl CommandRun {
 /// comes, whichever is first. The timeout is the routine's `timeout_ms`,
 /// or [`DEFAULT_TIMEOUT_MS`] when that is 0: a run is always bounded, and
 /// bounded in what it keeps: stdout and stderr as they come into a tail of
-/// the last [`OUTPUT_LINES`] lines / [`OUTPUT_CHARS`] characters (pots'
-/// `OutputTail`), never a log store. `TSUKUYOMI_FROM` (and pots' name for
-/// it, `POTS_FROM`, which scripts written for pots read) names the routine
+/// the last [`OUTPUT_LINES`] lines / [`OUTPUT_CHARS`] characters (the
+/// `OutputTail`), never a log store. `TSUKUYOMI_FROM` (and its second name,
+/// `POTS_FROM`, which scripts written for the legacy gateway read) names the routine
 /// in the command's environment, so a wake the command itself sets comes
 /// from it.
-async fn run_command(command: &str, routine_name: &str, timeout_ms: i64) -> CommandRun {
+async fn run_command(
+    command: &str,
+    routine_name: &str,
+    timeout_ms: i64,
+    stop: Arc<StopSignal>,
+) -> CommandRun {
+    // A stop that landed before the spawn: the command never starts, and
+    // the run settles `stopped` like one ended mid-flight.
+    if stop.is_stopped() {
+        return CommandRun {
+            result: "stopped",
+            exit_code: None,
+            output: String::new(),
+        };
+    }
     let limit = Duration::from_millis(if timeout_ms > 0 {
         timeout_ms as u64
     } else {
@@ -1038,7 +1377,7 @@ async fn run_command(command: &str, routine_name: &str, timeout_ms: i64) -> Comm
                         let mut kept = tail.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                         kept.push_str(&text);
                         // Enough for the last lines, without keeping all of
-                        // a command that writes a lot (pots' `OutputTail`).
+                        // a command that writes a lot (the `OutputTail`).
                         if kept.len() > 16 * OUTPUT_CHARS {
                             let excess = kept.len() - 4 * OUTPUT_CHARS;
                             kept.drain(..excess);
@@ -1049,38 +1388,55 @@ async fn run_command(command: &str, routine_name: &str, timeout_ms: i64) -> Comm
         }));
     }
     let pid = child.id();
-    let waited = tokio::time::timeout(limit, child.wait()).await;
+    // Whichever comes first ends the wait: the command itself, its
+    // timeout, or a hand stop through `stop`. Interest in the signal is
+    // registered (`enable`) before the flag is rechecked, so a stop
+    // landing between the check and the select cannot be missed.
+    enum Waited {
+        Done(std::io::Result<std::process::ExitStatus>),
+        Timeout,
+        Stopped,
+    }
+    let notified = stop.notify.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    let waited = if stop.is_stopped() {
+        Waited::Stopped
+    } else {
+        tokio::select! {
+            done = child.wait() => Waited::Done(done),
+            _ = tokio::time::sleep(limit) => Waited::Timeout,
+            _ = &mut notified => Waited::Stopped,
+        }
+    };
     let run = match waited {
-        Ok(Ok(status)) => CommandRun {
+        Waited::Done(Ok(status)) => CommandRun {
             result: "exit",
             exit_code: status.code(),
             output: String::new(),
         },
-        Ok(Err(error)) => CommandRun {
+        Waited::Done(Err(error)) => CommandRun {
             result: "error",
             exit_code: None,
             output: error.to_string(),
         },
-        Err(_) => {
-            // Its timeout came: stop it and what it started (its process
-            // group, best effort), give it [`HALT`] to die, and settle as
-            // `timeout` whatever happens next — pots' halt, then finish.
-            #[cfg(unix)]
-            if let Some(pid) = pid {
-                if let Ok(mut kill) = Command::new("kill")
-                    .args(["-KILL", &format!("-{pid}")])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-                {
-                    let _ = kill.wait().await;
-                }
-            }
-            let _ = child.kill().await;
-            let _ = tokio::time::timeout(HALT, child.wait()).await;
+        // Its timeout came, or a hand stopped it: stop it and what it
+        // started (its process group, best effort), give it [`HALT`] to
+        // die, and settle as `timeout`/`stopped` whatever happens next —
+        // the halt, then the finish. One kill path for both, so a hand stop
+        // ends exactly what a timeout ends.
+        Waited::Timeout => {
+            kill_group(&mut child, pid).await;
             CommandRun {
                 result: "timeout",
+                exit_code: None,
+                output: String::new(),
+            }
+        }
+        Waited::Stopped => {
+            kill_group(&mut child, pid).await;
+            CommandRun {
+                result: "stopped",
                 exit_code: None,
                 output: String::new(),
             }
@@ -1096,9 +1452,32 @@ async fn run_command(command: &str, routine_name: &str, timeout_ms: i64) -> Comm
     }
 }
 
+/// Stop a command and what it started: its process group first (the
+/// command runs as its own group leader, `process_group(0)` at spawn, so
+/// what bash started is in it), then the child itself, then [`HALT`] for
+/// it to die. Best effort throughout: settling the run does not wait on a
+/// grandchild that ignores the kill.
+async fn kill_group(child: &mut tokio::process::Child, pid: Option<u32>) {
+    #[cfg(unix)]
+    if let Some(pid) = pid {
+        if let Ok(mut kill) = Command::new("kill")
+            .args(["-KILL", &format!("-{pid}")])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            let _ = kill.wait().await;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
+    let _ = child.kill().await;
+    let _ = tokio::time::timeout(HALT, child.wait()).await;
+}
+
 /// The last [`OUTPUT_LINES`] lines of a text, at most [`OUTPUT_CHARS`]
-/// characters — pots' `lastLines`, so a run's output reads the way pots
-/// keeps it.
+/// characters — the `lastLines` rule: a run's output is kept as that tail.
 fn last_lines(text: &str) -> String {
     let lines = text.replace("\r\n", "\n");
     let lines = lines.trim_end();
@@ -1111,7 +1490,7 @@ fn last_lines(text: &str) -> String {
         .rev()
         .collect::<Vec<_>>()
         .join("\n");
-    // Character count, as pots counts (its strings are UTF-16): keep the
+    // Character count (characters, not UTF-16 units): keep the
     // end, which is where the reason is.
     let count = tail.chars().count();
     if count > OUTPUT_CHARS {
@@ -1124,7 +1503,7 @@ fn last_lines(text: &str) -> String {
 /// What a command firing's wake says: how it ended, and the last lines of
 /// what it printed, indented so they cannot look like the wake's own
 /// lines. A failure wake is the first of its streak (the caller only asks
-/// for one then), and says so, as pots' failure wake does.
+/// for one then), and says so.
 fn command_wake(name: &str, command: &str, timeout_ms: i64, run: &CommandRun, failed: bool) -> String {
     let how = match (run.result, run.exit_code) {
         ("exit", Some(code)) => format!("exit code {code}"),
@@ -1132,6 +1511,7 @@ fn command_wake(name: &str, command: &str, timeout_ms: i64, run: &CommandRun, fa
             let limit = if timeout_ms > 0 { timeout_ms } else { DEFAULT_TIMEOUT_MS };
             format!("it ran past its timeout of {limit}ms, so it was stopped")
         }
+        ("stopped", _) => "it was stopped by hand".to_string(),
         ("error", _) => format!("it could not start: {}", run.output.lines().next().unwrap_or_default()),
         _ => run.result.to_string(),
     };
@@ -1389,18 +1769,18 @@ mod tests {
 
     #[tokio::test]
     async fn a_command_runs_and_its_output_is_kept_to_the_last_lines() {
-        let run = run_command("printf 'one\\ntwo\\n'", "test", 10_000).await;
+        let run = run_command("printf 'one\\ntwo\\n'", "test", 10_000, Arc::new(StopSignal::new())).await;
         assert_eq!(run.result, "exit");
         assert_eq!(run.exit_code, Some(0));
         assert!(!run.failed());
         assert_eq!(run.output, "one\ntwo");
         // A non-zero exit is a failure, with what it printed.
-        let run = run_command("echo oops; exit 3", "test", 10_000).await;
+        let run = run_command("echo oops; exit 3", "test", 10_000, Arc::new(StopSignal::new())).await;
         assert_eq!(run.exit_code, Some(3));
         assert!(run.failed());
         assert_eq!(run.output, "oops");
         // stderr is kept with stdout, as it came.
-        let run = run_command("echo out; echo err >&2", "test", 10_000).await;
+        let run = run_command("echo out; echo err >&2", "test", 10_000, Arc::new(StopSignal::new())).await;
         assert!(run.output.contains("err"), "{}", run.output);
         // The tail is bounded: twenty lines, four thousand characters.
         let many = (0..100).map(|line| line.to_string()).collect::<Vec<_>>().join("\n");
@@ -1414,12 +1794,34 @@ mod tests {
     #[tokio::test]
     async fn a_command_past_its_timeout_is_stopped_and_settles_as_timeout() {
         let started = std::time::Instant::now();
-        let run = run_command("sleep 30", "test", 200).await;
+        let run = run_command("sleep 30", "test", 200, Arc::new(StopSignal::new())).await;
         assert_eq!(run.result, "timeout");
         assert!(run.failed());
         assert!(
             started.elapsed() < Duration::from_secs(10),
             "the timeout stops the command rather than waiting it out: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_command_stopped_by_hand_is_killed_and_settles_as_stopped() {
+        // The seam `job_stop` relies on: a hand stop ends the command
+        // (process group, as its timeout does) and settles `stopped` —
+        // never a mark on a process still running.
+        let signal = Arc::new(StopSignal::new());
+        let stopper = Arc::clone(&signal);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            stopper.request();
+        });
+        let started = std::time::Instant::now();
+        let run = run_command("sleep 30", "test", 60_000, signal).await;
+        assert_eq!(run.result, "stopped");
+        assert!(!run.failed(), "a hand stop is not a failure streak");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the stop ends the command rather than waiting it out: {:?}",
             started.elapsed()
         );
     }

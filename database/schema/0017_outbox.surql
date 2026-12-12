@@ -9,7 +9,7 @@
 -- sweep settles those to 'failed' with that said in `error`, so the table
 -- holds no forever-pending rows and never resends on a guess. A duplicate
 -- message in a channel is worse than a lost one, and no platform here offers
--- an idempotency key to lean on (pots' gw_outbox rests on findSent, a stub).
+-- an idempotency key to lean on (the legacy `gw_outbox` rests on findSent, a stub).
 
 DEFINE TABLE IF NOT EXISTS outbox SCHEMAFULL
   COMMENT 'One send attempt, keyed by its ULID; pending until the platform answers.';

@@ -1,4 +1,4 @@
-//! The kept pots edges, against the live server: what 0012 preserves is readable, an edge with no
+//! The kept edges, against the live server: what 0012 preserves is readable, an edge with no
 //! `at` is not hidden by one that has it, and an `at` that is not a datetime is an error rather
 //! than a row that looks timeless.
 //!
@@ -50,7 +50,7 @@ async fn the_kept_edges_are_readable_and_an_edge_without_a_time_is_not_hidden() 
     };
 
     let store = SurrealRunStore::new(config);
-    // Two edges as the import writes them: pots' strings, one with a time and one without.
+    // Two edges as the import writes them: the source's strings, one with a time and one without.
     store
         .execute(
             "CREATE pots_about:one SET in = 'journal:1', out = 'task_ref:2', \
@@ -105,7 +105,7 @@ async fn an_edge_with_a_damaged_at_is_an_error_naming_it_not_a_silent_no_time() 
     );
 }
 
-/// `at` is written by pots as a datetime or not at all. A number where a time belongs is damage,
+/// `at` is written by the source as a datetime or not at all. A number where a time belongs is damage,
 /// and it must be named rather than read as a row that has no time.
 #[tokio::test]
 async fn an_edge_whose_at_is_not_even_a_string_is_an_error_naming_it() {

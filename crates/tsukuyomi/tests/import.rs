@@ -1,4 +1,4 @@
-//! The first slice of the pots import, against the live server: what a slice of the export
+//! The first slice of the legacy import, against the live server: what a slice of the export
 //! becomes, that a second run writes nothing, and that what was written reads back through the
 //! store's transcript reader.
 //!
@@ -90,7 +90,7 @@ async fn a_slice_of_the_export_becomes_conversations_and_entries_that_read_back(
     assert_eq!(report.journal_edges_lost, 0, "{report:?}");
     assert_eq!(report.pi_conversations_unreadable, 0, "{report:?}");
 
-    // pots' edges, read back through the only door this runtime has to them: the same reader
+    // the kept edges, read back through the only door this runtime has to them: the same reader
     // `pots.rs` gives a person, not a count of rows the import thinks it wrote.
     let kept = tsukuyomi_store::KeptEdges::new(SurrealRunStore::new(config.clone()));
     let edges = kept.journal_edges(10).await.expect("the kept edges");
@@ -104,7 +104,7 @@ async fn a_slice_of_the_export_becomes_conversations_and_entries_that_read_back(
             "pots_about:c2jqvxzxl8zdlzgu9o1d person:q7 -> service:victoria",
         ]
     );
-    // The `at` pots wrote survives on the row that had one, and stays absent on the two that did
+    // The `at` the source wrote survives on the row that had one, and stays absent on the two that did
     // not: 0012 keeps the row as it was, so a missing time must not become a made-up one.
     assert!(edges[0].at.is_some(), "{edges:?}");
     assert_eq!(edges[1].at, None, "{edges:?}");
@@ -160,7 +160,7 @@ async fn a_slice_of_the_export_becomes_conversations_and_entries_that_read_back(
     assert_eq!(got, want, "{linked:?}");
 
     // The read-back goes through the same reader a sweep uses: a conversation whose history
-    // came from pots is history this runtime can see.
+    // came from the source is history this runtime can see.
     let sweep = Sweep::new(SurrealRunStore::new(config.clone()));
     let said = sweep.since(None, 10).await.expect("the transcript");
     let texts: Vec<&str> = said.iter().map(|line| line.text.as_str()).collect();
@@ -179,7 +179,7 @@ async fn a_slice_of_the_export_becomes_conversations_and_entries_that_read_back(
     // What a resumed turn does, not what a sweep does: the loop's own store loads the imported
     // history and appends one more message to it. `save` refuses anything that is not an append
     // at `entry_count` (`check_prefix`), so this passes only if the entries are numbered 0..n in
-    // time order — pots' global `seq` (11152 here) would be refused as a rewrite.
+    // time order — the global `seq` (11152 here) would be refused as a rewrite.
     let runs = tsukuyomi_store::runs::TypedRunStore::new(
         typed::connect(&config).await.expect("a connection"),
     );
@@ -217,7 +217,7 @@ async fn a_slice_of_the_export_becomes_conversations_and_entries_that_read_back(
     assert_eq!(again.entries, 0, "{again:?}");
     assert_eq!(again.conversations_written, 0, "{again:?}");
     assert_eq!(again.resumed_past, 4, "{again:?}");
-    // Idempotent on pots' ids: the second run writes the same three edges again and there are
+    // Idempotent on the source's ids: the second run writes the same three edges again and there are
     // still three, not six.
     assert_eq!(again.journal_edges_written, 3, "{again:?}");
     assert_eq!(kept.journal_edge_count().await.expect("the edge count"), 3);
@@ -306,7 +306,7 @@ async fn a_limited_run_stops_on_a_mark_and_the_next_one_continues() {
 }
 
 /// A rerun over a changed export must not keep a time the source no longer has: the upsert is on
-/// pots' key and `at` is set *and cleared*, so an edge that loses its `at` loses it here too.
+/// The source's key and `at` is set *and cleared*, so an edge that loses its `at` loses it here too.
 #[tokio::test]
 async fn an_edge_that_loses_its_time_loses_it_on_reimport() {
     let Some((config, _dir)) = scratch("pots_import_changed").await else { return };
@@ -314,7 +314,7 @@ async fn an_edge_that_loses_its_time_loses_it_on_reimport() {
     let store = typed::TypedStore::new(db);
     let dir = tempfile::tempdir().expect("a temporary directory");
 
-    // The export as it first was: one edge, with pots' time on it.
+    // The export as it first was: one edge, with the source's time on it.
     let first = dir.path().join("first.surql");
     std::fs::write(
         &first,
@@ -335,7 +335,7 @@ async fn an_edge_that_loses_its_time_loses_it_on_reimport() {
         "the first import keeps pots' time: {edges:?}"
     );
 
-    // The same edge, in an export where pots dropped the time.
+    // The same edge, in an export where the source dropped the time.
     let second = dir.path().join("second.surql");
     std::fs::write(
         &second,

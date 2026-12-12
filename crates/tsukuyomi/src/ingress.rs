@@ -43,15 +43,17 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
+use async_trait::async_trait;
 use nats::jetstream::consumer::pull;
 use nats::jetstream::message::AckKind;
 use nats::jetstream::stream::{Config as StreamConfig, RetentionPolicy, StorageType};
 use nats::{HeaderMap, HeaderValue};
 use futures::StreamExt;
+use serde_json::Value;
 use tsukuyomi_store::Memories;
 use tsukuyomi_store::Received;
 
-use crate::channels::{Arrival, ContextId};
+use crate::channels::{ContextId, Message};
 use crate::platforms::Stop;
 
 /// The stream arrivals live in, one per bot process's bus.
@@ -67,6 +69,260 @@ pub const SUBJECTS: &str = "arrivals.>";
 /// what make that harmless. A crash-recovery bound, not a turn bound.
 const ACK_WAIT: Duration = Duration::from_secs(30);
 
+/// What a delivery is acked with, once the bus has decided: the broker's
+/// answer, without the broker's message type. `ack` once the hub has
+/// accepted the arrival, `nak` to bring it again (a hub refusal, a record
+/// the store would not keep), `term` for a payload that can never be an
+/// arrival. The JetStream acker is the production implementation; a test's
+/// fake records the call instead of sending it.
+#[async_trait]
+pub trait Acker: Send + Sync + 'static {
+    /// Ack the delivery: it was recorded and handed over (or its row had
+    /// already settled).
+    async fn ack(&self) -> Result<(), String>;
+    /// Nak the delivery, optionally after `delay`: the broker redelivers.
+    async fn nak(&self, delay: Option<Duration>) -> Result<(), String>;
+    /// Terminate the delivery: it can never become an arrival.
+    async fn term(&self) -> Result<(), String>;
+}
+
+/// One delivery off the bus: the subject and payload the consumer reads
+/// now, and the acker it answers with once the arrival is recorded and
+/// handed over. The broker's message type stops at the transport that
+/// made this (its `split` is the only place it is named).
+pub struct Delivery {
+    /// The subject the arrival was published on.
+    pub subject: String,
+    /// The payload: the envelope, as published.
+    pub payload: Vec<u8>,
+    acker: Arc<dyn Acker>,
+}
+
+impl Delivery {
+    /// A delivery of `payload` on `subject`, answered through `acker`:
+    /// the seam a transport (the real one, or a test's fake) hands the
+    /// consumer loop.
+    pub fn new(subject: String, payload: Vec<u8>, acker: Arc<dyn Acker>) -> Self {
+        Self { subject, payload, acker }
+    }
+
+    /// From a JetStream message: split it here, once, so nothing above
+    /// the transport names the broker's acker type.
+    fn from_jetstream(message: nats::jetstream::Message) -> Self {
+        let (raw, acker) = message.split();
+        Self {
+            subject: raw.subject.to_string(),
+            payload: raw.payload.to_vec(),
+            acker: Arc::new(JetstreamAcker(acker)),
+        }
+    }
+
+    /// Ack the delivery (see [`Acker::ack`]).
+    pub async fn ack(&self) -> Result<(), String> {
+        self.acker.ack().await
+    }
+
+    /// Nak the delivery for redelivery (see [`Acker::nak`]).
+    pub async fn nak(&self, delay: Option<Duration>) -> Result<(), String> {
+        self.acker.nak(delay).await
+    }
+
+    /// Terminate the delivery (see [`Acker::term`]).
+    pub async fn term(&self) -> Result<(), String> {
+        self.acker.term().await
+    }
+}
+
+/// The JetStream acker behind [`Acker`]: ack and nak-with-kind, as the
+/// consumer loop has always sent them.
+struct JetstreamAcker(nats::jetstream::message::Acker);
+
+#[async_trait]
+impl Acker for JetstreamAcker {
+    async fn ack(&self) -> Result<(), String> {
+        self.0.ack().await.map_err(|error| error.to_string())
+    }
+
+    async fn nak(&self, delay: Option<Duration>) -> Result<(), String> {
+        self.0
+            .ack_with(AckKind::Nak(delay))
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn term(&self) -> Result<(), String> {
+        self.0
+            .ack_with(AckKind::Term)
+            .await
+            .map_err(|error| error.to_string())
+    }
+}
+
+/// The doorbell's other half: publish arrivals, fetch deliveries, answer
+/// them. JetStream is the production implementation; a test's fake queues
+/// deliveries in memory and records their acks, so the consumer loop's
+/// record → hand-over → ack ordering can be pinned without a broker.
+#[async_trait]
+pub trait Transport: Send + Sync + 'static {
+    /// Publish one arrival payload on `subject`, carrying `dedupe_id` as
+    /// the broker's short-window dedupe header, and wait until the broker
+    /// has kept it.
+    async fn publish(&self, subject: &str, dedupe_id: &str, payload: Vec<u8>) -> Result<(), String>;
+    /// Make the consumer this bus pulls with (`deliver_last` is the test
+    /// seam's start position; a fake starts empty and ignores it). Called
+    /// once at the head of [`Bus::run`]; an error there ends the run.
+    async fn open(&self, deliver_last: bool) -> Result<(), String>;
+    /// Fetch up to `max_messages` deliveries, batching for at most
+    /// `expires`, as a stream: each delivery is handed over as it
+    /// arrives, not when the batch fills or expires (a fake ignores
+    /// `expires`, waits for its first queued delivery, and streams
+    /// what is already queued behind it).
+    async fn fetch(
+        &self,
+        max_messages: usize,
+        expires: Duration,
+    ) -> Result<Pin<Box<dyn futures::stream::Stream<Item = Delivery> + Send>>, String>;
+    /// Delete the named stream, so a fresh connect starts empty: the live
+    /// test's door. A fake has no stream to delete.
+    async fn reset_for_test(&self, stream_name: &str) -> Result<(), String>;
+}
+
+/// Where arrivals are recorded and settled, at the two calls the consumer
+/// loop makes. [`Memories`] is the production implementation; a test's
+/// fake honours the same record/settle semantics in memory — the database
+/// itself (schema, upsert, read-back) is the store's contract, not the
+/// bus's, and is not rebuilt here.
+#[async_trait]
+pub trait IngressRecorder: Send + Sync + 'static {
+    /// Record one arrival for `conversation` before its ack, and answer
+    /// the row as it now stands (see `Memories::record_ingress`).
+    async fn record_ingress(
+        &self,
+        conversation: &str,
+        arrival: &Received,
+    ) -> Result<Received, String>;
+    /// Settle `keys` as `state` (`settled` or `failed`).
+    async fn settle_ingress(&self, keys: &[Value], state: &str) -> Result<(), String>;
+}
+
+/// [`Memories`] behind [`IngressRecorder`]: the store's typed errors
+/// become the log line the consumer loop has always written.
+struct MemoriesRecorder(Memories);
+
+#[async_trait]
+impl IngressRecorder for MemoriesRecorder {
+    async fn record_ingress(
+        &self,
+        conversation: &str,
+        arrival: &Received,
+    ) -> Result<Received, String> {
+        self.0
+            .record_ingress(conversation, arrival)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn settle_ingress(&self, keys: &[Value], state: &str) -> Result<(), String> {
+        self.0
+            .settle_ingress(keys, state)
+            .await
+            .map_err(|error| error.to_string())
+    }
+}
+
+/// The JetStream transport: the stream and consumer production has always
+/// had, behind [`Transport`]. The consumer is made at [`Transport::open`]
+/// (once per run, at the head of the run as before) and cached for the fetches
+/// that follow; `reset_for_test` clears it with the stream.
+struct JetstreamTransport {
+    jetstream: nats::jetstream::Context,
+    stream: nats::jetstream::stream::Stream,
+    consumer_name: String,
+    consumer: tokio::sync::Mutex<Option<Arc<nats::jetstream::consumer::Consumer<pull::Config>>>>,
+}
+
+#[async_trait]
+impl Transport for JetstreamTransport {
+    async fn publish(&self, subject: &str, dedupe_id: &str, payload: Vec<u8>) -> Result<(), String> {
+        let mut headers = HeaderMap::new();
+        headers.insert("Nats-Msg-Id", HeaderValue::from(dedupe_id));
+        self.jetstream
+            .publish_with_headers(subject.to_string(), headers, payload.into())
+            .await
+            .map_err(|error| format!("publishing an arrival to the bus: {error}"))?
+            .await
+            .map_err(|error| format!("the bus did not keep an arrival: {error}"))?;
+        Ok(())
+    }
+
+    async fn open(&self, deliver_last: bool) -> Result<(), String> {
+        // One durable pull consumer, explicit acks. Records stay in stream
+        // order (pull, record — cheap, bounded); execution fans out per
+        // context (see `Bus::run`), so a hung turn stalls only its own
+        // context, never the bot.
+        let consumer = self
+            .stream
+            .get_or_create_consumer(
+                &self.consumer_name,
+                pull::Config {
+                    durable_name: Some(self.consumer_name.clone()),
+                    filter_subject: SUBJECTS.to_string(),
+                    ack_policy: nats::jetstream::consumer::AckPolicy::Explicit,
+                    ack_wait: ACK_WAIT,
+                    max_ack_pending: 64,
+                    deliver_policy: if deliver_last {
+                        nats::jetstream::consumer::DeliverPolicy::Last
+                    } else {
+                        nats::jetstream::consumer::DeliverPolicy::All
+                    },
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(|error| format!("the ingress consumer {}: {error}", self.consumer_name))?;
+        *self.consumer.lock().await = Some(Arc::new(consumer));
+        Ok(())
+    }
+
+    async fn fetch(
+        &self,
+        max_messages: usize,
+        expires: Duration,
+    ) -> Result<Pin<Box<dyn futures::stream::Stream<Item = Delivery> + Send>>, String> {
+        let consumer = self.consumer.lock().await.clone();
+        let Some(consumer) = consumer else {
+            return Err("the ingress consumer is not open".to_string());
+        };
+        let messages = consumer
+            .fetch()
+            .max_messages(max_messages)
+            .expires(expires)
+            .messages()
+            .await
+            .map_err(|error| error.to_string())?;
+        // Each delivery as the broker sends it, as before: an unreadable
+        // message is logged and passed over, never held behind the batch.
+        Ok(Box::pin(messages.filter_map(|message| async move {
+            match message {
+                Ok(message) => Some(Delivery::from_jetstream(message)),
+                Err(error) => {
+                    tracing::warn!(%error, "an arrival could not be read from the bus");
+                    None
+                }
+            }
+        })))
+    }
+
+    async fn reset_for_test(&self, stream_name: &str) -> Result<(), String> {
+        *self.consumer.lock().await = None;
+        self.jetstream
+            .delete_stream(stream_name)
+            .await
+            .map(|_| ())
+            .map_err(|error| format!("deleting the ingress stream {stream_name}: {error}"))
+    }
+}
+
 /// One recorded arrival's hand-over — ask, ack, and the settle waiter —
 /// as a future the consumer loop has not polled yet. Boxed, so recording
 /// a delivery never names the broker's acker type and never polls the
@@ -78,49 +334,34 @@ type HandOver = Pin<Box<dyn Future<Output = ()> + Send>>;
 /// the order their arrivals were recorded.
 type Dispatcher = (tokio::sync::mpsc::UnboundedSender<HandOver>, tokio::task::JoinHandle<()>);
 
-/// One arrival as it travels: the payload is the arrival itself (spec:
-/// superseded 2026-12-11 — the queue carries the arrival and the row is
-/// written from it), never a bare reference.
+/// One arrival as it travels: the payload is the canonical message itself
+/// (spec: superseded 2026-12-11 — the queue carries the arrival and the row
+/// is written from it), never a bare reference. The bus carries the message,
+/// not a sender's tools or their answers: those ride the waiting connection
+/// that asked, so they are cleared here rather than published.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Envelope {
     /// The conversation key, such as `discord:#123`.
     pub context: String,
-    /// The platform's id for it, when it has one: the dedupe key.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub message_id: Option<String>,
-    /// Who it is from, as an address. `None` for the bot's own.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub person: Option<String>,
-    /// What the turn is told, verbatim.
-    pub text: String,
-    /// Whether it was meant for the bot.
-    pub addressed: bool,
+    /// The message this envelope carries.
+    pub message: Message,
 }
 
 impl Envelope {
-    /// The envelope for an arrival in `context`.
-    pub fn new(context: &str, arrival: &Arrival) -> Self {
+    /// The envelope for `message` in `context`.
+    pub fn new(context: &str, message: &Message) -> Self {
+        let mut message = message.clone();
+        message.offered.clear();
+        message.tool_answers.clear();
         Self {
             context: context.to_string(),
-            message_id: arrival.message_id.clone(),
-            person: arrival.person.clone(),
-            text: arrival.text.clone(),
-            addressed: arrival.addressed,
+            message,
         }
     }
 
-    /// The arrival this envelope carries.
-    pub fn arrival(&self) -> Arrival {
-        Arrival {
-            message_id: self.message_id.clone(),
-            person: self.person.clone(),
-            text: self.text.clone(),
-            addressed: self.addressed,
-            // The bus carries arrivals, not a sender's tools or their
-            // answers: those ride the waiting connection that asked.
-            offered: Vec::new(),
-            tool_answers: Vec::new(),
-        }
+    /// The message this envelope carries.
+    pub fn arrival(&self) -> Message {
+        self.message.clone()
     }
 
     /// The stream subject an envelope is published on: the context rides in
@@ -135,31 +376,30 @@ impl Envelope {
     /// dedupe), else the context and text, which collide only for a true
     /// redelivery of the same words.
     pub fn dedupe_id(&self) -> String {
-        match &self.message_id {
+        match &self.message.message_id {
             Some(id) => format!("{}:{}", self.context, id),
-            None => format!("{}:{}", self.context, self.text),
+            None => format!("{}:{}", self.context, self.message.text()),
         }
     }
 }
 
-/// The bus: a JetStream context, the ingress stream, and where arrivals are
-/// recorded before they are acked.
+/// The bus: a transport, the recorder arrivals are written to before they
+/// are acked, and the consumer loop over them. Production wires JetStream
+/// and [`Memories`] ([`Bus::connect`]); a test wires fakes ([`Bus::over`])
+/// and pins the same loop's ordering in memory. The loop never names
+/// either concrete type.
 pub struct Bus {
-    jetstream: nats::jetstream::Context,
-    stream: nats::jetstream::stream::Stream,
-    memories: Memories,
-    /// The durable consumer's name on this bus: the deployment's one
-    /// consumer (`tsukuyomi-ingress`), or a test's own. Named explicitly so
-    /// tests sharing one stream never fetch each other's arrivals.
-    consumer_name: String,
-    /// Where a new consumer starts: `All` for the deployment (a down bot
-    /// replays what it missed, deduped by row), `Last` for a test's own
-    /// consumer on the shared stream (no replay of earlier tests'
-    /// arrivals into this test's hub).
+    transport: Arc<dyn Transport>,
+    recorder: Arc<dyn IngressRecorder>,
+    /// Where a new JetStream consumer starts: `All` for the deployment
+    /// (a down bot replays what it missed, deduped by row), `Last` for a
+    /// test's own consumer on the shared stream (no replay of earlier
+    /// tests' arrivals into this test's hub). Handed to
+    /// [`Transport::open`] at each run; a fake ignores it.
     deliver_last: bool,
     /// How long one fetch may batch before yielding: 30s in deployment,
     /// near-zero in tests so a published arrival is handed over promptly
-    /// instead of at the batch's expiry.
+    /// instead of at the batch's expiry. A fake transport ignores it.
     fetch_expires: Duration,
 }
 
@@ -199,12 +439,36 @@ impl Bus {
             })
             .await
             .map_err(|error| format!("the ingress stream {stream_name}: {error}"))?;
-        Ok(Self { jetstream, stream, memories, consumer_name: consumer_name.to_string(), deliver_last: false, fetch_expires: Duration::from_secs(30) })
+        Ok(Self {
+            transport: Arc::new(JetstreamTransport {
+                jetstream,
+                stream,
+                consumer_name: consumer_name.to_string(),
+                consumer: tokio::sync::Mutex::new(None),
+            }),
+            recorder: Arc::new(MemoriesRecorder(memories)),
+            deliver_last: false,
+            fetch_expires: Duration::from_secs(30),
+        })
     }
 
-    /// Start this bus's consumer at the last message instead of replaying
-    /// the stream: a test owning a fresh consumer on a shared stream sees
-    /// only what it publishes. The deployment never sets this.
+    /// A bus over an explicit transport and recorder: the test seam.
+    /// Production is [`Bus::connect`] (JetStream + `Memories`); a test
+    /// wires an in-memory transport and a recording fake recorder and
+    /// drives the same consumer loop over them — no broker, no database.
+    pub fn over(transport: Arc<dyn Transport>, recorder: Arc<dyn IngressRecorder>) -> Self {
+        Self {
+            transport,
+            recorder,
+            deliver_last: false,
+            fetch_expires: Duration::from_secs(30),
+        }
+    }
+
+    /// Start this bus's JetStream consumer at the last message instead of
+    /// replaying the stream: a test owning a fresh consumer on a shared
+    /// stream sees only what it publishes. The deployment never sets
+    /// this; a fake transport starts empty either way.
     pub fn with_deliver_last(mut self) -> Self {
         self.deliver_last = true;
         self
@@ -221,11 +485,7 @@ impl Bus {
     /// dirty stream still replays undelivered parked messages). Production
     /// never calls this.
     pub async fn reset_for_test(&self, stream_name: &str) -> Result<(), String> {
-        self.jetstream
-            .delete_stream(stream_name)
-            .await
-            .map(|_| ())
-            .map_err(|error| format!("deleting the ingress stream {stream_name}: {error}"))
+        self.transport.reset_for_test(stream_name).await
     }
 
     /// Publish one arrival durably and wait until the broker has it.
@@ -236,17 +496,10 @@ impl Bus {
     /// the database key is the dedupe — this publish is only the doorbell's
     /// short memory, never where permanent dedupe lives (decision 9).
     pub async fn publish(&self, envelope: &Envelope) -> Result<(), String> {
-        let mut headers = HeaderMap::new();
-        headers.insert("Nats-Msg-Id", HeaderValue::from(envelope.dedupe_id().as_str()));
         let payload = serde_json::to_vec(envelope)
             .map_err(|error| format!("encoding an arrival for the bus: {error}"))?;
-        self.jetstream
-            .publish_with_headers(Envelope::subject(), headers, payload.into())
-            .await
-            .map_err(|error| format!("publishing an arrival to the bus: {error}"))?
-            .await
-            .map_err(|error| format!("the bus did not keep an arrival: {error}"))?;
-        Ok(())
+        let dedupe_id = envelope.dedupe_id();
+        self.transport.publish(Envelope::subject(), &dedupe_id, payload).await
     }
 
     /// Publish a retry of an arrival the bus already kept: same envelope
@@ -256,49 +509,13 @@ impl Bus {
     /// only the doorbell's short memory, so a retry legitimately re-sounds
     /// it and lets the row dedupe.
     pub async fn publish_retry(&self, envelope: &Envelope) -> Result<(), String> {
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            "Nats-Msg-Id",
-            HeaderValue::from(format!("{}:{}", envelope.dedupe_id(), crate::id())),
-        );
         let payload = serde_json::to_vec(envelope)
             .map_err(|error| format!("encoding an arrival for the bus: {error}"))?;
-        self.jetstream
-            .publish_with_headers(Envelope::subject(), headers, payload.into())
-            .await
-            .map_err(|error| format!("publishing an arrival retry to the bus: {error}"))?
-            .await
-            .map_err(|error| format!("the bus did not keep an arrival retry: {error}"))?;
-        Ok(())
-    }
-
-    /// The durable pull consumer that takes arrivals, created if missing.
-    ///
-    /// One per bot, explicit acks. Records stay in stream order (pull,
-    /// record — cheap, bounded); execution fans out per context (see
-    /// `run`), so a hung turn stalls only its own context, never the bot.
-    pub async fn consumer(
-        &self,
-    ) -> Result<nats::jetstream::consumer::Consumer<pull::Config>, String> {
-        self.stream
-            .get_or_create_consumer(
-                &self.consumer_name,
-                pull::Config {
-                    durable_name: Some(self.consumer_name.clone()),
-                    filter_subject: SUBJECTS.to_string(),
-                    ack_policy: nats::jetstream::consumer::AckPolicy::Explicit,
-                    ack_wait: ACK_WAIT,
-                    max_ack_pending: 64,
-                    deliver_policy: if self.deliver_last {
-                        nats::jetstream::consumer::DeliverPolicy::Last
-                    } else {
-                        nats::jetstream::consumer::DeliverPolicy::All
-                    },
-                    ..Default::default()
-                },
-            )
-            .await
-            .map_err(|error| format!("the ingress consumer {}: {error}", self.consumer_name))
+        let dedupe_id = format!("{}:{}", envelope.dedupe_id(), crate::id());
+        // The transport's error wording is the publish path's ("publishing
+        // an arrival to the bus"); the retry this was distinguished only
+        // in that log line — the suffixed id above is the behavior.
+        self.transport.publish(Envelope::subject(), &dedupe_id, payload).await
     }
 
     /// Run the ingress consumer until `stop` turns true: pull up to eight,
@@ -317,13 +534,10 @@ impl Bus {
     where
         H: crate::channels::Inbox + ?Sized,
     {
-        let consumer = match self.consumer().await {
-            Ok(consumer) => consumer,
-            Err(error) => {
-                tracing::warn!(%error, "the ingress consumer could not be made; arrivals wait on the bus");
-                return;
-            }
-        };
+        if let Err(error) = self.transport.open(self.deliver_last).await {
+            tracing::warn!(%error, "the ingress consumer could not be made; arrivals wait on the bus");
+            return;
+        }
         // One hand-over dispatcher per context, started at its first
         // recorded arrival and kept for the run's life (the hub keeps a
         // task per context the same way). A dispatcher's queue holds
@@ -334,45 +548,43 @@ impl Bus {
         loop {
             tokio::select! {
                 _ = crate::platforms::stopped(&mut stop) => break,
-                fetched = consumer.fetch().max_messages(8).expires(self.fetch_expires).messages() => {
+                fetched = self.transport.fetch(8, self.fetch_expires) => {
                     match fetched {
-                        Ok(mut messages) => {
-                            while let Some(message) = messages.next().await {
-                                match message {
-                                    Ok(message) => {
-                                        if let Some((context, hand_over)) =
-                                            self.record_arrival(message, hub.clone()).await
-                                        {
-                                            let queued = {
-                                                let (queue, _) = dispatchers.entry(context.clone()).or_insert_with(|| {
-                                                    let (queue, mut hand_overs) =
-                                                        tokio::sync::mpsc::unbounded_channel::<HandOver>();
-                                                    let task = tokio::spawn(async move {
-                                                        while let Some(hand_over) = hand_overs.recv().await {
-                                                            hand_over.await;
-                                                        }
-                                                    });
-                                                    (queue, task)
+                        Ok(mut deliveries) => {
+                            while let Some(delivery) = deliveries.next().await {
+                                if let Some((context, hand_over)) =
+                                    self.record_arrival(delivery, hub.clone()).await
+                                {
+                                    let queued = {
+                                        let (queue, _) =
+                                            dispatchers.entry(context.clone()).or_insert_with(|| {
+                                                let (queue, mut hand_overs) =
+                                                    tokio::sync::mpsc::unbounded_channel::<HandOver>();
+                                                let task = tokio::spawn(async move {
+                                                    while let Some(hand_over) = hand_overs.recv().await {
+                                                        hand_over.await;
+                                                    }
                                                 });
-                                                queue.send(hand_over).is_ok()
-                                            };
-                                            if !queued {
-                                                // The dispatcher is gone (its task ended under
-                                                // it): the hand-over was never asked and its
-                                                // delivery never acked, so the broker redelivers
-                                                // it and the row — `received`, standing in the
-                                                // store — dedupes the replay. Logged, not lost
-                                                // silently; the next arrival for the context
-                                                // starts a fresh dispatcher.
-                                                tracing::warn!(context = %context, "a recorded arrival's hand-over dispatcher is gone; the delivery stays unacked for redelivery");
+                                                (queue, task)
+                                            });
+                                        queue.send(hand_over).is_ok()
+                                    };
+                                    if !queued {
+                                        // The dispatcher is gone (its task ended under
+                                        // it): the hand-over was never asked and its
+                                        // delivery never acked, so the broker redelivers
+                                        // it and the row — `received`, standing in the
+                                        // store — dedupes the replay. Logged, not lost
+                                        // silently; the next arrival for the context
+                                        // starts a fresh dispatcher.
+                                        tracing::warn!(context = %context, "a recorded arrival's hand-over dispatcher is gone; the delivery stays unacked for redelivery");
                                                 dispatchers.remove(&context);
+                                            } else {
+                                                tracing::debug!(context = %context, "a recorded arrival's hand-over was queued for its context");
                                             }
                                         }
                                     }
-                                    Err(error) => tracing::warn!(%error, "an arrival could not be read from the bus"),
                                 }
-                            }
-                        }
                         Err(error) => {
                             tracing::warn!(%error, "fetching arrivals failed");
                             tokio::time::sleep(Duration::from_secs(1)).await;
@@ -417,54 +629,68 @@ impl Bus {
     /// silently.
     async fn record_arrival<H>(
         &self,
-        message: nats::jetstream::Message,
+        delivery: Delivery,
         hub: Arc<H>,
     ) -> Option<(ContextId, HandOver)>
     where
         H: crate::channels::Inbox + ?Sized,
     {
-        // Split first: the payload is ours to read now, the acker is ours
-        // to ack with once the arrival is recorded AND handed over. The
-        // acker moves into the hand-over future below, unpolled until its
+        // The payload is ours to read now, the delivery ours to ack with
+        // once the arrival is recorded AND handed over. The delivery
+        // moves into the hand-over future below, unpolled until its
         // context's dispatcher takes it.
-        let (raw, _acker) = message.split();
-        let subject = raw.subject.to_string();
-        let envelope: Envelope = match serde_json::from_slice(&raw.payload) {
+        let subject = delivery.subject.clone();
+        let envelope: Envelope = match serde_json::from_slice(&delivery.payload) {
             Ok(envelope) => envelope,
             Err(error) => {
                 tracing::warn!(%error, subject, "a bus message is not an arrival; it is terminated");
-                let _ = _acker.ack_with(AckKind::Term).await;
+                match delivery.term().await {
+                    Ok(()) => tracing::debug!(subject, outcome = "term_acked", "a bus message termination was acked"),
+                    Err(error) => tracing::debug!(%error, subject, outcome = "term_ack_failed", "a bus message termination could not be acked"),
+                }
                 return None;
             }
         };
         let incoming = Received::new(
-            envelope.message_id.clone(),
-            envelope.person.clone(),
-            envelope.text.clone(),
-            envelope.addressed,
+            envelope.message.message_id.clone(),
+            envelope.message.person().map(str::to_string),
+            envelope.message.text(),
+            envelope.message.addressed(),
         );
-        let recorded = match self.memories.record_ingress(&envelope.context, &incoming).await {
+        let recorded = match self.recorder.record_ingress(&envelope.context, &incoming).await {
             Ok(recorded) => recorded,
             Err(error) => {
                 // Nothing was kept, so nothing may be acked: nak and let the
                 // broker bring it again once the store is back.
-                tracing::warn!(%error, context = envelope.context, "an arrival could not be recorded; it is nacked for redelivery");
-                let _ = _acker.ack_with(AckKind::Nak(Some(Duration::from_secs(1)))).await;
+                tracing::warn!(%error, context = envelope.context.as_str(), "an arrival could not be recorded; it is nacked for redelivery");
+                match delivery.nak(Some(Duration::from_secs(1))).await {
+                    Ok(()) => tracing::debug!(context = envelope.context.as_str(), outcome = "nak_acked", "an unrecorded arrival's nak was acked"),
+                    Err(error) => tracing::debug!(%error, context = envelope.context.as_str(), outcome = "nak_ack_failed", "an unrecorded arrival's nak could not be acked"),
+                }
                 return None;
             }
         };
+        tracing::debug!(
+            context = envelope.context.as_str(),
+            has_key = recorded.key.is_some(),
+            state = %recorded.state,
+            settled = recorded.settled(),
+            "an arrival was recorded"
+        );
         if recorded.settled() {
             // A redelivery of a finished arrival: the row says settled, the
             // gate already decided — ack without handing anything over.
-            let _ = _acker.ack().await;
+            match delivery.ack().await {
+                Ok(()) => tracing::debug!(context = envelope.context.as_str(), outcome = "ack", "a settled arrival redelivery was acked"),
+                Err(error) => tracing::debug!(%error, context = envelope.context.as_str(), outcome = "ack_failed", "a settled arrival redelivery could not be acked"),
+            }
             return None;
         }
         let key = recorded.key.clone();
         let context = ContextId::from(envelope.context.clone());
         let arrival = envelope.arrival();
-        let memories = self.memories.clone();
+        let recorder = self.recorder.clone();
         let context_name = envelope.context.clone();
-        let acker = _acker;
         // The hand-over, unpolled: it asks the hub (awaiting room in that
         // context's queue, as `Hub::ask` contracts), acks once accepted,
         // and spawns the settle waiter. Polled only by this context's
@@ -473,6 +699,7 @@ impl Bus {
         // order — so same-context hand-overs reach the hub in the order
         // their rows were written, while other contexts' dispatchers run
         // their own hand-overs meanwhile.
+        let returned_context = context.clone();
         let hand_over = async move {
             let slot = match hub.ask(context.clone(), arrival).await {
                 Ok(slot) => slot,
@@ -482,9 +709,12 @@ impl Bus {
                     // the row failed so a later read names what happened.
                     tracing::warn!(%error, context = context_name.as_str(), "the hub refused a recorded arrival; it is nacked for redelivery");
                     if let Some(keys) = key.as_ref().map(|value| vec![value.clone()]) {
-                        let _ = memories.settle_ingress(&keys, "failed").await;
+                        let _ = recorder.settle_ingress(&keys, "failed").await;
                     }
-                    let _ = acker.ack_with(AckKind::Nak(Some(Duration::from_secs(1)))).await;
+                    match delivery.nak(Some(Duration::from_secs(1))).await {
+                        Ok(()) => tracing::debug!(context = context_name.as_str(), outcome = "nak_acked", "a refused arrival's nak was acked"),
+                        Err(error) => tracing::debug!(%error, context = context_name.as_str(), outcome = "nak_ack_failed", "a refused arrival's nak could not be acked"),
+                    }
                     return;
                 }
             };
@@ -492,8 +722,10 @@ impl Bus {
             // row dedupes); a crash after it but before the turn ends strands
             // the row `received` until a re-publish — the stated contract
             // (parity), not a silent loss: the record stands.
-            if let Err(error) = acker.ack().await {
+            if let Err(error) = delivery.ack().await {
                 tracing::warn!(%error, context = context_name.as_str(), "a handed-over arrival could not be acked");
+            } else {
+                tracing::debug!(context = context_name.as_str(), outcome = "ack", "a handed-over arrival was acked");
             }
             // Fan out: the settle-waiter owns the slot to the end of its turn;
             // the dispatcher moves to the context's next hand-over meanwhile.
@@ -517,13 +749,13 @@ impl Bus {
                     }
                 };
                 if let Some(keys) = key.as_ref().map(|value| vec![value.clone()])
-                    && let Err(error) = memories.settle_ingress(&keys, state).await
+                    && let Err(error) = recorder.settle_ingress(&keys, state).await
                 {
                     tracing::warn!(%error, context = context_name, "an arrival's settle was not kept");
                 }
             });
         };
-        Some((context, Box::pin(hand_over)))
+        Some((returned_context, Box::pin(hand_over)))
     }
 
 }
@@ -533,12 +765,11 @@ mod tests {
     use super::*;
 
     fn envelope(message_id: Option<&str>) -> Envelope {
+        let mut message = Message::say("hello").by("discord:@42");
+        message.message_id = message_id.map(str::to_string);
         Envelope {
             context: "discord:#123".to_string(),
-            message_id: message_id.map(str::to_string),
-            person: Some("discord:@42".to_string()),
-            text: "hello".to_string(),
-            addressed: true,
+            message,
         }
     }
 
@@ -550,7 +781,7 @@ mod tests {
     #[test]
     fn without_one_the_words_are() {
         let mut e = envelope(None);
-        e.text = "hi".to_string();
+        e.message = Message::say("hi");
         assert_eq!(e.dedupe_id(), "discord:#123:hi");
     }
 
@@ -560,7 +791,7 @@ mod tests {
         let bytes = serde_json::to_vec(&e).expect("an envelope");
         let back: Envelope = serde_json::from_slice(&bytes).expect("back");
         assert_eq!(back.context, e.context);
-        assert_eq!(back.message_id, e.message_id);
-        assert_eq!(back.arrival().text, "hello");
+        assert_eq!(back.message.message_id, e.message.message_id);
+        assert_eq!(back.arrival().text(), "hello");
     }
 }

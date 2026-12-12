@@ -4,29 +4,47 @@
 //! The loop (`tsukuyomi-core`) knows nothing of traces — it stays the
 //! checkpoint rule and nothing else. The harness wraps the two things a
 //! turn reaches out to, per turn, the same way `WakeTools` wraps a tool
-//! host: [`TracedModel`] times each model call and keeps its usage,
-//! [`TracedTools`] times each tool call and keeps its name and outcome.
+//! host: [`TracedModel`] times each model call and keeps its usage and
+//! its content, [`TracedTools`] times each tool call and keeps its name,
+//! its arguments and its result.
 //! [`TurnTrace`] opens the episode and closes it, and owns the background
 //! writer: every span is handed to it over a channel and written by a task
 //! of its own, so a slow or down store costs a log line, never time on the
 //! turn. A trace that cannot be written is dropped, whole, and said once.
 //!
-//! Facts only, as pots' turn bus carried them: names, timings, token
-//! counts, outcomes. Never tool arguments or outputs — the transcript
-//! already keeps those, and a debug feed that copied them would leak into
-//! every viewer. What a wake was *for* (its note) is the turn's input, not
-//! its trace; the `wake` episode for a judge-declined batch carries only
-//! that it happened and where.
+//! Content, then, deliberately: a `/trace` viewer should be able to read
+//! the turn as it streamed. A `model.call` span therefore carries the
+//! request it was sent (the history projection, below), the reasoning
+//! the model produced for that call, and the reply — its answer text
+//! and the calls it made by id and name, never their arguments, which
+//! the `tool.call` span carries as `tool.args` beside `tool.result`.
+//! A `tool.call` span carries its arguments and the result the host
+//! returned, as the driver saw it. Results from the toolserver leg are
+//! already masked at its choke point, upstream of this writer, and
+//! nothing here unmasks or bypasses that; results from this process's
+//! own tools (memory, wake/routine, tasks, actions) are unmasked and
+//! streamed as returned — deliberately, per the stream-the-turn
+//! decision: behind the `/trace` bearer token and pruned by dreaming
+//! with the rest. Every content attribute is capped at
+//! [`MAX_CONTENT_CHARS`] characters with the cut stated in the value —
+//! never a silent cut — while the transcript still keeps the whole of
+//! it. This content is streamed and stored for debugging only: the
+//! `/trace` endpoint stays behind its bearer token, and dreaming still
+//! prunes trace and span rows by window like the rest. What a wake was
+//! *for* (its note) is the turn's input, not its trace; the `wake`
+//! episode for a judge-declined batch carries only that it happened
+//! and where.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use async_trait::async_trait;
-use rig_core::completion::CompletionRequest;
+use rig_core::completion::message::{AssistantContent, UserContent};
+use rig_core::completion::{CompletionRequest, Message};
 use serde_json::Value;
 use surrealdb::types::{Datetime, Object, RecordId};
 use tokio::sync::mpsc;
-use tsukuyomi_core::{Model, ModelReply, Result, Sink, ToolDef, ToolHost};
+use tsukuyomi_core::{Delta, Model, ModelReply, Result, Sink, ToolDef, ToolHost};
 use tsukuyomi_store::model::SpanStatus;
 use tsukuyomi_store::trace::Traces;
 
@@ -35,6 +53,163 @@ use tsukuyomi_store::trace::Traces;
 /// debugging aid; losing spans past this is the honest failure, and it is
 /// said in the log when it happens.
 const QUEUE: usize = 256;
+
+/// How much of one content attribute a span keeps, in characters. Past
+/// this the value is cut and says so (`…truncated, N chars total`, N the
+/// whole text's length): a trace is for reading a turn, not for keeping
+/// a second transcript at full length.
+const MAX_CONTENT_CHARS: usize = 4000;
+
+/// `text` kept to [`MAX_CONTENT_CHARS`], with the cut stated when it was
+/// cut.
+fn capped(text: &str) -> String {
+    let total = text.chars().count();
+    if total <= MAX_CONTENT_CHARS {
+        return text.to_string();
+    }
+    let kept: String = text.chars().take(MAX_CONTENT_CHARS).collect();
+    format!("{kept}…truncated, {total} chars total")
+}
+
+/// Streamed reasoning fragments, in the order they arrived, kept only to
+/// the cap: a model that reasons at length must not grow this writer's
+/// memory with it, but the total is counted so the cut can state it.
+#[derive(Default)]
+struct ReasoningCatch {
+    kept: String,
+    kept_chars: usize,
+    total: usize,
+}
+
+impl ReasoningCatch {
+    fn push(&mut self, text: &str) {
+        self.total += text.chars().count();
+        let room = MAX_CONTENT_CHARS.saturating_sub(self.kept_chars);
+        if room > 0 {
+            let taken: String = text.chars().take(room).collect();
+            self.kept_chars += taken.chars().count();
+            self.kept.push_str(&taken);
+        }
+    }
+
+    /// The fragments as one text, capped with the cut stated; `None`
+    /// when nothing streamed.
+    fn finish(&self) -> Option<String> {
+        if self.total == 0 {
+            return None;
+        }
+        if self.total <= MAX_CONTENT_CHARS {
+            return Some(self.kept.clone());
+        }
+        Some(format!(
+            "{}…truncated, {} chars total",
+            self.kept, self.total
+        ))
+    }
+}
+
+/// The request as a reader reads it: the history the driver sent, one
+/// labelled line a part, in the text projection a streamed surface uses
+/// — text verbatim, structured data as its JSON, a binary part named
+/// instead of dumped, and a tool call by its id and name (its arguments
+/// are the `tool.call` span's business, here as in the reply). The
+/// request's own tools and documents are not part of the history and
+/// are not carried.
+fn request_text(request: &CompletionRequest) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    for message in &request.chat_history {
+        match &**message {
+            Message::System { content } => lines.push(format!("[System]: {content}")),
+            Message::User { content } => {
+                for part in content {
+                    match part {
+                        UserContent::Text(text) => {
+                            lines.push(format!("[User]: {}", text.text))
+                        }
+                        UserContent::ToolResult(result) => lines.push(format!(
+                            "[Tool result {}]: {}",
+                            result.name.as_str(),
+                            result
+                                .content
+                                .iter()
+                                .map(|part| part.to_text("[image]"))
+                                .collect::<String>()
+                        )),
+                        UserContent::Image(_) => lines.push("[User]: [image]".to_string()),
+                        other => lines.push(format!(
+                            "[User]: {}",
+                            serde_json::to_string(other).unwrap_or_default()
+                        )),
+                    }
+                }
+            }
+            Message::Assistant(assistant) => {
+                for part in &assistant.content {
+                    match part {
+                        AssistantContent::Text(text) => {
+                            lines.push(format!("[Assistant]: {}", text.text))
+                        }
+                        AssistantContent::Reasoning(reasoning) => {
+                            if !reasoning.text.is_empty() {
+                                lines.push(format!(
+                                    "[Assistant reasoning]: {}",
+                                    reasoning.text
+                                ));
+                            }
+                        }
+                        AssistantContent::ToolCall(call) => lines.push(format!(
+                            "[Assistant tool calls]: {} {}",
+                            call.id, call.function.name
+                        )),
+                        AssistantContent::Image(_) => {
+                            lines.push("[Assistant]: [image]".to_string())
+                        }
+                        other => lines.push(format!(
+                            "[Assistant]: {}",
+                            serde_json::to_string(other).unwrap_or_default()
+                        )),
+                    }
+                }
+            }
+        }
+    }
+    lines.join("\n")
+}
+
+/// The reply as a reader reads it: the answer text — the head's text
+/// projection, its text blocks concatenated — then the calls it made,
+/// by id and name. Their arguments are not repeated here; the
+/// `tool.call` spans carry them.
+fn reply_text(reply: &ModelReply) -> String {
+    let mut text = reply.head.text();
+    let calls: Vec<String> = reply
+        .content
+        .iter()
+        .filter_map(|part| part.as_tool_call())
+        .map(|call| format!("{} {}", call.id, call.function.name))
+        .collect();
+    if !calls.is_empty() {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(&format!("[tool calls: {}]", calls.join(", ")));
+    }
+    text
+}
+
+/// The reasoning a reply holds, its blocks concatenated in order: the
+/// source when nothing streamed (a complete call, or a stream whose
+/// fragments carried no reasoning).
+fn reasoning_text(reply: &ModelReply) -> String {
+    reply
+        .content
+        .iter()
+        .filter_map(|part| match part {
+            AssistantContent::Reasoning(reasoning) => Some(reasoning.text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
 
 /// One write for the background task: a span opened, a span closed, or the
 /// trace itself closed. Ordered by the channel; the task is the only writer.
@@ -297,7 +472,11 @@ pub struct TurnTraceHandles {
 }
 
 /// The model, traced: each call a `model.call` span under the turn's root,
-/// with its duration and the usage the provider reported.
+/// with its duration and the usage the provider reported, and its content
+/// — the request it was sent, the reasoning it produced (`model.reasoning`,
+/// from the streamed fragments when it streamed) and its reply — so the
+/// span reads, in order, as the turn streamed: history sent, reasoning,
+/// answer. Arguments are never duplicated here; `tool.call` spans own them.
 pub struct TracedModel {
     inner: Arc<dyn Model>,
     tracer: Tracer,
@@ -317,16 +496,37 @@ impl TracedModel {
             .await
     }
 
-    fn end_span(&self, span: &RecordId, started: Instant, outcome: &Result<ModelReply>) {
+    /// Close a span. `asked` is the request's projection, taken before the
+    /// call consumed the request. `streamed_reasoning` is the reasoning
+    /// the stream produced, already capped; `None` on a complete call (or
+    /// a stream that produced none), where the reply's own reasoning
+    /// blocks are the source instead.
+    fn end_span(
+        &self,
+        span: &RecordId,
+        started: Instant,
+        outcome: &Result<ModelReply>,
+        asked: &str,
+        streamed_reasoning: Option<String>,
+    ) {
         let (status, error) = match outcome {
             Ok(_) => (SpanStatus::Ok, None),
             Err(why) => (SpanStatus::Error, Some(why.to_string())),
         };
         let mut attrs = Object::new();
         attrs.insert("model.ms", started.elapsed().as_millis() as i64);
+        attrs.insert("model.request", capped(asked));
         if let Ok(reply) = outcome {
             attrs.insert("model.tokens.in", i64::try_from(reply.usage.input_tokens.unwrap_or_default()).unwrap_or(i64::MAX));
             attrs.insert("model.tokens.out", i64::try_from(reply.usage.output_tokens.unwrap_or_default()).unwrap_or(i64::MAX));
+            attrs.insert("model.reply", capped(&reply_text(reply)));
+        }
+        let reasoning = streamed_reasoning.or_else(|| match outcome {
+            Ok(reply) => Some(capped(&reasoning_text(reply))),
+            Err(_) => None,
+        });
+        if let Some(reasoning) = reasoning.filter(|text| !text.is_empty()) {
+            attrs.insert("model.reasoning", reasoning);
         }
         self.tracer.finish_span(span, status, error, attrs);
     }
@@ -337,9 +537,14 @@ impl Model for TracedModel {
     async fn complete(&self, request: CompletionRequest) -> Result<ModelReply> {
         let started = Instant::now();
         let span = self.begin_span().await;
+        let asked = if self.handles.is_some() {
+            request_text(&request)
+        } else {
+            String::new()
+        };
         let outcome = self.inner.complete(request).await;
         if let Some(span) = &span {
-            self.end_span(span, started, &outcome);
+            self.end_span(span, started, &outcome, &asked, None);
         }
         outcome
     }
@@ -347,16 +552,46 @@ impl Model for TracedModel {
     async fn stream(&self, request: CompletionRequest, deltas: Sink<'_>) -> Result<ModelReply> {
         let started = Instant::now();
         let span = self.begin_span().await;
-        let outcome = self.inner.stream(request, deltas).await;
+        let asked = if self.handles.is_some() {
+            request_text(&request)
+        } else {
+            String::new()
+        };
+        // The reasoning, aggregated from the fragments as they stream (in
+        // order, capped as they accumulate) while every fragment still
+        // reaches the caller's sink untouched: the trace reads the turn
+        // as it streamed, and a stream keeps reasoning the settled reply
+        // may not.
+        let caught_reasoning = Arc::new(Mutex::new(ReasoningCatch::default()));
+        let into_catch = Arc::clone(&caught_reasoning);
+        let sink = |delta: Delta| {
+            if let Delta::Reasoning(text) = &delta {
+                into_catch
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(text);
+            }
+            deltas(delta);
+        };
+        let outcome = self.inner.stream(request, &sink).await;
         if let Some(span) = &span {
-            self.end_span(span, started, &outcome);
+            let streamed = caught_reasoning
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .finish();
+            self.end_span(span, started, &outcome, &asked, streamed);
         }
         outcome
     }
 }
 
 /// The tools, traced: each call a `tool.call` span naming the tool, its
-/// duration and its outcome — never its arguments or its result body.
+/// duration and its outcome, carrying `tool.args` (the arguments as the
+/// model sent them) and, on success, `tool.result` — the result value as
+/// the host returned it, as the driver saw it — the toolserver leg's
+/// results are masked at its choke point upstream, this process's own
+/// tools' results are not and are stored as returned, per the
+/// stream-the-turn decision (bearer-gated, pruned by dreaming). Both are capped like every content attribute.
 pub struct TracedTools {
     inner: Arc<dyn ToolHost>,
     tracer: Tracer,
@@ -395,9 +630,14 @@ impl ToolHost for TracedTools {
             let mut attrs = Object::new();
             attrs.insert("tool.name", name);
             attrs.insert("tool.ms", started.elapsed().as_millis() as i64);
+            attrs.insert(
+                "tool.args",
+                capped(&serde_json::to_string(arguments).unwrap_or_default()),
+            );
             if let Ok(result) = &outcome {
-                let bytes = serde_json::to_vec(result).map(|v| v.len()).unwrap_or(0);
-                attrs.insert("tool.bytes", bytes as i64);
+                let rendered = serde_json::to_string(result).unwrap_or_default();
+                attrs.insert("tool.bytes", rendered.len() as i64);
+                attrs.insert("tool.result", capped(&rendered));
             }
             self.tracer.finish_span(span, status, error, attrs);
         }

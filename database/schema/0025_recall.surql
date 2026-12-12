@@ -2,7 +2,7 @@
 -- explain recurrences.
 --
 -- One row per recalled record, keyed by the hit's full `table:key` id as the
--- record key, as pots' `memory_hit` does. `hits` counts the recalls that
+-- record key, as `memory_hit` does here. `hits` counts the recalls that
 -- returned the record (the count a later recall reads is the count before
 -- that recall, recorded after it answers); `last_hit` is when it last
 -- answered. A recall never fails for want of these rows: an unmigrated store

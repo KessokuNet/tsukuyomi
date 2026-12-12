@@ -6,7 +6,7 @@
 //! the HTTP endpoint other agents call is when `[a2a]` says where it listens, and Discord when
 //! `[discord]` names its token.
 //!
-//! The turn's tools are the host's plus pots' channel actions — `send`, `react` and `call`
+//! The turn's tools are the host's plus the channel actions — `send`, `react` and `call`
 //! ([`Actions`]) — so the agent speaks where it judges it should, and uses each platform's own
 //! API for what those do not cover. Beside them, when `[a2a.peers.*]` names any, the `a2a`
 //! tool ([`crate::platforms::a2a_client::A2aTools`]) hands a message to another agent and
@@ -106,7 +106,11 @@ pub async fn run(config: &Config) -> Result<()> {
     let schedule = tsukuyomi_store::Schedule::new(store.as_ref().clone());
     let written = Arc::new(tokio::sync::Notify::new());
     let embedder = embedder(config)?;
-    let mut tools = MemoryTools::new(memories.clone(), actions);
+    // The bucket store the artifact tools keep files on, over the same typed
+    // connection the runs use; the task runner shares it, so a task's carried
+    // artifacts render on its wire returns.
+    let artifacts = tsukuyomi_store::Artifacts::new(runs.client());
+    let mut tools = MemoryTools::new(memories.clone(), actions).with_artifacts(artifacts.clone());
     if let Some(embedder) = &embedder {
         tools = tools.with_embedder(Arc::clone(embedder), Arc::clone(&written));
     }
@@ -168,7 +172,12 @@ pub async fn run(config: &Config) -> Result<()> {
             None
         }
     };
-    let wake_tools = WakeTools::new(schedule.clone(), Arc::new(tools));
+    // One registry of running commands, shared between the clock that
+    // executes them and the job tools that stop them (`job_stop`): a stop
+    // must reach the runner actually executing the job.
+    let commands = Arc::new(crate::clock::RunningCommands::new());
+    let wake_tools =
+        WakeTools::new(schedule.clone(), Arc::new(tools)).with_commands(Arc::clone(&commands));
     let wake_tools = match &trigger {
         Some(trigger) => wake_tools.with_trigger(trigger.clone() as Arc<dyn crate::scheduler::CronTrigger>),
         None => wake_tools,
@@ -182,11 +191,44 @@ pub async fn run(config: &Config) -> Result<()> {
     // Tasks beside them: the runner needs the hub, which does not exist
     // until the agent below is built — so it is assembled here with an
     // empty inbox cell and handed the hub once the hub exists (below).
-    let task_tools = Arc::new(crate::tasks::TaskTools::new(
-        tsukuyomi_store::Tasks::new(store.as_ref().clone()),
-        schedule.clone(),
-        tools as Arc<dyn tsukuyomi_core::ToolHost>,
-    ));
+    let task_store = tsukuyomi_store::Tasks::new(store.as_ref().clone());
+    // A task session lives in this process, so a row still `starting` or
+    // `working` at startup belongs to a previous one (this deployment runs
+    // one agent per store): settle it failed rather than leave it working
+    // forever, where it would also count against the concurrency cap.
+    match task_store.working().await {
+        Ok(orphans) => {
+            for orphan in orphans {
+                let id = orphan.id.clone();
+                match task_store
+                    .finish_failed(&id, "the bot restarted while this task was working")
+                    .await
+                {
+                    Ok(_) => tracing::warn!(
+                        task = %id,
+                        "a task left working by a previous run was settled failed"
+                    ),
+                    Err(error) => tracing::warn!(
+                        task = %id,
+                        %error,
+                        "a task left working by a previous run could not be settled"
+                    ),
+                }
+            }
+        }
+        Err(error) => tracing::warn!(
+            %error,
+            "the tasks left working by a previous run could not be read"
+        ),
+    }
+    let task_tools = Arc::new(
+        crate::tasks::TaskTools::new(
+            task_store,
+            schedule.clone(),
+            tools as Arc<dyn tsukuyomi_core::ToolHost>,
+        )
+        .with_artifacts(artifacts),
+    );
     let tools: Arc<dyn tsukuyomi_core::ToolHost> = task_tools.clone();
     // Measured before either is moved into the agent: the prompt it will render
     // and the definitions it will advertise, which is what every request pays for
@@ -228,7 +270,15 @@ pub async fn run(config: &Config) -> Result<()> {
         agent = agent.with_recall(Recall::new(memories.clone(), embedder.clone()));
     }
     let extractor = extractor(config, &model, &memories, &written)?;
-    let hub = Arc::new(Hub::new(agent).with_debounce(Debounce::CHAT));
+    // One poster for the wakes' answers and for chat turns' progress: the
+    // same record-before-send path says both, so a step said mid-turn and
+    // the answer said at its end are kept the same way.
+    let poster = Arc::new(Poster::with_sending(&platforms, sending));
+    let hub = Arc::new(
+        Hub::new(agent)
+            .with_debounce(Debounce::CHAT)
+            .with_progress(Arc::clone(&poster) as Arc<dyn crate::channels::ProgressPoster>),
+    );
     task_tools.set_inbox(Arc::clone(&hub) as Arc<dyn Inbox>);
 
     // The model brief-carrying routine firings run their tasks on: the
@@ -252,13 +302,14 @@ pub async fn run(config: &Config) -> Result<()> {
         Scheduler::new(
             schedule,
             Arc::clone(&hub) as Arc<dyn Inbox>,
-            Arc::new(Poster::with_sending(&platforms, sending)),
+            Arc::clone(&poster),
             effective,
             trigger.clone(),
         )
         .with_tasks(Arc::clone(&task_tools), &task_model)
         .with_profile_models(profile_models)
-        .with_child_starter(child_starter),
+        .with_child_starter(child_starter)
+        .with_commands(commands),
     );
     let ticking = tokio::spawn({
         let clock = Arc::clone(&clock);
@@ -504,7 +555,7 @@ fn model(config: &Config) -> Result<Arc<dyn tsukuyomi_core::Model>> {
 
 /// Who decides, for a message not addressed to the bot, whether it is worth a turn.
 ///
-/// None is pots' `off`: every message wakes the bot, and the bot itself decides whether to speak.
+/// None is the `off` setting: every message wakes the bot, and the bot itself decides whether to speak.
 fn judge(config: &Config, main: &Arc<dyn tsukuyomi_core::Model>) -> Result<Option<Judge>> {
     let judge = match config.judge()? {
         JudgeSetting::Off => return Ok(None),

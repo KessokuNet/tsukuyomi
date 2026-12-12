@@ -19,7 +19,7 @@
 //! session ([`HubChildStarter`]) through the hub, as a fresh context with the
 //! brief as its only arrival. A firing that has a place starts a durable task
 //! instead (see `crate::tasks`) — forked from that place, named in the firing
-//! row, its end waking the place — and pots' imported `--child` routines
+//! row, its end waking the place — and imported `--child` routines
 //! carry no place, which is the split `clock::Scheduler::fire_child` makes.
 //! The session is minimal in context — no history, nothing carried over from
 //! a previous firing — but not in capability: it runs the same agent with the
@@ -34,14 +34,16 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use tokio::sync::{Semaphore, oneshot};
+use tokio::sync::Semaphore;
+#[cfg(test)]
+use tokio::sync::oneshot;
 
-use crate::channels::{Arrival, ContextId, Inbox};
+use crate::channels::{ContextId, Inbox, Message};
 use crate::clock::{ChildStarted, ChildStarter};
 
 /// How many routine children may work at once, across every routine.
 ///
-/// Pots' `settings.maxChildren` for the bot these routines were imported from; tsukuyomi
+/// The `settings.maxChildren` of the bot these routines were imported from; tsukuyomi
 /// has no such setting yet, so the starter carries the number rather than inventing a
 /// config shape for one caller.
 pub const DEFAULT_CAP: usize = 8;
@@ -58,7 +60,7 @@ pub const DEFAULT_CAP: usize = 8;
 /// [`Inbox`] door: one `ask`, one answer, nobody else waiting on it.
 ///
 /// A routine whose child still works answers [`ChildStarted::Working`] with that
-/// child's id, and the clock settles the firing as skipped, as pots does. At the cap
+/// child's id, and the clock settles the firing as skipped. At the cap
 /// a start is refused with the reason, and the clock settles the firing failing
 /// with the reason in the log — loud rather than queued behind a session nobody
 /// is watching.
@@ -68,7 +70,7 @@ pub struct HubChildStarter {
     /// Routine name → the id of the child currently working for it. Shared
     /// with the spawned task that waits for a child's answer, so it can
     /// forget the child when the turn ends.
-    working: Arc<Mutex<HashMap<String, String>>>;
+    working: Arc<Mutex<HashMap<String, String>>>,
 }
 
 impl HubChildStarter {
@@ -115,7 +117,7 @@ impl ChildStarter for HubChildStarter {
         // session neither continues a channel's conversation nor is continued
         // by the next firing.
         let context = ContextId::from(format!("child:{routine}:{}", crate::id()));
-        let arrival = Arrival::say(session_brief(routine, brief));
+        let arrival = Message::say(session_brief(routine, brief));
         let asked = self.inbox.ask(context, arrival).await;
         let reply = match asked {
             Ok(reply) => reply,
@@ -189,7 +191,7 @@ mod tests {
     use crate::channels::{Answer, Error as HubError, Watch};
 
     /// What one asked arrival looked like, and the slot that answers it.
-    type Asked = (ContextId, Arrival, oneshot::Sender<crate::channels::Reply>);
+    type Asked = (ContextId, Message, oneshot::Sender<crate::channels::Reply>);
 
     /// A hub door that records its arrivals and answers only when told to.
     struct Recording {
@@ -201,7 +203,7 @@ mod tests {
         async fn ask(
             &self,
             context: ContextId,
-            arrival: Arrival,
+            arrival: Message,
         ) -> Result<oneshot::Receiver<crate::channels::Reply>, HubError> {
             let (answer, reply) = oneshot::channel();
             lock(&self.asked).push((context, arrival, answer));
@@ -211,7 +213,7 @@ mod tests {
         async fn watch(
             &self,
             context: ContextId,
-            _arrival: Arrival,
+            _arrival: Message,
         ) -> Result<Watch, HubError> {
             Err(HubError::Closed {
                 context: context.to_string(),
@@ -258,9 +260,10 @@ mod tests {
             "{}",
             context.as_str()
         );
-        assert!(arrival.addressed);
-        assert!(arrival.text.contains("check the thing"), "{}", arrival.text);
-        assert!(arrival.text.contains("`send`"), "{}", arrival.text);
+        assert!(arrival.addressed());
+        let text = arrival.text();
+        assert!(text.contains("check the thing"), "{text}");
+        assert!(text.contains("`send`"), "{text}");
     }
 
     #[tokio::test]
@@ -270,7 +273,10 @@ mod tests {
             Arc::new(HubChildStarter::new(recording.clone() as Arc<dyn Inbox>));
         let first = starter.start("look", "one").await.expect("starts");
         let second = starter.start("look", "two").await.expect("answered");
-        assert_eq!(first, second, "the same child still works");
+        let ChildStarted::Started(id) = &first else {
+            panic!("the first firing starts its child: {first:?}");
+        };
+        assert_eq!(second, ChildStarted::Working(id.clone()), "the same child still works");
         assert_eq!(lock(&recording.asked).len(), 1, "no second session started");
 
         // Another routine is a different child.
@@ -286,10 +292,7 @@ mod tests {
                 .expect("the other child was asked");
             asked.remove(position).2
         };
-        let _ = answer.send(Ok(Arc::new(Answer {
-            message_id: "m".into(),
-            text: "done".into(),
-        })));
+        let _ = answer.send(Ok(Arc::new(Answer::new("m", "done"))));
         for _ in 0..50 {
             tokio::task::yield_now().await;
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;

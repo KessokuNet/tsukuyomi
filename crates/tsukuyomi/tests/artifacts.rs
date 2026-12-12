@@ -10,8 +10,35 @@
 use tsukuyomi::schema;
 use tsukuyomi_store::{Artifacts, Put};
 
-#[tokio::test]
-async fn bytes_go_first_and_the_same_bytes_are_one_artifact() {
+/// A record id as the store's string ids spell it (`artifact:<key>`):
+/// surrealdb-types' `RecordId` has no `Display`, and its key here is the
+/// digest prefix the writer minted.
+fn artifact_id(id: &surrealdb::types::RecordId) -> String {
+    match &id.key {
+        surrealdb::types::RecordIdKey::String(key) => format!("{}:{key}", id.table),
+        other => format!("{}:{other:?}", id.table),
+    }
+}
+
+// The embedded engine's schema sync recurses deeper than a test thread's
+// default stack; run the body on a thread with room for it.
+#[test]
+fn bytes_go_first_and_the_same_bytes_are_one_artifact() {
+    std::thread::Builder::new()
+        .stack_size(64 << 20)
+        .spawn(|| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("a runtime");
+            runtime.block_on(bytes_go_first_and_the_same_bytes_are_one_artifact_async());
+        })
+        .expect("spawn the test thread")
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+}
+
+async fn bytes_go_first_and_the_same_bytes_are_one_artifact_async() {
     let db = surrealdb::engine::any::connect("memory")
         .await
         .expect("an in-memory database");
@@ -21,14 +48,10 @@ async fn bytes_go_first_and_the_same_bytes_are_one_artifact() {
     schema::bootstrap(&db, "kaguya")
         .await
         .expect("a database");
-    schema::sync(&db).await.expect("applying the schema");
-    // The schema's bucket builds on a server's global bucket, which an embedded
-    // engine is not: same bucket name, memory backend, so the store below runs
-    // against the bucket the schema defines, over bytes that need no server.
-    db.query("DEFINE BUCKET OVERWRITE artifacts BACKEND \"memory\";")
-        .await
-        .and_then(|response| response.check())
-        .expect("the test bucket");
+    // The schema's bucket builds on a server's global bucket (0029), which an
+    // embedded engine is not: sync with the memory backend substituted, so
+    // the store below runs over bytes that need no server.
+    schema::sync_memory_bucket(&db).await.expect("applying the schema");
     let artifacts = Artifacts::new(db.clone());
 
     // sha256("x"), minted by hand here so the id below is checked, not echoed.
@@ -45,7 +68,7 @@ async fn bytes_go_first_and_the_same_bytes_are_one_artifact() {
         .expect("kept");
     assert!(kept.created, "the first put creates");
     assert_eq!(
-        kept.artifact.id.clone().expect("an id").to_string(),
+        artifact_id(&kept.artifact.id.clone().expect("an id")),
         "artifact:2d711642b726b044"
     );
     assert_eq!(kept.artifact.size, 1);
@@ -124,7 +147,7 @@ async fn bytes_go_first_and_the_same_bytes_are_one_artifact() {
         blob.artifact.content_type.as_deref(),
         Some("application/octet-stream")
     );
-    let blob_id = blob.artifact.id.clone().expect("an id").to_string();
+    let blob_id = artifact_id(&blob.artifact.id.clone().expect("an id"));
     let blob_got = artifacts
         .get(&blob_id)
         .await

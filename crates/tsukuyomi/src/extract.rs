@@ -2,7 +2,7 @@
 //! bot did not save itself.
 //!
 //! The bot's own `remember` is the path: it keeps what it decides matters. This is the
-//! backstop for what it overlooked, as pots' dream is for a capture it did not make. It costs
+//! backstop for what it overlooked, as the dream pass is for a capture it did not make. It costs
 //! one model call per answered turn, which is why it is off unless `[memory].extract` names a
 //! model — a cheap one is enough, the work is reading, not reasoning.
 //!

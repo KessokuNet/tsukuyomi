@@ -7,7 +7,7 @@
 //! which file holds it, and [`Config::provider_token`] is the one place that reads it.
 //!
 //! The defaults are the schema's home (`tsukuyomi`/`kaguya`), not the store crate's own
-//! (`kaguya`/`kaguya`, the pair store pots still runs on): a bot that inherits the wrong
+//! (`kaguya`/`kaguya`, the pair the legacy store still runs on): a bot that inherits the wrong
 //! default writes into another application's tables, which is the accident `migrate`
 //! refuses by name.
 //!
@@ -130,7 +130,7 @@ struct A2a {
 /// `[a2a.peers.<name>]`: one remote agent, and where the token that reaches it lives.
 ///
 /// The token follows the provider rule: `env` or `file` names where it is, never the
-/// value — and neither names none, which calls the peer without one, as pots does (a
+/// value — and neither names none, which calls the peer without one (a
 /// peer with no token is handed to). `timeout` bounds one request to the peer.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -185,8 +185,8 @@ struct Agent {
     folder: Option<PathBuf>,
     /// Which entry of `[profiles]` this bot runs on.
     profile: Option<String>,
-    /// The bot's admins, each a person address (`discord:@254542844197470209`) or, as pots
-    /// allows, a platform's own user id. They may use components meant for someone else.
+    /// The bot's admins, each a person address (`discord:@254542844197470209`) or, as allowed,
+    /// a platform's own user id. They may use components meant for someone else.
     #[serde(default)]
     admins: Vec<String>,
     /// How much of `AGENTS.md` the prompt carries verbatim, in characters. Unset,
@@ -267,7 +267,7 @@ struct Profile {
     /// `output_schema` (the extractor's, a caller-supplied extractor in
     /// rig's pattern) is constrained by the provider instead of merely
     /// prompted, and it composes with tool calls instead of suppressing
-    /// them. Unset is off — pots' `parse` posture, where the text is read
+    /// them. Unset is off — the plain `parse` posture, where the text is read
     /// and the schema is a nudge. Language profiles only: a `decisions`
     /// profile answers probabilities natively and takes no schema.
     structured_output: Option<bool>,
@@ -451,7 +451,7 @@ fn half() -> f64 {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Memory {
-    /// Whether what the store says bears on a turn goes into its prompt, as pots' auto-recall
+    /// Whether what the store says bears on a turn goes into its prompt, as the auto-recall
     /// does. On unless turned off.
     #[serde(default = "yes")]
     auto_recall: bool,
@@ -539,7 +539,7 @@ pub enum ExtractSetting<'a> {
 /// `[judge]`, resolved.
 #[derive(Debug, Clone, PartialEq)]
 pub enum JudgeSetting<'a> {
-    /// `off`, and no `[judge]` at all, as in pots: every message wakes the bot, and the bot
+    /// `off`, and no `[judge]` at all: every message wakes the bot, and the bot
     /// decides for itself whether to say anything.
     Off,
     /// `main`: the bot's own model judges.
@@ -873,8 +873,8 @@ impl Config {
     /// How long the dream sweep keeps each kind of row: the environment
     /// (`TSUKUYOMI_DREAMING_TRACES`, `_ROUTINE_RUNS`, `_STEP_PAYLOADS`,
     /// `_EVERY`), then the file, then the defaults — traces and routine
-    /// runs seven days, as pots keeps its spans (`SPAN_RETENTION_DAYS`),
-    /// step payloads thirty days, and a sweep every hour, as pots prunes.
+    /// runs seven days (`SPAN_RETENTION_DAYS`),
+    /// step payloads thirty days, and a sweep every hour.
     /// `off` keeps a kind forever. A window of zero is refused rather than
     /// believed: it would prune everything finished, and `off` already
     /// says "keep it" without the ambiguity.

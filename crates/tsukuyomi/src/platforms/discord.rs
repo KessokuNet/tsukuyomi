@@ -1,6 +1,6 @@
 //! Discord, through twilight: one gateway shard, every channel a context.
 //!
-//! Addresses are pots': a channel (or a thread, which Discord makes a channel) is
+//! Addresses: a channel (or a thread, which Discord makes a channel) is
 //! `discord:#<channel>` and is the context, a message is `discord:#<channel>/<message>` (or
 //! `#<channel>/<thread>/<message>`), and a person is `discord:@<user>`. A message's address is
 //! its `messageId`, so one the gateway redelivers is the same arrival, not a second turn.
@@ -25,7 +25,10 @@
 //!
 //! `send` posts to a channel, replies to a message, or DMs a person; it refuses a text over the
 //! limit rather than cutting it, and lets the agent mention people (never `@everyone` or a
-//! role) by writing their address in angle brackets. `react` adds or takes away a reaction.
+//! role) by writing their address in angle brackets. `send_parts` (the parts-aware twin used
+//! for a wake's answer and a turn's own answer) uploads a file part's inline bytes as a real
+//! attachment — at most 25 MiB, over which the file is named in the text instead of attached —
+//! and a file part at a URI rides as its link, never fetched. `react` adds or takes away a reaction.
 //! Everything else — editing a message, opening a thread, pinning — goes through the `call`
 //! tool, as Discord's REST API documents them — `"POST /channels/123/threads"` with the
 //! JSON body as params ([`Platform::call`]). The request goes out through twilight's client, so
@@ -43,8 +46,8 @@
 //!
 //! Components on a message that replies to someone are that person's: another person's click
 //! is answered with a note only they see ("This one is not for you.") and does not wake the
-//! bot. A message that replies to nobody is anyone's, and `[agent].admins` may use any. pots
-//! keeps this in a table; here the reply on Discord is the record.
+//! bot. A message that replies to nobody is anyone's, and `[agent].admins` may use any. No table
+//! records this; here the reply on Discord is the record.
 //!
 //! A modal has to be Discord's first answer to the click, so a form cannot wait for a turn
 //! either. A button whose `custom_id` is `form:<name>` (or `form:<name>:<extra>`) opens the
@@ -60,8 +63,6 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use a2a::{SendMessageRequest, SendMessageResponse};
-use a2a_server::RequestHandler;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use tokio::task::JoinSet;
@@ -72,17 +73,27 @@ use twilight_http::Client;
 use twilight_http::request::{Method, RequestBuilder};
 use twilight_model::application::interaction::{Interaction, InteractionData, InteractionType};
 use twilight_model::channel::Message as DiscordMessage;
-use twilight_model::channel::message::AllowedMentions;
+use twilight_model::channel::message::{AllowedMentions, MentionType};
+use twilight_model::http::attachment::Attachment;
 use twilight_model::id::Id;
 use twilight_model::id::marker::{
     ChannelMarker, GuildMarker, MessageMarker, RoleMarker, UserMarker,
 };
 
-use super::{Error, Platform, Seen, Stop, request, stopped};
-use crate::wire::{ADDRESSED, Wire};
+use super::{Error, Platform, Seen, Stop, incoming, incoming_text, stopped};
+use crate::channels::{FileSource, Part, PartContent, part_text};
+use crate::wire::Wire;
 
 /// The longest message Discord accepts, in characters.
 const LIMIT: usize = 2000;
+
+/// The largest file Discord takes as one message's attachment, in bytes:
+/// 25 MiB, the free tier's limit. Inline bytes over it are not attached;
+/// the message names the file instead (see [`render_parts`]).
+const MAX_ATTACHMENT_BYTES: usize = 25 * 1024 * 1024;
+
+/// How many attachments Discord takes in one message.
+const MAX_ATTACHMENTS: usize = 10;
 
 /// A Discord bot connection. Holds the token, so it has no `Debug`.
 pub struct Discord {
@@ -166,6 +177,10 @@ impl Platform for Discord {
         "discord"
     }
 
+    fn posts_progress(&self) -> bool {
+        true
+    }
+
     async fn run(&self, wire: Arc<Wire>, mut stop: Stop) -> Result<(), Error> {
         let http = &self.http;
         let intents = Intents::GUILD_MESSAGES | Intents::DIRECT_MESSAGES | Intents::MESSAGE_CONTENT;
@@ -205,7 +220,7 @@ impl Platform for Discord {
                     // Before `Ready` the bot does not know its own id, so cannot tell a
                     // mention of itself from one of anybody.
                     let Some(me) = me else { continue };
-                    let Some((text, addressed)) = heard(&created.message, me) else {
+                    let Some((parts, addressed)) = heard(&created.message, me) else {
                         continue;
                     };
                     let (wire, http, seen, typing, roles) = (
@@ -219,7 +234,7 @@ impl Platform for Discord {
                     sends.spawn(async move {
                         // A mention of a role the bot has is a mention of the bot.
                         let addressed = addressed || roles.mentioned(&http, &message, me).await;
-                        answer(wire, http, seen, typing, &message, text, addressed).await;
+                        answer(wire, http, seen, typing, &message, parts, addressed).await;
                     });
                 }
                 Event::InteractionCreate(created) => {
@@ -271,6 +286,31 @@ impl Platform for Discord {
             )
             .await?;
         Ok(format!("#{channel}/{}", id(&posted)?))
+    }
+
+    /// The parts-aware send (see [`Platform::send_parts`]): inline file parts
+    /// upload as Discord attachments through twilight's `create_message`,
+    /// which multipart-uploads them itself; text and data parts (and URI file
+    /// parts, as links) join the content, addresses becoming mentions as in
+    /// `send`. Unlike `send` this cuts an over-limit content into messages —
+    /// it is the path answers take, whose text has always been cut — with the
+    /// attachments and any reply riding the first.
+    async fn send_parts(&self, to: &str, parts: &[Part]) -> Result<String, Error> {
+        let (channel, reply) = match target(to)? {
+            Target::Person(user) => (self.dm(&user).await?, None),
+            Target::Place { channel, message } => (channel, message),
+        };
+        let rendered = render_parts(parts);
+        let content = outgoing(&rendered.content);
+        post_rendered(
+            &self.http,
+            &channel,
+            reply.as_deref(),
+            &content,
+            &rendered.attachments,
+            true,
+        )
+        .await
     }
 
     async fn react(&self, message: &str, emoji: &str, remove: bool) -> Result<(), Error> {
@@ -356,6 +396,116 @@ fn outgoing(text: &str) -> String {
         .replace("<discord:#", "<#")
 }
 
+/// Parts as a Discord message carries them: the content lines (text parts
+/// verbatim, data parts as their JSON — [`Message::text`]'s projection — and
+/// a file at a URI as its naming line, link included, never fetched) and the
+/// attachments, from file parts held inline within Discord's limits.
+///
+/// [`Message::text`]: crate::channels::Message::text
+struct Rendered {
+    content: String,
+    attachments: Vec<Attachment>,
+}
+
+fn render_parts(parts: &[Part]) -> Rendered {
+    let mut lines: Vec<String> = Vec::new();
+    let mut attachments: Vec<Attachment> = Vec::new();
+    for part in parts {
+        match &part.content {
+            PartContent::Text(text) => lines.push(text.clone()),
+            PartContent::Data(value) => lines.push(value.to_string()),
+            PartContent::File(file) => match &file.source {
+                FileSource::Uri(_) => lines.push(part_text(part)),
+                FileSource::Bytes(bytes) => {
+                    let name = attachment_name(file.name.as_deref());
+                    if bytes.len() > MAX_ATTACHMENT_BYTES {
+                        lines.push(format!(
+                            "[file: {name} is {} bytes, over the 25 MiB Discord attachment limit; not attached]",
+                            bytes.len()
+                        ));
+                    } else if attachments.len() >= MAX_ATTACHMENTS {
+                        lines.push(format!(
+                            "[file: {name} not attached: Discord takes at most {MAX_ATTACHMENTS} attachments in one message]"
+                        ));
+                    } else {
+                        let id = attachments.len() as u64;
+                        attachments.push(Attachment::from_bytes(name, bytes.clone(), id));
+                    }
+                }
+            },
+        }
+    }
+    Rendered {
+        content: lines.join("\n"),
+        attachments,
+    }
+}
+
+/// A file part's name as an attachment's filename: its last path piece, or
+/// `unnamed` when it has none — Discord refuses a filename that is a path.
+fn attachment_name(name: Option<&str>) -> String {
+    name.unwrap_or_default()
+        .rsplit(|c| c == '/' || c == '\\')
+        .next()
+        .filter(|piece| !piece.is_empty())
+        .unwrap_or("unnamed")
+        .to_string()
+}
+
+/// Post `content` at `channel` — cut at Discord's limit, the attachments and
+/// the reply (`message`, an id) riding the first piece — and answer with the
+/// last message's address, `#<channel>/<message>`. `allow_users` lets a
+/// person the content names be mentioned (a `send`); without it nobody is
+/// (a turn's answer, which never pings by writing a name).
+async fn post_rendered(
+    http: &Client,
+    channel: &str,
+    message: Option<&str>,
+    content: &str,
+    attachments: &[Attachment],
+    allow_users: bool,
+) -> Result<String, Error> {
+    let numeric = |part: &str|
+        -> Result<u64, Error> {
+        part.parse()
+            .map_err(|error| format!("`{part}` is not a Discord id: {error}").into())
+    };
+    let channel_id: Id<ChannelMarker> = Id::new(numeric(channel)?);
+    let reply = message
+        .map(|message| numeric(message).map(Id::<MessageMarker>::new))
+        .transpose()?;
+    let mentions = if allow_users {
+        AllowedMentions {
+            parse: vec![MentionType::Users],
+            ..Default::default()
+        }
+    } else {
+        AllowedMentions::default()
+    };
+    let mut pieces = chunks(content, LIMIT);
+    if pieces.is_empty() {
+        pieces.push(String::new());
+    }
+    let mut posted = String::new();
+    for (index, piece) in pieces.iter().enumerate() {
+        let mut post = http.create_message(channel_id).allowed_mentions(Some(&mentions));
+        if !piece.is_empty() {
+            post = post.content(piece);
+        }
+        if index == 0 {
+            if !attachments.is_empty() {
+                post = post.attachments(attachments);
+            }
+            if let Some(reply) = reply {
+                post = post.reply(reply);
+            }
+        }
+        let sent = post.await?;
+        posted = format!("#{channel}/{}", sent.model().await?.id);
+    }
+    Ok(posted)
+}
+
 /// An emoji as a reaction's path takes it: unicode as it is, a custom one as `name:id`.
 fn reaction(emoji: &str) -> &str {
     let emoji = emoji.trim();
@@ -423,19 +573,15 @@ fn answer(
     seen: Arc<Mutex<Seen>>,
     typing: Arc<Typing>,
     message: &DiscordMessage,
-    text: String,
+    parts: Vec<Part>,
     addressed: bool,
 ) -> impl Future<Output = ()> + Send + 'static {
     let channel: Id<ChannelMarker> = message.channel_id;
     let woke: Id<MessageMarker> = message.id;
-    let mut sent = request(
-        &format!("#{channel}"),
-        &format!("discord:@{}", message.author.id),
-        &text,
-    );
-    sent.message.message_id = format!("#{channel}/{woke}");
-    if !addressed && let Some(metadata) = sent.message.metadata.as_mut() {
-        metadata.insert(ADDRESSED.to_string(), false.into());
+    let mut sent = incoming(&format!("discord:@{}", message.author.id), parts);
+    sent.message_id = Some(format!("#{channel}/{woke}"));
+    if !addressed {
+        sent = sent.overheard();
     }
     // Overheard, the judge may let it pass: the channel is not shown the bot typing for it.
     let typing = addressed.then_some(typing);
@@ -450,18 +596,15 @@ async fn deliver(
     seen: Arc<Mutex<Seen>>,
     typing: Option<Arc<Typing>>,
     channel: Id<ChannelMarker>,
-    sent: SendMessageRequest,
+    sent: crate::channels::Message,
 ) {
-    let params = a2a_server::ServiceParams::new();
     let working = typing.map(|typing| Typing::start(&typing, &http, channel));
-    let answered = wire.send_message(&params, sent).await;
+    // The canonical answer, not the A2A rendering: a file part on it would
+    // not survive that rendering, and this is the platform that attaches it.
+    let answered = wire.deliver_answered(&format!("#{channel}"), sent).await;
     drop(working);
     let answer = match answered {
-        Ok(SendMessageResponse::Message(answer)) => answer,
-        Ok(SendMessageResponse::Task(task)) => {
-            tracing::warn!(task = %task.id, "a Discord message was answered with a task");
-            return;
-        }
+        Ok(answer) => answer,
         Err(error) => {
             tracing::error!(%error, %channel, "a Discord message was not answered");
             return;
@@ -471,20 +614,23 @@ async fn deliver(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .first(&answer.message_id);
-    let text = answer.text().unwrap_or_default();
-    if !first || text.trim().is_empty() {
+    let rendered = render_parts(&answer.parts);
+    if !first
+        || (rendered.content.trim().is_empty() && rendered.attachments.is_empty())
+    {
         return;
     }
-    let nobody = AllowedMentions::default();
-    for part in chunks(text, LIMIT) {
-        let post = http
-            .create_message(channel)
-            .content(&part)
-            .allowed_mentions(Some(&nobody));
-        if let Err(error) = post.await {
-            tracing::error!(%error, %channel, "an answer could not be posted to Discord");
-            return;
-        }
+    if let Err(error) = post_rendered(
+        &http,
+        &channel.to_string(),
+        None,
+        &rendered.content,
+        &rendered.attachments,
+        false,
+    )
+    .await
+    {
+        tracing::error!(%error, %channel, "an answer could not be posted to Discord");
     }
 }
 
@@ -625,11 +771,11 @@ async fn interaction(
     let person = interaction
         .author_id()
         .map_or_else(|| "someone".to_string(), |user| format!("discord:@{user}"));
-    let mut sent = request(&format!("#{channel}"), &person, &text);
-    sent.message.message_id = match message {
+    let mut sent = incoming_text(&person, &text);
+    sent.message_id = Some(match message {
         Some(message) => format!("#{channel}/{message}?interaction={}", interaction.id),
         None => format!("#{channel}?interaction={}", interaction.id),
-    };
+    });
     deliver(wire, http, seen, Some(typing), channel, sent).await;
 }
 
@@ -860,15 +1006,41 @@ impl Roles {
 }
 
 /// What a person's message says, and whether it was meant for the bot; `None` for a bot's
-/// message, or one that says nothing.
-fn heard(message: &DiscordMessage, me: Id<UserMarker>) -> Option<(String, bool)> {
-    addressed(
+/// message, or one that says nothing (no words and no attachment).
+///
+/// The words are the text `addressed` keeps; each attachment is a file part
+/// at its URL — told to the turn by name, never fetched or dumped.
+fn heard(message: &DiscordMessage, me: Id<UserMarker>) -> Option<(Vec<Part>, bool)> {
+    if message.author.bot {
+        return None;
+    }
+    let direct = message.guild_id.is_none();
+    let mentioned = message.mentions.iter().any(|mention| mention.id == me);
+    let mut parts = Vec::new();
+    let mut is_addressed = direct || mentioned;
+    if let Some((text, addressed)) = addressed(
         &message.content,
         message.author.bot,
-        message.guild_id.is_none(),
-        message.mentions.iter().any(|mention| mention.id == me),
+        direct,
+        mentioned,
         &me.to_string(),
-    )
+    ) {
+        is_addressed = addressed;
+        parts.push(Part::text(text));
+    }
+    for attachment in &message.attachments {
+        let mut part = Part::file_uri(
+            attachment.url.clone(),
+            Some(attachment.filename.clone()),
+            attachment.content_type.clone(),
+        );
+        part.metadata.insert(
+            "discord_attachment_id".to_string(),
+            attachment.id.to_string().into(),
+        );
+        parts.push(part);
+    }
+    (!parts.is_empty()).then_some((parts, is_addressed))
 }
 
 /// The cheap rules, on plain values: a bot is never heard; a DM and a mention of `me` are
@@ -1092,6 +1264,43 @@ mod tests {
             chunks(&wide, 2)
                 .iter()
                 .all(|piece| piece.chars().count() <= 2)
+        );
+    }
+
+    /// The one conversion that must not silently lose a file: inline bytes
+    /// become the attachment, a URI rides as its link, data as its JSON, and
+    /// bytes over Discord's limit are named in the text instead of attached.
+    #[test]
+    fn parts_render_inline_files_as_attachments_and_the_rest_as_text() {
+        let oversize = MAX_ATTACHMENT_BYTES + 1;
+        let parts = vec![
+            Part::text("look"),
+            Part::file_bytes(
+                Some("dir/hello.txt".into()),
+                Some("text/plain".into()),
+                b"hi".to_vec(),
+            ),
+            Part::file_uri(
+                "https://example.invalid/x.png",
+                Some("x.png".into()),
+                Some("image/png".into()),
+            ),
+            Part::data(json!({ "k": 1 })),
+            Part::file_bytes(
+                Some("big.bin".into()),
+                None,
+                vec![0u8; oversize],
+            ),
+        ];
+        let rendered = render_parts(&parts);
+        assert_eq!(rendered.attachments.len(), 1);
+        assert_eq!(rendered.attachments[0].filename, "hello.txt");
+        assert_eq!(rendered.attachments[0].file, b"hi".to_vec());
+        assert_eq!(
+            rendered.content,
+            format!(
+                "look\n[file: x.png (image/png) https://example.invalid/x.png]\n{{\"k\":1}}\n[file: big.bin is {oversize} bytes, over the 25 MiB Discord attachment limit; not attached]"
+            )
         );
     }
 }
