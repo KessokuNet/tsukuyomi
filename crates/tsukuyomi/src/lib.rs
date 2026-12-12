@@ -71,6 +71,7 @@ pub mod tracing;
 pub mod recall;
 pub mod provider;
 pub mod scheduler;
+pub mod streaming;
 pub mod schema;
 mod text;
 pub mod wake_tools;

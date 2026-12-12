@@ -282,6 +282,80 @@ async fn the_tail_delivers_an_episode_published_after_connect() {
     assert_eq!(got[5].data["sequence_number"], json!(5));
 }
 
+/// Read `want` CBOR data items off a response, one `from_reader` per
+/// item over the accumulated bytes — a CBOR sequence is items back to
+/// back, no envelope.
+async fn cbor_items(response: reqwest::Response, want: usize) -> Vec<Value> {
+    let mut stream = response.bytes_stream();
+    let mut buf: Vec<u8> = Vec::new();
+    let deadline = tokio::time::Instant::now() + TIMEOUT;
+    let mut out = Vec::new();
+    while out.len() < want && tokio::time::Instant::now() < deadline {
+        let mut rest: &[u8] = &buf;
+        out.clear();
+        while let Ok(item) = ciborium::from_reader::<Value, _>(&mut rest) {
+            out.push(item);
+        }
+        if out.len() >= want {
+            break;
+        }
+        match tokio::time::timeout(Duration::from_secs(2), stream.next()).await {
+            Ok(Some(Ok(chunk))) => buf.extend_from_slice(&chunk),
+            Ok(Some(Err(error))) => panic!("the stream broke: {error}"),
+            Ok(None) => break,
+            Err(_) => {}
+        }
+    }
+    out
+}
+
+#[tokio::test]
+async fn the_cbor_sequence_renders_the_same_events_as_sse() {
+    let served = serve(None).await;
+    let at = Utc::now() - TimeDelta::minutes(5);
+    served
+        .source
+        .episodes
+        .lock()
+        .unwrap()
+        .push(episode("turn", SpanStatus::Ok, at));
+    let response = get(&served, "/trace?format=cbor-seq", None).await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        response.headers().get("content-type").and_then(|v| v.to_str().ok()),
+        Some("application/cbor-seq")
+    );
+    let got = cbor_items(response, 6).await;
+    let kinds: Vec<&str> = got
+        .iter()
+        .map(|f| f["type"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "trace.created",
+            "span.started",
+            "span.finished",
+            "span.started",
+            "span.finished",
+            "trace.finished"
+        ],
+        "{got:?}"
+    );
+    for (i, frame) in got.iter().enumerate() {
+        assert_eq!(frame["sequence_number"], json!(i), "sequenced");
+        assert_eq!(
+            frame["trace_id"],
+            json!("trace0123456789abcdef0123456789ab")
+        );
+    }
+    // An unknown format is refused by name, like a bad `after`.
+    let refused = get(&served, "/trace?format=yaml", None).await;
+    assert_eq!(refused.status(), 400);
+    let body: Value = refused.json().await.expect("an error body");
+    assert_eq!(body["error"]["param"], json!("format"));
+}
+
 #[tokio::test]
 async fn without_the_token_there_is_no_trace() {
     let served = serve(Some("sekrit")).await;

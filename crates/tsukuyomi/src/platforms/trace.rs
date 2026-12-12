@@ -1,7 +1,12 @@
 //! `/trace`: the turn traces as a stream, for debugging.
 //!
-//! One SSE connection shows what the bot did: every episode (a turn, a
-//! declined wake) and the spans inside it, as they are written. The wire
+//! One connection shows what the bot did: every episode (a turn, a
+//! declined wake) and the spans inside it, as they are written. By
+//! default the stream is SSE; `?format=cbor-seq` renders the same events
+//! as a CBOR sequence (`application/cbor-seq`): one CBOR data item per
+//! event, concatenated, each the event's JSON body as a CBOR map —
+//! `ciborium` over the same `serde_json::Value` bodies, so the two
+//! renderings cannot disagree about an event's content. The wire
 //! shape follows the one this endpoint already speaks on `/v1/responses`
 //! — named, sequenced events with a JSON body — with trace nouns in place
 //! of response nouns:
@@ -45,11 +50,12 @@ use async_trait::async_trait;
 use axum::Router;
 use axum::extract::{Query, State};
 use axum::http::header;
+use axum::body::Body;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use chrono::{DateTime, SecondsFormat, Utc};
-use futures::stream;
+use futures::{StreamExt, stream};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tsukuyomi_store::model::SpanStatus;
@@ -79,6 +85,17 @@ pub trait TraceSource: Send + Sync + 'static {
 struct TraceQuery {
     after: Option<String>,
     limit: Option<usize>,
+    /// `cbor-seq` for the CBOR-sequence rendering; absent or `sse` is SSE.
+    format: Option<String>,
+}
+
+/// How a connection's events are encoded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Format {
+    /// Server-sent events: named frames with JSON data (the default).
+    Sse,
+    /// A CBOR sequence: one data item per event, concatenated.
+    CborSeq,
 }
 
 /// What the routes share.
@@ -105,16 +122,45 @@ pub fn router_with(source: Arc<dyn TraceSource>, keepalive: Duration, poll: Dura
 }
 
 /// One frame of the stream: an event name and its JSON body, sequenced.
+/// The body is the whole event — both renderings encode it as-is (SSE as
+/// the frame's `data:`, CBOR as one data item), so they agree by
+/// construction.
+struct Frame {
+    kind: &'static str,
+    body: Value,
+}
+
+impl Frame {
+    /// As one SSE frame.
+    fn sse(&self) -> Event {
+        Event::default().event(self.kind).data(self.body.to_string())
+    }
+
+    /// As one CBOR data item: the body map, nothing around it. Appending
+    /// items is the sequence.
+    fn cbor(&self) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        // A `Value` of JSON types always encodes; a failure here would be
+        // a bug, and an empty item would silently corrupt the sequence —
+        // so encode into a scratch first and emit only on success.
+        let mut scratch = Vec::new();
+        if ciborium::into_writer(&self.body, &mut scratch).is_ok() {
+            bytes = scratch;
+        }
+        bytes
+    }
+}
+
 struct Sequenced {
     sequence: u64,
 }
 
 impl Sequenced {
-    fn frame(&mut self, kind: &str, mut body: Value) -> Event {
+    fn frame(&mut self, kind: &'static str, mut body: Value) -> Frame {
         body["type"] = json!(kind);
         body["sequence_number"] = json!(self.sequence);
         self.sequence += 1;
-        Event::default().event(kind).data(body.to_string())
+        Frame { kind, body }
     }
 }
 
@@ -124,6 +170,21 @@ async fn trace(
     State(state): State<Arc<Trace>>,
     Query(query): Query<TraceQuery>,
 ) -> Response {
+    let format = match query.format.as_deref() {
+        None | Some("sse") => Format::Sse,
+        Some("cbor-seq") => Format::CborSeq,
+        Some(other) => {
+            return (
+                axum::http::StatusCode::BAD_REQUEST,
+                axum::Json(json!({ "error": {
+                    "message": format!("format `{other}` is not known: use `cbor-seq`, or omit it for SSE"),
+                    "type": "invalid_request_error",
+                    "param": "format",
+                }})),
+            )
+                .into_response();
+        }
+    };
     let limit = query.limit.unwrap_or(HISTORY).clamp(1, MAX_HISTORY);
     let since = match &query.after {
         Some(text) => match DateTime::parse_from_rfc3339(text) {
@@ -165,7 +226,7 @@ async fn trace(
         .map(|episode| episode.started_at)
         .unwrap_or(since);
     let mut sequenced = Sequenced { sequence: 0 };
-    let mut opening: Vec<Event> = Vec::new();
+    let mut opening: Vec<Frame> = Vec::new();
     for episode in &replay {
         emit_episode(&mut sequenced, episode, &mut opening);
     }
@@ -175,7 +236,13 @@ async fn trace(
         cursor: DateTime<Utc>,
         limit: usize,
         poll: Duration,
-        pending: std::collections::VecDeque<Event>,
+        /// SSE keepalives are axum's comment frames; a CBOR sequence has
+        /// no comment channel, so its keepalive is a sequenced
+        /// `keepalive` item, emitted on this cadence when the tail has
+        /// been quiet. `None` on the SSE path (axum's, unchanged).
+        keepalive: Option<Duration>,
+        last_emit: tokio::time::Instant,
+        pending: std::collections::VecDeque<Frame>,
     }
     let tail = Tail {
         source,
@@ -183,12 +250,15 @@ async fn trace(
         cursor,
         limit,
         poll,
+        keepalive: (format == Format::CborSeq).then_some(state.keepalive),
+        last_emit: tokio::time::Instant::now(),
         pending: opening.into(),
     };
     let frames = stream::unfold(tail, |mut tail| async move {
         loop {
-            if let Some(event) = tail.pending.pop_front() {
-                return Some((Ok::<_, Infallible>(event), tail));
+            if let Some(frame) = tail.pending.pop_front() {
+                tail.last_emit = tokio::time::Instant::now();
+                return Some((Ok::<_, Infallible>(frame), tail));
             }
             tokio::time::sleep(tail.poll).await;
             match tail.source.since(tail.cursor, tail.limit).await {
@@ -204,8 +274,18 @@ async fn trace(
                         tail.cursor = episode.started_at;
                         emit_episode(&mut tail.sequenced, episode, &mut events);
                     }
+                    if events.is_empty() {
+                        // Nothing new. On the CBOR path a quiet stream
+                        // still owes proof of life: a sequenced keepalive
+                        // item a decoder can skip by `type`.
+                        if let Some(keepalive) = tail.keepalive
+                            && tail.last_emit.elapsed() >= keepalive
+                        {
+                            events.push(tail.sequenced.frame("keepalive", json!({})));
+                        }
+                        // Otherwise: loop and poll again rather than emit.
+                    }
                     tail.pending = events.into();
-                    // Nothing new: loop and poll again rather than emit.
                 }
                 Err(why) => {
                     tracing::warn!(%why, "the trace tail lost the store; retrying");
@@ -220,9 +300,20 @@ async fn trace(
             }
         }
     });
-    let mut response = Sse::new(frames)
-        .keep_alive(KeepAlive::new().interval(state.keepalive).text("keepalive"))
-        .into_response();
+    let mut response = match format {
+        Format::Sse => Sse::new(frames.map(|frame| frame.map(|f| f.sse())))
+            .keep_alive(KeepAlive::new().interval(state.keepalive).text("keepalive"))
+            .into_response(),
+        Format::CborSeq => {
+            let bytes = frames.map(|frame| frame.map(|f| f.cbor()));
+            let mut response = Response::new(Body::from_stream(bytes));
+            response.headers_mut().insert(
+                header::CONTENT_TYPE,
+                header::HeaderValue::from_static("application/cbor-seq"),
+            );
+            response
+        }
+    };
     response.headers_mut().insert(
         header::CACHE_CONTROL,
         header::HeaderValue::from_static("no-cache"),
@@ -235,7 +326,7 @@ async fn trace(
 /// episode ended in error. A span still open at read time has no finished
 /// frame yet; the tail's next poll re-reads the episode whole, so its
 /// finish arrives then, sequenced after its start.
-fn emit_episode(seq: &mut Sequenced, episode: &TracedEpisode, out: &mut Vec<Event>) {
+fn emit_episode(seq: &mut Sequenced, episode: &TracedEpisode, out: &mut Vec<Frame>) {
     out.push(seq.frame(
         "trace.created",
         json!({

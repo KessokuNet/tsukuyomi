@@ -62,7 +62,8 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use futures::stream::{self, BoxStream};
 
-use crate::channels::{Answer, Arrival, ContextId, Delta, Fragment, Inbox, Watch};
+use crate::channels::{Answer, Arrival, ContextId, Inbox, Watch};
+use crate::streaming::{Framer, TurnEvent};
 
 /// The metadata key a trusted wire reads the sender from: `{"from": "discord:@2545…"}`.
 ///
@@ -267,10 +268,9 @@ fn reply(answer: &Answer, wire_context: String) -> Message {
 }
 
 /// The artifact a streamed turn's answer text grows in.
-pub const ANSWER: &str = "answer";
-
+pub use crate::streaming::ANSWER;
 /// The artifact a streamed turn's reasoning grows in.
-pub const REASONING: &str = "reasoning";
+pub use crate::streaming::REASONING;
 
 /// A watched turn as an A2A stream.
 ///
@@ -314,15 +314,15 @@ fn framed(
         metadata: None,
     });
 
-    let mut framing = Framing {
-        task_id: task_id.clone(),
-        context_id: wire_context.clone(),
-        text_call: None,
-        reasoning: false,
-        calls: HashMap::new(),
-    };
+    // The canonical interpretation lives in `crate::streaming`: fragments
+    // become `TurnEvent`s there and `StreamResponse`s here, once. This
+    // wire renders; it does not interpret.
+    let mut framer = Framer::new();
+    let task_id_for_deltas = task_id.clone();
+    let context_for_deltas = wire_context.clone();
     let deltas = stream::poll_fn(move |cx| fragments.poll_recv(cx))
-        .flat_map(move |fragment| stream::iter(framing.frame(fragment).into_iter().map(Ok)));
+        .flat_map(move |fragment| stream::iter(framer.frame(fragment)))
+        .map(move |event| render(&event, &task_id_for_deltas, &context_for_deltas));
 
     let ended = stream::once(async move {
         let update = |state, message| {
@@ -337,21 +337,14 @@ fn framed(
             Ok(Ok(answer)) => {
                 let mut message = reply(&answer, wire_context.clone());
                 message.task_id = Some(task_id.clone());
-                let whole = artifact(
+                // The answer whole, as the answer artifact's last chunk —
+                // rendered from the same `Finished` event every wire sees.
+                let whole = render(
+                    &TurnEvent::Finished { answer: answer.clone() },
                     &task_id,
                     &wire_context,
-                    Artifact {
-                        artifact_id: ANSWER.to_string(),
-                        name: Some(ANSWER.to_string()),
-                        description: None,
-                        parts: vec![Part::text(answer.text.clone())],
-                        metadata: None,
-                        extensions: None,
-                    },
-                    false,
-                    true,
                 );
-                vec![Ok(whole), update(TaskState::Completed, message)]
+                vec![whole, update(TaskState::Completed, message)]
             }
             Ok(Err(reason)) => {
                 let mut message = Message::new(Role::Agent, vec![Part::text(reason.to_string())]);
@@ -403,107 +396,76 @@ fn artifact(
     })
 }
 
-/// What a stream remembers between fragments: which artifacts it has opened.
-struct Framing {
-    task_id: String,
-    context_id: String,
-    /// The model call whose text the answer artifact holds now.
-    text_call: Option<usize>,
-    /// Whether the reasoning artifact has been opened.
-    reasoning: bool,
-    /// The calls opened so far, by `(model call, part)`: the tool each names, and whether its
-    /// artifact has had a chunk.
-    calls: HashMap<(usize, usize), (String, bool)>,
-}
-
-impl Framing {
-    /// The updates one fragment makes.
-    fn frame(&mut self, fragment: Fragment) -> Option<StreamResponse> {
-        let Fragment { call, delta } = fragment;
-        let (artifact_id, name, parts, append, last, metadata) = match delta {
-            Delta::Text(text) => {
-                let append = self.text_call == Some(call);
-                self.text_call = Some(call);
-                (
-                    ANSWER.to_string(),
-                    ANSWER.to_string(),
-                    text,
-                    append,
-                    false,
-                    None,
-                )
-            }
-            Delta::Reasoning(text) => {
-                let append = std::mem::replace(&mut self.reasoning, true);
-                (
-                    REASONING.to_string(),
-                    REASONING.to_string(),
-                    text,
-                    append,
-                    false,
-                    None,
-                )
-            }
-            Delta::ToolCall { part, name } => {
-                self.calls.insert((call, part), (name, false));
-                return None;
-            }
-            Delta::Arguments { part, json } => {
-                let (name, opened) = self
-                    .calls
-                    .entry((call, part))
-                    .or_insert_with(|| (String::new(), false));
-                let append = std::mem::replace(opened, true);
-                (
-                    call_artifact(call, part),
-                    name.clone(),
-                    json,
-                    append,
-                    false,
-                    None,
-                )
-            }
-            Delta::ToolCalled {
-                part,
-                id,
-                name,
-                arguments,
-            } => {
-                self.calls.remove(&(call, part));
-                let metadata = HashMap::from([
-                    ("callId".to_string(), serde_json::Value::String(id)),
-                    ("tool".to_string(), serde_json::Value::String(name.clone())),
-                ]);
-                (
-                    call_artifact(call, part),
-                    name,
-                    arguments,
-                    false,
-                    true,
-                    Some(metadata),
-                )
-            }
-        };
-        Some(artifact(
-            &self.task_id,
-            &self.context_id,
-            Artifact {
-                artifact_id,
-                name: Some(name),
-                description: None,
-                parts: vec![Part::text(parts)],
-                metadata,
-                extensions: None,
-            },
+/// Render one canonical turn event as A2A. `Finished` renders the whole
+/// answer as the answer artifact's closing chunk; `Failed` never reaches
+/// here (the wire ends failed runs itself, with the reason as the status
+/// message), and renders as the answer artifact closing empty.
+fn render(
+    event: &TurnEvent,
+    task_id: &str,
+    context_id: &str,
+) -> Result<StreamResponse, A2AError> {
+    match event {
+        TurnEvent::Chunk {
+            artifact: kind,
+            text,
             append,
             last,
-        ))
+            call_id,
+        } => {
+            let metadata = call_id.as_ref().map(|id| {
+                HashMap::from([
+                    ("callId".to_string(), serde_json::Value::String(id.clone())),
+                    (
+                        "tool".to_string(),
+                        serde_json::Value::String(kind.name()),
+                    ),
+                ])
+            });
+            Ok(artifact(
+                task_id,
+                context_id,
+                Artifact {
+                    artifact_id: kind.id(),
+                    name: Some(kind.name()),
+                    description: None,
+                    parts: vec![Part::text(text.clone())],
+                    metadata,
+                    extensions: None,
+                },
+                *append,
+                *last,
+            ))
+        }
+        TurnEvent::Finished { answer } => Ok(artifact(
+            task_id,
+            context_id,
+            Artifact {
+                artifact_id: ANSWER.to_string(),
+                name: Some(ANSWER.to_string()),
+                description: None,
+                parts: vec![Part::text(answer.text.clone())],
+                metadata: None,
+                extensions: None,
+            },
+            false,
+            true,
+        )),
+        TurnEvent::Failed { reason } => Ok(artifact(
+            task_id,
+            context_id,
+            Artifact {
+                artifact_id: ANSWER.to_string(),
+                name: Some(ANSWER.to_string()),
+                description: None,
+                parts: vec![Part::text(reason.clone())],
+                metadata: None,
+                extensions: None,
+            },
+            false,
+            true,
+        )),
     }
-}
-
-/// The artifact a tool call's arguments grow in.
-fn call_artifact(call: usize, part: usize) -> String {
-    format!("call-{call}-{part}")
 }
 
 #[async_trait]

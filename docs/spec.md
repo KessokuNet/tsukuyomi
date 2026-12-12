@@ -442,7 +442,7 @@ the target for what is not here: `POST /v1/sessions/<id>/prompt`,
 own tools are refused by name (`client_tools_unsupported`). “Compatible” must not silently mean every OpenAI
 endpoint exists.
 
-**Streaming is passthrough.** Reasoning deltas, text deltas and tool-call **argument
+**Streaming is passthrough.** The fragments become one canonical `TurnEvent` sequence (`streaming.rs`); A2A `message/stream` renders it natively and the OpenAI `/v1` SSE dialects render the same events — neither reinterprets fragments. Reasoning deltas, text deltas and tool-call **argument
 fragments** go outward as the model produces them. The runtime may translate event envelopes
 for the chosen surface, but must not wait for a complete assistant message or a parsed tool
 argument object before emitting the corresponding deltas. Preserve call identity and order

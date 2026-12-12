@@ -65,7 +65,8 @@ use sha2::{Digest, Sha256};
 
 use tsukuyomi_store::Memories;
 
-use crate::channels::{Answer, Arrival, Delta, Fragment, Watch};
+use crate::channels::{Answer, Arrival, Watch};
+use crate::streaming::{ArtifactKind, Framer, TurnEvent};
 use crate::wire::Wire;
 
 /// How long a stream may be quiet before a comment says it is still alive.
@@ -504,7 +505,8 @@ impl Frame {
 /// it ends with, and the whole answer for a request that did not stream.
 trait Writer: Send + 'static {
     fn open(&mut self) -> Vec<Frame>;
-    fn fragment(&mut self, fragment: Fragment) -> Vec<Frame>;
+    /// One canonical turn event (`crate::streaming`): this wire renders it.
+    fn event(&mut self, event: TurnEvent) -> Vec<Frame>;
     fn end(&mut self, reply: Result<Arc<Answer>, String>) -> Vec<Frame>;
     fn body(&self) -> Result<Value, Refusal>;
 }
@@ -543,8 +545,11 @@ async fn whole<W: Writer>(mut writer: W, watch: Watch, busy: Busy, settle: Optio
         reply,
     } = watch;
     writer.open();
+    let mut framer = Framer::new();
     while let Some(fragment) = fragments.recv().await {
-        writer.fragment(fragment);
+        if let Some(event) = framer.frame(fragment) {
+            writer.event(event);
+        }
     }
     writer.end(settled(reply).await);
     if let Some(settle) = &settle
@@ -582,6 +587,7 @@ fn streamed<W: Writer>(
         phase: Phase,
         _busy: Busy,
         settle: Option<Settle>,
+        framer: Framer,
     }
     let state = Streaming {
         writer,
@@ -589,6 +595,7 @@ fn streamed<W: Writer>(
         phase: Phase::Open,
         _busy: busy,
         settle,
+        framer: Framer::new(),
     };
     let frames = stream::unfold(state, |mut state| async move {
         loop {
@@ -604,9 +611,11 @@ fn streamed<W: Writer>(
                     };
                     match next {
                         Some(fragment) => {
-                            let frames = state.writer.fragment(fragment);
-                            if !frames.is_empty() {
-                                return Some((frames, state));
+                            if let Some(event) = state.framer.frame(fragment) {
+                                let frames = state.writer.event(event);
+                                if !frames.is_empty() {
+                                    return Some((frames, state));
+                                }
                             }
                         }
                         None => state.phase = Phase::End,
@@ -809,7 +818,6 @@ async fn chat(State(state): State<Arc<Openai>>, headers: HeaderMap, body: Bytes)
             sent: request.sent,
             text: String::new(),
             reasoning: String::new(),
-            text_call: None,
             failed: None,
         };
         answer(&state, writer, &request.key, request.text, request.stream).await
@@ -826,8 +834,6 @@ struct ChatWriter {
     sent: usize,
     text: String,
     reasoning: String,
-    /// The model call whose text was written last.
-    text_call: Option<usize>,
     failed: Option<String>,
 }
 
@@ -852,15 +858,14 @@ impl ChatWriter {
         })
     }
 
-    /// `text`, as the next piece of the content.
-    fn say(&mut self, call: usize, text: String) -> Vec<Frame> {
+    /// `text`, as the next piece of the content. A chunk that does not
+    /// append starts a new model call's paragraph rather than gluing its
+    /// first word to the last call's last one.
+    fn say(&mut self, append: bool, text: String) -> Vec<Frame> {
         let mut text = text;
-        // A model call after a tool batch starts a new paragraph rather than gluing its
-        // first word to the last call's last one.
-        if self.text_call.is_some_and(|last| last != call) && !self.text.is_empty() {
+        if !append && !self.text.is_empty() {
             text.insert_str(0, "\n\n");
         }
-        self.text_call = Some(call);
         self.text.push_str(&text);
         vec![self.chunk(json!({ "content": text }), None)]
     }
@@ -871,14 +876,24 @@ impl Writer for ChatWriter {
         vec![self.chunk(json!({ "role": "assistant", "content": "" }), None)]
     }
 
-    fn fragment(&mut self, fragment: Fragment) -> Vec<Frame> {
-        match fragment.delta {
-            Delta::Text(text) => self.say(fragment.call, text),
-            Delta::Reasoning(text) => {
+    fn event(&mut self, event: TurnEvent) -> Vec<Frame> {
+        match event {
+            TurnEvent::Chunk {
+                artifact: ArtifactKind::Answer,
+                text,
+                append,
+                ..
+            } => self.say(append, text),
+            TurnEvent::Chunk {
+                artifact: ArtifactKind::Reasoning,
+                text,
+                ..
+            } => {
                 self.reasoning.push_str(&text);
                 vec![self.chunk(json!({ "reasoning_content": text }), None)]
             }
             // The agent's own calls: no place on this wire a client would not try to run.
+            // The terminal events say nothing here; `end` writes them.
             _ => Vec::new(),
         }
     }
@@ -889,7 +904,7 @@ impl Writer for ChatWriter {
                 let mut frames = Vec::new();
                 // Answered without a turn (a dedupe hit) still says what it answered.
                 if self.text.is_empty() && !answer.text.is_empty() {
-                    frames.extend(self.say(0, answer.text.clone()));
+                    frames.extend(self.say(false, answer.text.clone()));
                 }
                 frames.push(self.chunk(json!({}), Some("stop")));
                 if self.include_usage {
@@ -1361,8 +1376,8 @@ async fn compact() -> Response {
 
 /// The output item being written now.
 enum Open {
-    /// A message item at this index, written by this model call.
-    Message { index: usize, call: usize },
+    /// A message item at this index, being written.
+    Message { index: usize },
     /// A reasoning item at this index.
     Reasoning { index: usize },
 }
@@ -1506,10 +1521,10 @@ impl ResponseWriter {
         }
     }
 
-    fn text(&mut self, call: usize, text: String) -> Vec<Frame> {
+    fn text(&mut self, append: bool, text: String) -> Vec<Frame> {
         let mut frames = Vec::new();
         let index = match self.open {
-            Some(Open::Message { index, call: open }) if open == call => index,
+            Some(Open::Message { index }) if append => index,
             _ => {
                 frames.extend(self.close());
                 let index = self.output.len();
@@ -1522,7 +1537,7 @@ impl ResponseWriter {
                 });
                 let item_id = item["id"].clone();
                 self.output.push(item.clone());
-                self.open = Some(Open::Message { index, call });
+                self.open = Some(Open::Message { index });
                 frames.push(self.event(
                     "response.output_item.added",
                     json!({ "output_index": index, "item": item }),
@@ -1620,19 +1635,27 @@ impl Writer for ResponseWriter {
         ]
     }
 
-    fn fragment(&mut self, fragment: Fragment) -> Vec<Frame> {
-        let call = fragment.call;
-        match fragment.delta {
-            Delta::Text(text) => self.text(call, text),
-            Delta::Reasoning(text) => self.reasoning(text),
-            Delta::ToolCall { part, name } => {
+    fn event(&mut self, event: TurnEvent) -> Vec<Frame> {
+        match event {
+            TurnEvent::Chunk {
+                artifact: ArtifactKind::Answer,
+                text,
+                append,
+                ..
+            } => self.text(append, text),
+            TurnEvent::Chunk {
+                artifact: ArtifactKind::Reasoning,
+                text,
+                ..
+            } => self.reasoning(text),
+            TurnEvent::Chunk {
+                artifact: ArtifactKind::ToolCall { call, part, name },
+                text: piece,
+                last: false,
+                ..
+            } => {
                 let mut frames = Vec::new();
-                self.call_item((call, part), &name, &mut frames);
-                frames
-            }
-            Delta::Arguments { part, json: piece } => {
-                let mut frames = Vec::new();
-                let index = self.call_item((call, part), "", &mut frames);
+                let index = self.call_item((call, part), &name, &mut frames);
                 let so_far = self.output[index]["arguments"]
                     .as_str()
                     .unwrap_or_default()
@@ -1645,17 +1668,18 @@ impl Writer for ResponseWriter {
                 ));
                 frames
             }
-            Delta::ToolCalled {
-                part,
-                id,
-                name,
-                arguments,
+            TurnEvent::Chunk {
+                artifact: ArtifactKind::ToolCall { call, part, name },
+                text: arguments,
+                last: true,
+                call_id,
+                ..
             } => {
                 let mut frames = Vec::new();
                 let index = self.call_item((call, part), &name, &mut frames);
                 self.calls.retain(|(seen, _)| *seen != (call, part));
                 let item = &mut self.output[index];
-                item["call_id"] = json!(id);
+                item["call_id"] = json!(call_id.unwrap_or_default());
                 item["name"] = json!(format!("{OWN}__{name}"));
                 item["arguments"] = json!(arguments);
                 item["status"] = json!("completed");
@@ -1671,6 +1695,8 @@ impl Writer for ResponseWriter {
                 ));
                 frames
             }
+            // The terminal events say nothing mid-stream; `end` writes them.
+            _ => Vec::new(),
         }
     }
 
@@ -1681,7 +1707,7 @@ impl Writer for ResponseWriter {
                 let said = self.output.iter().any(|item| item["type"] == "message");
                 // Answered without a turn (a dedupe hit) still says what it answered.
                 if !said && !answer.text.is_empty() {
-                    frames.extend(self.text(0, answer.text.clone()));
+                    frames.extend(self.text(false, answer.text.clone()));
                     frames.extend(self.close());
                 }
                 self.status = "completed";
@@ -1804,16 +1830,21 @@ mod tests {
             sent: 0,
             text: String::new(),
             reasoning: String::new(),
-            text_call: None,
             failed: None,
         };
-        writer.fragment(Fragment {
-            call: 1,
-            delta: Delta::Text("looking".into()),
+        writer.event(TurnEvent::Chunk {
+            artifact: ArtifactKind::Answer,
+            text: "looking".into(),
+            append: false,
+            last: false,
+            call_id: None,
         });
-        writer.fragment(Fragment {
-            call: 2,
-            delta: Delta::Text("found".into()),
+        writer.event(TurnEvent::Chunk {
+            artifact: ArtifactKind::Answer,
+            text: "found".into(),
+            append: false,
+            last: false,
+            call_id: None,
         });
         assert_eq!(writer.text, "looking\n\nfound");
     }
