@@ -1,16 +1,16 @@
 //! A [`ToolHost`] whose tools are served over the socket.
 //!
-//! # What is pots's and what is ours
+//! # What is the gateway's and what is ours
 //!
-//! The framing, the token beside the socket and the `hello`/`welcome` handshake are pots's
-//! (`src/core/env-rpc.ts` and `src/agent/tool-host.ts` in the gateway), and the client here
+//! The framing, the token beside the socket and the `hello`/`welcome` handshake are the gateway's
+//! and the client here
 //! speaks them unchanged.
 //!
-//! The two *methods* this host calls are not pots's yet: the live host serves the
+//! The two *methods* this host calls are not the gateway's yet: the live host serves the
 //! execution environment — `exec`, `readTextFile`, `writeFile`, `listDir`, `watch`, … —
 //! and has no "list the agent's tools" or "run the agent's tool" method. Those arrived on
 //! the gateway after the socket was written, and are still moving. So `tool.list` and
-//! `tool.call` are this crate's convention over pots's framing, named in
+//! `tool.call` are this crate's convention over the gateway's framing, named in
 //! [`Methods`] so a host that picks other names can be reached without a recompile, and
 //! the day the host grows a real tool surface the default names change in one line.
 //!
@@ -42,7 +42,7 @@ use crate::error::Error;
 pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// The two methods a tsukuyomi tool host answers. See the [module docs](self) for why they
-/// are not pots's yet.
+/// are not the gateway's yet.
 #[derive(Debug, Clone)]
 pub struct Methods {
     /// The method that lists tool definitions.
@@ -139,7 +139,7 @@ impl ToolHost for SocketToolHost {
             return Ok(definitions.clone());
         }
         // A host that greeted with its catalog has answered already; `tool.list` is for the
-        // ones that greet with pots' frames alone.
+        // ones that greet with the gateway's frames alone.
         let greeted = connection.welcome().tools.clone();
         let definitions = if greeted.is_empty() {
             let value = connection

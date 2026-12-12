@@ -1,5 +1,5 @@
 //! The bridge, end to end, with no bot and no network: a fake web channel that serves the
-//! routes `pots` documents, and a real ACP client on the other end of an in-memory
+//! routes the web channel documents, and a real ACP client on the other end of an in-memory
 //! connection.
 //!
 //! What these tests prove is the mapping, not the shape of any one message: a prompt that
@@ -65,7 +65,7 @@ impl State {
     }
 }
 
-/// A fake pots web channel on a loopback port.
+/// A fake web channel on a loopback port.
 struct Fake {
     base: String,
     state: Arc<State>,

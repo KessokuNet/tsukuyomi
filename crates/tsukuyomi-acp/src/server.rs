@@ -5,10 +5,10 @@
 //! | method | what it does here |
 //! |---|---|
 //! | `initialize` | advertises `loadSession`, and the protocol version it was asked with |
-//! | `session/new` | derives the pots session from the working directory, makes sure it exists, and answers its id |
+//! | `session/new` | derives the session from the working directory, makes sure it exists, and answers its id |
 //! | `session/load` | the same session, its stored conversation replayed as `user_message_chunk` / `agent_message_chunk` |
-//! | `session/prompt` | sends the text to pots, then follows the turn until it ends |
-//! | `session/cancel` | stops following; pots has no way to stop a turn already running in a place |
+//! | `session/prompt` | sends the text to the bot, then follows the turn until it ends |
+//! | `session/cancel` | stops following; the web channel has no way to stop a turn already running in a place |
 //! | `session/update` (out) | `agent_message_chunk`, `agent_thought_chunk`, `tool_call`, `tool_call_update` |
 //!
 //! Not implemented, on purpose: `authenticate` (no auth methods are advertised, because
@@ -20,8 +20,8 @@
 //!
 //! # One prompt at a time, per session
 //!
-//! A pots place runs one turn at a time. A prompt that arrives while a turn is running is
-//! refused with an error rather than queued here, because the queue that matters is pots':
+//! A bot place runs one turn at a time. A prompt that arrives while a turn is running is
+//! refused with an error rather than queued here, because the queue that matters is the place's:
 //! a client that wants to add to a running turn has `session/cancel` and then a new prompt,
 //! which is the same thing the bot's own surfaces do.
 //!
@@ -30,7 +30,7 @@
 //! `session/cancel` stops this bridge from following the turn and answers `cancelled`, as
 //! ACP requires. It cannot stop the bot's turn: the web channel has no cancel for a place.
 //! The turn finishes, its message still lands in the place, and the next prompt finds it in
-//! the history. That is a limitation of today's pots API, not of the mapping, and it goes
+//! the history. That is a limitation of today's web-channel API, not of the mapping, and it goes
 //! away with the real session API the interface in `sessions` is shaped for.
 
 use std::collections::HashMap;
@@ -47,7 +47,7 @@ use crate::sessions::{
     session_for, Message, Session, SessionEvent, Sessions, Subscription, TurnKind,
 };
 
-/// The most of a tool's output that goes into a `tool_call_update`. Pots already cuts a
+/// The most of a tool's output that goes into a `tool_call_update`. The web channel already cuts a
 /// result at 8 000 characters; this is the second cut, for the client's layout.
 pub const RESULT_LIMIT: usize = 8_000;
 
@@ -223,7 +223,7 @@ impl Server {
             )
     }
 
-    /// The session a working directory is, made on the pots side if it is not there.
+    /// The session a working directory is, made on the bot side if it is not there.
     async fn attach(&self, session: Session) -> Result<(), AcpError> {
         self.sessions
             .attach(&session)
@@ -365,7 +365,7 @@ fn message_update(message: &Message) -> acp::SessionUpdate {
     }
 }
 
-/// Send a prompt to pots and stream what the turn does until it ends.
+/// Send a prompt to the bot and stream what the turn does until it ends.
 async fn follow(
     sessions: &Arc<dyn Sessions>,
     id: &acp::SessionId,
@@ -374,7 +374,7 @@ async fn follow(
     timeout: Duration,
     cx: &ConnectionTo<Client>,
 ) -> Result<acp::PromptResponse, AcpError> {
-    // A turn already running in the place refuses this one: pots runs one at a time, and
+    // A turn already running in the place refuses this one: the place runs one at a time, and
     // queueing in the bridge would hide that from the person waiting for an answer.
     let _busy = live
         .busy
@@ -687,7 +687,7 @@ fn title(name: &str, input: &Value) -> String {
     name.to_string()
 }
 
-/// What kind of thing a tool is, by the name pots gives it.
+/// What kind of thing a tool is, by the name the bot gives it.
 fn kind_of(name: &str) -> acp::ToolKind {
     match name {
         "read" => acp::ToolKind::Read,

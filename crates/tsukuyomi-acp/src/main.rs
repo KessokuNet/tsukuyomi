@@ -1,4 +1,4 @@
-//! The `tsukuyomi-acp` program: an ACP agent whose session is a pots session.
+//! The `tsukuyomi-acp` program: an ACP agent whose session is a bot session.
 //!
 //! ```text
 //! tsukuyomi-acp                     speak ACP on stdin and stdout (what an editor spawns)
@@ -92,7 +92,7 @@ struct Arguments {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Report what the bridge can reach: pots, the session's room, the tool host. Nothing is served.
+    /// Report what the bridge can reach: the bot, the session's room, the tool host. Nothing is served.
     Check,
 }
 

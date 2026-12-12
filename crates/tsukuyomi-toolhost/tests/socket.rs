@@ -1,6 +1,6 @@
 //! A tool host on a socket: the greeting, the token beside it, both conventions.
 //!
-//! The server here is a mock — the real host is the pots gateway — but it speaks the frames
+//! The server here is a mock — the real host is the gateway — but it speaks the frames
 //! of `src/core/env-rpc.ts` verbatim, so what this proves is that the client's half of that
 //! wire is right: the token from `<socket>.token` goes in the greeting, the protocol is
 //! echoed back, a call and its answer meet by number, and a refused call is an error rather

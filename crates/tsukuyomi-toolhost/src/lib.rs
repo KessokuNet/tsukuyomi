@@ -5,10 +5,10 @@
 //! makes. In tsukuyomi that host is a socket outside the runtime, because a runtime inside
 //! a container must reach the files, the shell and the programs of the machine it serves.
 //!
-//! * [`protocol`] — the frames, field for field as pots writes them.
+//! * [`protocol`] — the frames, field for field as the gateway writes them.
 //! * [`client`] — connect, greet, call, cancel.
 //! * [`socket`] — [`SocketToolHost`], the [`ToolHost`](tsukuyomi_core::ToolHost) impl, and
-//!   the honest note about which methods are pots's and which are ours yet.
+//!   the honest note about which methods are the gateway's and which are ours yet.
 
 #![forbid(unsafe_code)]
 

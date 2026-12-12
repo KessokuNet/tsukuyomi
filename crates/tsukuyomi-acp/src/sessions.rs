@@ -1,4 +1,4 @@
-//! A pots session as this bridge sees it: an id, a place to read it at, and the five
+//! A bot session as this bridge sees it: an id, a place to read it at, and the five
 //! things a window on it needs.
 //!
 //! # Why an interface and not the web channel's routes
@@ -6,7 +6,7 @@
 //! The routes are how a session is reached **today**; they are not what a session is. The
 //! contract below — attach, send, subscribe, history — is what this bridge depends on, and
 //! it is deliberately smaller than any of the current endpoints: it says nothing about
-//! rooms, messages or form answers. When pots grows a real session API, an implementation
+//! rooms, messages or form answers. When the web channel grows a real session API, an implementation
 //! of [`Sessions`] that speaks it is the whole change here, and the bridge does not move.
 //!
 //! # The id
@@ -47,7 +47,7 @@ pub const DEFAULT_PREFIX: &str = "tsukuyomi";
 /// The longest room name the web channel takes (`ROOM` in its source: 64).
 pub const MAX_ROOM: usize = 64;
 
-/// A pots session: what the bridge addresses, and what the bot can be shown later.
+/// A bot session: what the bridge addresses, and what the bot can be shown later.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Session {
     id: String,
@@ -74,7 +74,7 @@ impl Session {
     /// The session an ACP client asked for by id, as `session/load` does.
     ///
     /// Both `pots:web:#<room>` and a bare `web:#<room>` are understood, because the first
-    /// is what this bridge answers and the second is what pots itself calls the place.
+    /// is what this bridge answers and the second is what the bot itself calls the place.
     pub fn from_id(id: &str) -> Result<Self> {
         let rest = id
             .strip_prefix(ID_PREFIX)
@@ -89,12 +89,12 @@ impl Session {
         &self.id
     }
 
-    /// The pots room, `tsukuyomi-foo`.
+    /// The web-channel room, `tsukuyomi-foo`.
     pub fn room(&self) -> &str {
         &self.room
     }
 
-    /// The pots place, `web:#tsukuyomi-foo`: the conversation id the bot keeps.
+    /// The bot place, `web:#tsukuyomi-foo`: the conversation id the bot keeps.
     pub fn place(&self) -> &str {
         &self.place
     }
@@ -103,7 +103,7 @@ impl Session {
 /// The prefix of a session id: it says which side owns the session.
 pub const ID_PREFIX: &str = "pots:";
 
-/// The prefix of a place address, as pots writes it.
+/// The prefix of a place address, as the bot writes it.
 pub const PLACE_PREFIX: &str = "web:#";
 
 /// The session for a working directory, under `prefix`.
@@ -239,7 +239,7 @@ pub enum SessionEvent {
     Turn {
         /// Which line of the turn it is.
         kind: TurnKind,
-        /// The line's data, as pots masked and cut it.
+        /// The line's data, masked and cut before it left the gateway.
         data: Value,
     },
     /// A wake was decided for the session.
@@ -266,14 +266,14 @@ pub trait Subscription: Send {
     fn last_id(&self) -> Option<u64>;
 }
 
-/// What the bridge needs from pots, and nothing more.
+/// What the bridge needs from the bot, and nothing more.
 ///
-/// This is the contract a real pots session API has to meet. It is five methods because a
+/// This is the contract a real bot session API has to meet. It is five methods because a
 /// window needs five things: to make sure the session exists, to say something in it, to
 /// hear what it does, to read what it did, and to know how to name it.
 #[async_trait]
 pub trait Sessions: Send + Sync {
-    /// Make sure the session exists on the pots side, creating what is missing.
+    /// Make sure the session exists on the bot side, creating what is missing.
     ///
     /// Called before a prompt, so that a session with no messages yet is still a session
     /// the bot can be shown.
@@ -302,7 +302,7 @@ pub struct WebSessions {
 }
 
 impl WebSessions {
-    /// The sessions of the channel `pots` points at.
+    /// The sessions of the channel this bridge points at.
     pub fn new(pots: Pots) -> Self {
         Self { pots }
     }

@@ -348,7 +348,7 @@ async fn read(reader: &mut BufReader<OwnedReadHalf>) -> Result<Frame> {
 }
 
 /// The socket a tool server listens on without being told: the user's runtime directory,
-/// beside pots' own sockets.
+/// beside the gateway's sockets.
 pub fn default_socket() -> PathBuf {
     if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
         return PathBuf::from(runtime).join("tsukuyomi-tools.sock");
@@ -374,7 +374,7 @@ fn runtime_directory() -> Option<PathBuf> {
     None
 }
 
-/// `<socket>.token`: where pots keeps the token that goes beside the socket.
+/// `<socket>.token`: where the token that goes beside the socket is kept.
 pub fn token_path(socket: &Path) -> PathBuf {
     let mut path = socket.as_os_str().to_owned();
     path.push(".token");

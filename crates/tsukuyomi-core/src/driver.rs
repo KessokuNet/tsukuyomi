@@ -323,7 +323,7 @@ impl<'a> Driver<'a> {
 
     /// One summarization call over `span`: the span serialized as a transcript,
     /// fitted to the window by dropping its oldest lines (saying so in the
-    /// request, as pots tells the reader of the summary), answered in the
+    /// request, as the reader of the summary is told), answered in the
     /// shape [`compact::SUMMARY_SHAPE`] asks for. An empty answer is a
     /// failure, not a summary: folding a span into nothing would lose it
     /// silently.

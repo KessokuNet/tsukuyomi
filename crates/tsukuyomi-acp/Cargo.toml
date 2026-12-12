@@ -1,6 +1,6 @@
 [package]
 name = "tsukuyomi-acp"
-description = "An ACP agent that lends Zed (or any ACP client) a pots session: prompts go to the bot's web channel, and what the turn does streams back."
+description = "An ACP agent that lends Zed (or any ACP client) a bot session: prompts go to the bot's web channel, and what the turn does streams back."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

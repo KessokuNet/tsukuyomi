@@ -1,15 +1,15 @@
-//! The wire, as `src/core/env-rpc.ts` of the pots gateway writes it.
+//! The wire, as the gateway writes it.
 //!
 //! One JSON object per line, both ways. A caller says who it is (`hello`), the host answers
 //! (`welcome`) or refuses (`bye`), and calls cross by number: `call` with an `id`,
 //! `result` with the same `id`, `event` frames for anything that arrives before the
 //! answer, `cancel` to stop waiting.
 //!
-//! These are pots' own frames, field for field, because the socket they travel on is pots's
+//! These are the gateway's own frames, field for field, because the socket they travel on is the gateway's
 //! ([`crate::socket`] says what a tsukuyomi tool host adds to them). Two fields of `welcome`
-//! are ours and not pots's — the host's name and the tools it serves, so that a client has
+//! are ours and not the gateway's — the host's name and the tools it serves, so that a client has
 //! the catalog the moment it is greeted — and both are optional, so a host that writes
-//! pots' greeting unchanged still satisfies this file.
+//! the greeting unchanged still satisfies this file.
 
 use serde::{Deserialize, Serialize};
 
@@ -58,7 +58,7 @@ pub enum Frame {
         #[serde(default)]
         commands: Vec<String>,
         /// What the host calls itself: the name the agent prefixes its tools with when it
-        /// merges several hosts into one catalog. Added after pots' frames were written, so
+        /// merges several hosts into one catalog. Added after the original frames were written, so
         /// optional and ignored by a host or client that does not know it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         host_name: Option<String>,

@@ -2,7 +2,7 @@
 //!
 //! # Why this is here when the bridge runs no tools
 //!
-//! Today the turn is pots': its tools are the bot's, and they run where the bot's tool host
+//! Today the turn is the bot's: its tools are the bot's, and they run where the bot's tool host
 //! is. The next step is a turn that tsukuyomi runs itself, inside the checkout the editor is
 //! looking at, and that turn needs tools too. The rule that makes it worth having is the
 //! repository's, not this crate's: **tools are not process I/O**. They are behind

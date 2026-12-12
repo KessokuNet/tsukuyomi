@@ -1,9 +1,9 @@
-//! The pots side, as HTTP: the bot's web channel, its rooms, their messages and their
+//! The bot side, as HTTP: its web channel, its rooms, their messages and their
 //! stream.
 //!
 //! # The routes
 //!
-//! Every one of these is served by `src/channels/web/index.ts` in the pots repository, at
+//! Every one of these is served by the bot's web channel at
 //! `<base>` (`http://100.123.127.111:8787` on the tailnet, or whatever `--pots` says):
 //!
 //! | method and path | answer | used for |
@@ -364,7 +364,7 @@ pub enum Frame {
     Turn {
         /// Which line of the work bus.
         kind: String,
-        /// The journal line's data, masked and cut by pots before it ever left the gateway.
+        /// The journal line's data, masked and cut before it ever left the gateway.
         event: Value,
     },
     /// A wake: the turn was decided to start, or not to.
