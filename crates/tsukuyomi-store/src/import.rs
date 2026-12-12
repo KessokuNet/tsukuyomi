@@ -147,19 +147,27 @@ struct AboutRow {
 }
 
 /// Read `export` and write what the first slice converts.
+///
+/// The file is streamed line by line, not read into one string: a full dump is a few gigabytes of
+/// text and the machine that runs the import has other things on it. A line is still whole — pots
+/// writes one `INSERT` per line, some of them megabytes long — so the scan below is unchanged.
 pub async fn run<C>(store: &TypedStore<C>, export: &Path, options: &Options) -> Result<Report>
 where
     C: surrealdb::Connection,
 {
-    let text = std::fs::read_to_string(export)
+    let file = std::fs::File::open(export)
         .map_err(|error| Error::Store(format!("reading {}: {error}", export.display())))?;
+    let reader = std::io::BufReader::new(file);
     let mut report = Report::default();
     let mut logs: BTreeMap<String, Vec<LogRow>> = BTreeMap::new();
     let mut pis: Vec<PiRow> = Vec::new();
     let mut about: Vec<AboutRow> = Vec::new();
 
     let mut table = String::new();
-    for line in text.lines() {
+    for line in std::io::BufRead::lines(reader) {
+        let line = line
+            .map_err(|error| Error::Store(format!("reading {}: {error}", export.display())))?;
+        let line = line.as_str();
         if let Some(name) = line.strip_prefix("-- TABLE DATA: ") {
             table = name.trim().to_string();
             continue;

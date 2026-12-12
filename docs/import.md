@@ -253,8 +253,8 @@ imported transcript — which is what a conversation with history and no checkpo
 `tsukuyomi import --export pots-slice.surql` against a scratch database
 (`tsukuyomi_typetest/pots_import_real`), on a real slice cut out of the export: the first
 `pots_gw_messages` INSERT line, every `pi_conversations` row, and one `pi_entries` line. The
-slice is used because the full export's log is ~11k messages across 19 places and the first slice
-is about the mapping, not the volume; the same command takes the whole dump.
+slice is small enough to hold one row of it beside the row it became, which is what this section
+is for; the whole dump has been run as well, and its counts are in “The whole dump, run” below.
 
 ```
 import: pots export on tsukuyomi_typetest/pots_import_real
@@ -282,10 +282,10 @@ import: pots export on tsukuyomi_typetest/pots_import_real
 
 Converted: 9 log conversations and their 995 messages with text, 520 senders as `person` rows
 (8 distinct addresses), 761 `pots:<rid>` conversations, 21 `pots_about` edges, and the `place` rows
-those 9 conversations point at. Not converted, and why: 5 messages with no
-`text` field at all (`discord:#1032599583668322314`'s 5 messages all lack it, so that conversation
-exists with 0 entries and the report counts them as `with no text`), 1,000 `pi_entries` rows,
-which are a diagnostic by design.
+those 9 conversations point at. Not converted, and why: 5 messages whose `text` is empty
+(`discord:#1032599583668322314`'s 5 messages all are, so that conversation exists with 0 entries
+and the report counts them as `with no text`), 1,000 `pi_entries` rows, which are a diagnostic by
+design.
 
 Why 8 senders and not 9: among the 1,000 messages, 525 are not the bot's and name 9 distinct
 addresses — but one of those addresses (`discord:@1032599762622500937`) appears only on messages
@@ -298,8 +298,8 @@ The check that the archive can be **continued**, not only read: every imported c
 entries were numbered 0..n-1 in time order, so a turn can be appended. On the scratch database,
 `SELECT conversation, count() AS n, math::min(seq) AS lo, math::max(seq) AS hi FROM entry GROUP BY
 conversation` answers `lo: 0` and `hi: n - 1` for all 8 conversations that hold entries (651, 248,
-38, 27, 23, 6, 1, 1 — 995 together); the ninth place's 5 messages carry no `text`, so it holds
-none. `tests/import.rs` proves the same thing through the loop's
+38, 27, 23, 6, 1, 1 — 995 together); the ninth place's 5 messages have an empty `text`, so it
+holds none. `tests/import.rs` proves the same thing through the loop's
 own store rather than by counting: it loads an imported conversation with `TypedRunStore::load`
 and saves one more turn over it, which `check_prefix` refuses unless the imported entries are
 contiguous from 0. Its slice deliberately carries pots-sized `seq` values (11152…), so a
@@ -309,6 +309,63 @@ The second run over the same export writes nothing: it reports `770 already past
 writes 0 entries, and leaves the 995 as they were — that is `sweep:import.mark`, and it is what
 makes the run resumable rather than repeatable.
 
+## The whole dump, run
+
+The same command over the whole export: `zcat` of the 654 MB dump above makes 1,832 MiB of text
+in 332 tables, and it was converted into a fresh scratch database
+(`tsukuyomi_typetest/pots_import_full`) on 2026-12-12. The converter streams the file line by
+line rather than reading it into one string: a single 1.8 GiB string is most of what this machine
+has free, and the run needs the rest for the database and the page cache. It held about 53 MiB
+resident, so the longest line in the dump — 8.3 MiB — sets the peak rather than the file.
+
+```
+import: pots export on tsukuyomi_typetest/pots_import_full
+  log conversations:            19
+    written:                    19
+  log messages:                 13122
+    with no text (no entry):    135
+    unreadable (not converted): 0
+    entries written:            12987
+    entries with a sender:      6642
+  persons (senders):            15
+    newly created:              15
+  pi_conversations:             761
+    unreadable (not converted): 0
+    written as pots:<rid>:      761
+    naming a parent:            0
+    parent not in the export:   0
+  pi_entries (counted only):    184540
+  pots_about edges:             21
+    written verbatim:           21
+    unreadable (not written):   0
+  already past the mark:        0
+  sweep:import mark:            web:#reading-images-should-show-image-in-the
+```
+
+Converted: 19 log conversations (one per `place`) and their 12,987 entries, 6,642
+senders as `person` rows (15 distinct addresses), 761 `pots:<rid>` conversations, 21 `pots_about`
+edges, and the 19 `place` rows those conversations point at. Nothing in the dump was unreadable:
+`unreadable (not converted)` is 0 for the log and for `pi_conversations`, and no `about` edge was
+lost, so the shapes the slice never carried (14 `pots_gw_messages` INSERT lines instead of one,
+185 `pi_entries` lines instead of one) needed no new rule. The run took 2m57s.
+
+135 messages write no entry because their `text` is empty. They are spread over six of the
+nineteen places — 97 of them in `discord:#1472557069511950390` — and the five in
+`discord:#1032599583668322314` are that conversation's only messages, which is why it is the one
+log conversation with no entries. The slice was cut from the export's first `pots_gw_messages`
+line, which is why it carries exactly those five and one empty conversation.
+
+The same database checks as the slice, over all 780 conversations: every one of the 18 that hold
+entries is numbered 0..n-1 in time order (`lo: 0`, `hi: n - 1`; sizes 6692, 2613, 1313, 1030,
+533, 316, 248, 68, 38, 33, 27, 26, 23, 16, 6, 3, 1, 1 — 12,987 together), `entry_count` equals
+the rows each one holds, `role = "user" AND sender = NONE` is 0 (6,642 user entries against
+6,345 assistant), and `pots_about` holds 21 edges of which 5 carry `at`. `pi_entries` counts
+184,540 — the same row count the restore check found.
+
+The second run over the same export writes nothing: `already past the mark: 780`, 0 entries, 0
+persons, and the 12,987 entries stay as they were. It rewrites the 21 `pots_about` edges, which
+are keyed by pots' own ids and are written before the mark is consulted.
+
 ## What is not done, and why
 
 - **The converter has its first slice.** `tsukuyomi import` reads a pots export, writes the log
@@ -317,23 +374,27 @@ makes the run resumable rather than repeatable.
   edges into `pots_about`, and counts `pi_entries` without writing them
   (`crates/tsukuyomi-store/src/import.rs`). The memory and artifact conversion is not in it yet,
   the `about`/`cited` edges that need them are not either, and neither is the preserved-data
-  fixture: a real slice of `pots_gw_*`, `pi_*` and `about` has been run through it into a scratch
-  database, and the counts are in “The first slice, run” above, but the full cutover is cappy's to
-  call.
-- **The `pi_entries` restore ran; the rest has not.** The export is on this host
-  (`/home/kaguya/tsukuyomi-migration-backup/kaguya-20261211T182700Z.surql.gz`, 654 MB, gzip
-  verified, `OPTION IMPORT` dump). Its `pi_entries` rows were imported into
+  fixture: a real slice of `pots_gw_*`, `pi_*` and `about` and then the whole export have both
+  been run through it into scratch databases, and the counts are in “The first slice, run” and
+  “The whole dump, run” above, but the full cutover is cappy's to call.
+- **Nothing of the export is left unread; what is left is where it goes.** The export is on this
+  host (`/home/kaguya/tsukuyomi-migration-backup/kaguya-20261211T182700Z.surql.gz`, 654 MB,
+  gzip verified, `OPTION IMPORT` dump). Its `pi_entries` rows were imported into
   `tsukuyomi_typetest/pots_restore` to check the counter's row count against the table — 184,540
-  either way — and that database is a scratch check, not the preserved-data fixture. Restoring the
-  whole export and checking that recall finds the same facts afterwards is still to do.
+  either way — and the whole dump has been converted into `tsukuyomi_typetest/pots_import_full`
+  with the counts above. Both are scratch databases, not the preserved-data fixture: restoring
+  into the destination cappy names, and checking that recall finds the same facts afterwards, is
+  still to do.
 
 ## Idempotency and resuming
 
 A row is keyed by its pots id, so importing the same export twice updates rather than
 duplicates. Progress is a `sweep:import` row holding the last source id committed — its `mark`
 column, which 0013 adds because 0011's `at` is a datetime and an import walks ids, not time. A
-run that stops resumes after that id. The report lists converted, skipped, and lost fields with the row
-ids.
+run that stops resumes after that id. A run that finished holds its largest key, so the next run
+over a *later* export takes nothing below it: this is a migration, not a sync. A second export
+goes into a database of its own, or its mark is dropped first — which is what the reimport step
+in `tests/import.rs` does. The report lists converted, skipped, and lost fields with the row ids.
 
 ## Non-runtime tables
 
