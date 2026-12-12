@@ -4,8 +4,14 @@
 #
 # ```sh
 # podman build -t tsukuyomi .            # or: docker build -t tsukuyomi .
-# podman run --rm tsukuyomi --version
+# podman run --rm \
+#   -v $PWD/tsukuyomi.toml:/etc/tsukuyomi/tsukuyomi.toml:Z,ro tsukuyomi --version
 # ```
+#
+# The mount is in every command, `--version` included: the binary reads its configuration before
+# it parses its arguments, and this image carries none. `:Z` relabels the file for a host with
+# SELinux, where a file bind-mounted without a label is not readable by the container; a host
+# without it ignores the label.
 #
 # The image carries no configuration and no secret. `tsukuyomi.toml` is mounted at
 # /etc/tsukuyomi/tsukuyomi.toml (that is TSUKUYOMI_CONFIG's default here), and every credential
@@ -54,6 +60,13 @@ ENV RUSTC_WRAPPER=sccache \
     SCCACHE_IDLE_TIMEOUT=0
 
 WORKDIR /src
+
+# Two crates at a time, not one per core: `surrealdb-core` is the largest crate here and a
+# parallel release build of it plus its neighbours is what gets killed on a box with 8 GB (the
+# build that produced this line died with `sccache: Compiler killed by signal 9`). Pass
+# `--build-arg CARGO_BUILD_JOBS=` to use more room on a bigger builder.
+ARG CARGO_BUILD_JOBS=2
+ENV CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}
 
 # The whole workspace, because a crate's build depends on its siblings' sources, not only on
 # their manifests. `Cargo.lock` is part of it: the build is `--locked`, so a layer without the
