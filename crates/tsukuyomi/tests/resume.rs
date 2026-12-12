@@ -111,6 +111,43 @@ fn a_turn_killed_after_its_tools_finishes_with_the_tools_run_once() {
 }
 
 #[test]
+fn a_turn_killed_mid_batch_runs_each_tool_once() {
+    let directory = a_directory("mid-batch");
+    let log = directory.join("tools.log");
+
+    // Process 1: the model calls `note` twice in one batch; the process dies
+    // after the first call is answered and checkpointed, before the second runs.
+    let first = a_half("__offline-mid", &directory);
+    assert!(
+        first.contains("started status=Suspended model_calls=1 tool_batches=1"),
+        "the first process started the run and stopped mid-batch:\n{first}"
+    );
+    assert_eq!(lines(&log), 1, "only the first call ran");
+    let stored = std::fs::read_to_string(directory.join("store").join("offline.json"))
+        .expect("the store has the conversation");
+    assert!(stored.contains("\"run\""), "a mid-batch checkpoint is on disk");
+
+    // Process 2: resumes mid-batch. The first call must not run again; the
+    // second runs once; then the model is asked with both results behind it.
+    let second = a_half("__offline-finish-two", &directory);
+    assert!(
+        second.contains("resumed status=Done"),
+        "the second process resumed the run in flight:\n{second}"
+    );
+    assert!(
+        second.contains("tool result present: true"),
+        "the model was asked after both results:\n{second}"
+    );
+    let written = std::fs::read_to_string(&log).expect("the tool log");
+    assert_eq!(written.matches("note: first").count(), 1, "the first call ran once: {written}");
+    assert_eq!(written.matches("note: second").count(), 1, "the second call ran once: {written}");
+    assert_eq!(lines(&log), 2, "two calls, each exactly once across both processes");
+    let stored = std::fs::read_to_string(directory.join("store").join("offline.json"))
+        .expect("the store has the conversation");
+    assert!(!stored.contains("\"run\""), "the finished run is cleared");
+}
+
+#[test]
 fn finishing_a_turn_that_was_never_started_says_so_by_doing_all_of_it_once() {
     let directory = a_directory("no-half");
 

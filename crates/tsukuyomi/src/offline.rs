@@ -36,6 +36,30 @@ pub const PROMPT: &str = "Write one note.";
 /// What the stub model says once the note is written.
 pub const ANSWER: &str = "wrote the note once";
 
+/// A model that calls `note` twice in one batch, for the mid-batch kill test:
+/// the first process dies after the first call's checkpoint, and the second must
+/// run only the second call.
+pub struct TwoNoteModel;
+
+#[async_trait]
+impl Model for TwoNoteModel {
+    async fn complete(&self, request: CompletionRequest) -> Result<ModelReply> {
+        println!(
+            "offline-model: asked with {} messages, tool result present: {}",
+            request.chat_history.len(),
+            has_tool_result(&request)
+        );
+        if has_tool_result(&request) {
+            Ok(ModelReply::text(ANSWER).with_usage(Usage::default()))
+        } else {
+            ModelReply::tool_calls(vec![
+                ("call-1", "note", serde_json::json!({ "text": "first" })),
+                ("call-2", "note", serde_json::json!({ "text": "second" })),
+            ])
+        }
+    }
+}
+
 /// A model that answers from the request alone.
 pub struct OfflineModel;
 
@@ -144,6 +168,47 @@ impl Directory {
     pub fn log(&self) -> PathBuf {
         self.root.join("tools.log")
     }
+}
+
+/// Run the two-note turn to just after its first tool call is answered and
+/// checkpointed — mid-batch, second call still open — then stop.
+pub async fn mid(root: impl AsRef<Path>) -> stable_eyre::Result<Outcome> {
+    drive_two(root.as_ref(), Stop::AfterFirstToolCall).await
+}
+
+/// Run the two-note turn to `Done`, resuming whatever the store holds.
+pub async fn finish_two(root: impl AsRef<Path>) -> stable_eyre::Result<Outcome> {
+    drive_two(root.as_ref(), Stop::AtDone).await
+}
+
+async fn drive_two(root: &Path, stop: Stop) -> stable_eyre::Result<Outcome> {
+    let directory = Directory::new(root)?;
+    let store = directory.store();
+    let host = NoteToolHost::new(directory.log());
+    let model = TwoNoteModel;
+    let spec = RunSpec {
+        preamble: Some(
+            "You are the offline half of a resumption test. Call `note` twice, then answer."
+                .to_string(),
+        ),
+        ..RunSpec::default()
+    };
+    let config = RunConfig::new(spec).with_tools(&host.definitions().await?)?;
+    let outcome = Driver::new(&model, &host, &store)
+        .drive(CONVERSATION, &config, PROMPT, stop)
+        .await?;
+    println!(
+        "offline: {} status={:?} model_calls={} tool_batches={}",
+        if outcome.resumed { "resumed" } else { "started" },
+        outcome.status,
+        outcome.model_calls,
+        outcome.tool_batches
+    );
+    match &outcome.response {
+        Some(response) => println!("offline: answer: {}", response.output()),
+        None => println!("offline: left in flight, checkpointed"),
+    }
+    Ok(outcome)
 }
 
 /// Run the offline turn to just after its first tool batch is checkpointed, then stop.

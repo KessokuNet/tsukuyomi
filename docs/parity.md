@@ -163,7 +163,7 @@ And one working rule, in `AGENTS.md`: one cargo job at a time, through pueue.
 | pots | tsukuyomi | status |
 | --- | --- | --- |
 | The loop and its checkpoint rule | `tsukuyomi-core`: `driver.rs`, `run.rs` | Runs |
-| Resumption across a process restart | `tests/resume.rs`: two processes, one tool call | Runs |
+| Resumption across a process restart | `tests/resume.rs`: two processes, one tool call; and a two-call batch killed mid-batch — each call's effect happens once, the checkpoint is saved after every call (`driver.rs`) | Runs |
 | Model provider | rig's client per `api_type`: `openai_chat`, `anthropic_messages` | Runs: complete replies, and rig's stream when a turn is watched |
 | Streaming | `Model::stream` (text, reasoning, tool-argument fragments, the call written whole) → driver `Fragment`s → `Hub::watch` → A2A `message/stream` and `/v1` SSE | Runs on A2A and `/v1`; the terminal and Discord do not render deltas (decision 5); no abort mid-stream |
 | Bot definition: persona, responsibilities, skills | `prompt.rs`: a Tera template (built in, or the bot folder's `prompt.md.tera`) over the name, the folder's `AGENTS.md`, the conversation's platform and the `<available_skills>` catalog from `turul-agent-skills` (the folder's `skills/`, then `~/.agents/skills`, and the skills tsukuyomi ships, last), rebuilt for every new run; a skill with `metadata: platform` is listed only on that platform | Runs; one shipped skill, `discord` |

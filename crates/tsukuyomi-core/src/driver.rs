@@ -7,8 +7,9 @@
 //!    its first model call (a crash then costs a prompt, not the prompt and a call);
 //! 2. on [`Step::Model`], ask the [`Model`] — to stream, when the drive has a watcher
 //!    ([`Driver::with_events`]), which changes what leaves early and nothing that is
-//!    saved; on [`Step::Tools`], run every call through the [`ToolHost`], then
-//!    [`settle`](crate::run::ToolBatch::settle) and **save**;
+//!    saved; on [`Step::Tools`], run each call through the [`ToolHost`], answer it in
+//!    the run, and **save** — after every call, not after the batch — then
+//!    [`settle`](crate::run::ToolBatch::settle) the closed batch and save again;
 //! 3. on [`Step::Done`], clear the checkpoint, append the turn to the conversation, and
 //!    hand back rig's final response.
 //!
@@ -19,7 +20,9 @@
 //! tool result is what the model reads next.
 //!
 //! A run that stops anywhere else resumes from the last saved boundary. rig re-issues the
-//! model call (safe: it costs tokens), never the tool (not safe: it is a side effect).
+//! model call (safe: it costs tokens), never a tool that already ran (not safe: it is a
+//! side effect) — and because the save is per call, that holds inside a batch too: a
+//! crash between two calls resumes with the first answered and the rest open.
 //!
 //! # What the model reads, and what is kept
 //!
@@ -49,6 +52,10 @@ pub enum Stop {
     /// leaving the run in flight. This is what a test uses to end a process at the exact
     /// place a restart has to be survivable.
     AfterFirstToolBatch,
+    /// Stop immediately after the first tool *call* of the first batch is executed,
+    /// answered and checkpointed — mid-batch, with the rest still open. The seam the
+    /// two-call offline turn uses to prove a crash there re-runs nothing.
+    AfterFirstToolCall,
 }
 
 /// How a drive ended.
@@ -213,36 +220,57 @@ impl<'a> Driver<'a> {
                 }
                 Step::Tools(mut batch) => {
                     tool_batches += 1;
-                    let mut results = Vec::new();
-                    for call in batch.open() {
+                    let calls = batch.open();
+                    let total = calls.len();
+                    for (position, call) in calls.into_iter().enumerate() {
                         if call.malformed {
                             batch.skip_malformed(call.index)?;
-                            continue;
+                        } else {
+                            // A tool that fails is a fact the model should see, not a dead
+                            // run: the failure becomes the call's result.
+                            let result = self.host.execute(&call.name, &call.arguments).await;
+                            // What arrived while the tools ran rides on the last result.
+                            let arrived = if position + 1 == total {
+                                self.steer.map(|steer| steer())
+                            } else {
+                                None
+                            };
+                            let arrived = arrived.flatten();
+                            match (result, arrived) {
+                                (Ok(result), None) => batch.answer(call.index, result)?,
+                                (Err(error), None) => batch.fail(call.index, error.to_string())?,
+                                (Ok(result), Some(arrived)) => batch.answer_text(
+                                    call.index,
+                                    format!("{result}\n\n[arrived while you worked]\n{arrived}"),
+                                )?,
+                                (Err(error), Some(arrived)) => batch.fail(
+                                    call.index,
+                                    format!("{error}\n\n[arrived while you worked]\n{arrived}"),
+                                )?,
+                            }
                         }
-                        // A tool that fails is a fact the model should see, not a dead run:
-                        // the failure becomes the call's result.
-                        let result = self.host.execute(&call.name, &call.arguments).await;
-                        results.push((call.index, result.map_err(|error| error.to_string())));
-                    }
-                    // What arrived while the tools ran rides on the last result.
-                    let arrived = match (results.is_empty(), self.steer) {
-                        (false, Some(steer)) => steer(),
-                        _ => None,
-                    };
-                    let last = results.len().saturating_sub(1);
-                    for (position, (index, result)) in results.into_iter().enumerate() {
-                        let arrived = arrived.as_deref().filter(|_| position == last);
-                        match (result, arrived) {
-                            (Ok(result), None) => batch.answer(index, result)?,
-                            (Err(error), None) => batch.fail(index, error)?,
-                            (Ok(result), Some(arrived)) => batch.answer_text(
-                                index,
-                                format!("{result}\n\n[arrived while you worked]\n{arrived}"),
-                            )?,
-                            (Err(error), Some(arrived)) => batch.fail(
-                                index,
-                                format!("{error}\n\n[arrived while you worked]\n{arrived}"),
-                            )?,
+                        // Answer in rig, then save — after this call, before the next.
+                        // A crash here resumes mid-batch with this call answered, so its
+                        // effect happens once; the calls after it have not run yet.
+                        for answer in batch.take_answers() {
+                            run.apply_answer(answer)?;
+                        }
+                        let checkpoint = run.checkpoint();
+                        self.store
+                            .save(conversation, TurnState::in_flight(&checkpoint, &history))
+                            .await?;
+                        if stop == Stop::AfterFirstToolCall
+                            && tool_batches == 1
+                            && position == 0
+                        {
+                            return Ok(Outcome {
+                                resumed,
+                                status: Status::Suspended,
+                                model_calls,
+                                tool_batches,
+                                response: None,
+                                compaction,
+                            });
                         }
                     }
                     let checkpoint = batch.settle(run)?;

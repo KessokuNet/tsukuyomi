@@ -88,6 +88,28 @@ enum Command {
         #[arg(long, value_name = "DIR")]
         dir: PathBuf,
     },
+
+    /// Hidden, for `cargo test`: drive a two-call turn to just after its first tool
+    /// call is answered and checkpointed (mid-batch), then exit.
+    ///
+    /// The turn is the two-note one in `crates/tsukuyomi/src/offline.rs`: a stub
+    /// model that calls `note` twice in one batch, so a crash there must not
+    /// re-run the first call.
+    #[command(name = "__offline-mid", hide = true)]
+    OfflineMid {
+        /// Where the turn's store and its tool log live.
+        #[arg(long, value_name = "DIR")]
+        dir: PathBuf,
+    },
+
+    /// Hidden, for `cargo test`: finish the two-note turn, resuming whatever the
+    /// store holds — mid-batch or not.
+    #[command(name = "__offline-finish-two", hide = true)]
+    OfflineFinishTwo {
+        /// Where the turn's store and its tool log live.
+        #[arg(long, value_name = "DIR")]
+        dir: PathBuf,
+    },
 }
 
 #[tokio::main]
@@ -107,6 +129,14 @@ async fn main() -> stable_eyre::Result<()> {
         }
         Command::OfflineFinish { dir } => {
             tsukuyomi::offline::finish(&dir).await?;
+            Ok(())
+        }
+        Command::OfflineMid { dir } => {
+            tsukuyomi::offline::mid(&dir).await?;
+            Ok(())
+        }
+        Command::OfflineFinishTwo { dir } => {
+            tsukuyomi::offline::finish_two(&dir).await?;
             Ok(())
         }
     }

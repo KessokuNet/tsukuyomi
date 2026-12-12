@@ -217,6 +217,26 @@ impl Run<Unsettled> {
         }
     }
 
+    /// Apply one tool answer to the run in flight, leaving the batch open.
+    ///
+    /// Rig's `answer` marks that slot `Answered` and stays in
+    /// `ExecutingTools`, so a checkpoint taken now resumes with only the calls
+    /// still open. This is the per-call boundary the driver saves after each
+    /// tool executes: a step already applied is never re-issued.
+    pub fn apply_answer(&mut self, answer: ToolAnswer) -> Result<()> {
+        Ok(self.inner.answer(answer)?)
+    }
+
+    /// The run as it stands, persistable mid-batch.
+    ///
+    /// Unlike [`Run::checkpoint`](Run<Settled>::checkpoint), which is only
+    /// available settled, this clones the inner run in whatever state it is in:
+    /// after [`apply_answer`](Self::apply_answer) the answered slots stay
+    /// answered across a restart, and `next_step` re-issues only the open ones.
+    pub fn checkpoint(&self) -> Checkpoint {
+        Checkpoint { inner: self.inner.clone() }
+    }
+
     /// Feed back the turn the model answered the last [`Step::Model`] with.
     pub fn accept(&mut self, reply: ModelReply) -> Result<ModelTurnOutcome> {
         let policy = self.policy.take().ok_or(Error::NoModelCall)?;
@@ -325,6 +345,21 @@ impl ToolBatch {
         self.answers.len()
     }
 
+    /// Whether every call of the batch has been answered.
+    pub fn complete(&self) -> bool {
+        self.calls.iter().all(Option::is_none)
+    }
+
+    /// The answers recorded so far, drained.
+    ///
+    /// The driver applies these to the run after each call and checkpoints, so
+    /// a crash between calls loses at most the call in flight — never one that
+    /// already ran. Draining is what keeps an answer from being applied twice:
+    /// rig refuses an answer for a slot that is already answered.
+    pub fn take_answers(&mut self) -> Vec<ToolAnswer> {
+        std::mem::take(&mut self.answers)
+    }
+
     /// Answer call `index` with a JSON result.
     pub fn answer(&mut self, index: usize, result: serde_json::Value) -> Result<()> {
         self.answer_text(index, result.to_string())
@@ -400,9 +435,15 @@ impl ToolBatch {
             return Err(Error::OpenToolCall { index });
         }
         let Run { mut inner, .. } = run;
-        // rig applies the batch all-or-none; a wrong turn or a foreign answer is refused
-        // here rather than committed half way.
-        inner.answer_all(self.answers)?;
+        // Answers the driver already applied one by one are drained from this
+        // batch, and rig completed the batch when the last of them landed —
+        // applying an empty set to a settled run would be a protocol error, so
+        // only what remains unapplied is applied here.
+        if !self.answers.is_empty() {
+            // rig applies the batch all-or-none; a wrong turn or a foreign answer is refused
+            // here rather than committed half way.
+            inner.answer_all(self.answers)?;
+        }
         Ok(Checkpoint { inner })
     }
 
@@ -419,11 +460,15 @@ impl ToolBatch {
     }
 }
 
-/// A run at a boundary, in the only form that may be written down.
+/// A run, in the only form that may be written down.
 ///
-/// Made by [`Run::checkpoint`] (a run that has not executed anything yet) or by
-/// [`ToolBatch::settle`] (a run whose tool batch is closed). Both are boundaries: rig's
-/// next step after loading one is a model call, never a tool call it already ran.
+/// Made by [`Run::checkpoint`](Run<Settled>::checkpoint) (a run that has not executed
+/// anything yet), by [`Run::checkpoint`](Run<Unsettled>::checkpoint) mid-batch (some
+/// calls answered, the rest still open in rig's slots), or by
+/// [`ToolBatch::settle`] (a run whose tool batch is closed). Loading one and stepping
+/// it re-issues only what has not run: a settled checkpoint's next step is a model
+/// call, a mid-batch one's is the still-open tool calls — an answered call is never
+/// re-issued, which is what makes per-call checkpointing safe.
 #[derive(Debug, Clone)]
 pub struct Checkpoint {
     inner: AgentRun,
