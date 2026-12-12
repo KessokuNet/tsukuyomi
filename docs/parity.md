@@ -97,7 +97,7 @@ Eight, and each one changes what counts as "needed".
     against one threshold and a verdict with an error wakes the bot rather than
     swallowing the message. `off`, and no `[judge]` at all, is pots' default:
     every message wakes the bot, and the bot decides whether to say anything.
-    All of it runs: a chat profile or `main`, or a classifier profile —
+    All of it runs: a chat profile or `main`, or a classifier profile (`kind = "decisions"`, or unset and implied by a classifier wire; `kind = "language"` profiles refuse classifier wires and vice versa) —
     `api_type = "typesafe_system_one"` (Jev, Kev, OpenRouter's `/systemone`,
     through `rig-typesafeai`) or `"openai_decisions"` (a rig wire of tsukuyomi's
     own, `decisions.rs`); verdicts are rows keyed `verdict:[conversation,
@@ -163,7 +163,7 @@ And one working rule, in `AGENTS.md`: one cargo job at a time, through pueue.
 | pots | tsukuyomi | status |
 | --- | --- | --- |
 | The loop and its checkpoint rule | `tsukuyomi-core`: `driver.rs`, `run.rs` | Runs |
-| Resumption across a process restart | `tests/resume.rs`: two processes, one tool call; and a two-call batch killed mid-batch — each call's effect happens once, the checkpoint is saved after every call (`driver.rs`) | Runs |
+| Resumption across a process restart | `tests/resume.rs`: two processes, one tool call; and a two-call batch killed mid-batch — each call's effect happens once across that kill, the checkpoint is saved after every call (`driver.rs`); the one call in flight between executing and saving can still re-run after a crash in that window | Runs |
 | Model provider | rig's client per `api_type`: `openai_chat`, `anthropic_messages` | Runs: complete replies, and rig's stream when a turn is watched |
 | Streaming | `Model::stream` (text, reasoning, tool-argument fragments, the call written whole) → driver `Fragment`s → `Hub::watch` → A2A `message/stream` and `/v1` SSE | Runs on A2A and `/v1`; the terminal and Discord do not render deltas (decision 5); no abort mid-stream |
 | Bot definition: persona, responsibilities, skills | `prompt.rs`: a Tera template (built in, or the bot folder's `prompt.md.tera`) over the name, the folder's `AGENTS.md`, the conversation's platform and the `<available_skills>` catalog from `turul-agent-skills` (the folder's `skills/`, then `~/.agents/skills`, and the skills tsukuyomi ships, last), rebuilt for every new run; a skill with `metadata: platform` is listed only on that platform | Runs; one shipped skill, `discord` |
@@ -178,7 +178,7 @@ And one working rule, in `AGENTS.md`: one cargo job at a time, through pueue.
 | The typed `conversation`/`run`/`entry` store behind the loop | `bot::run` drives the loop on `TypedRunStore`; append-only, a rewrite is refused; the old pair store remains only for `place` | Runs |
 | Outbox: every send has an id, so a crash does not send twice | none | Absent |
 | Recovery by scanning for pending work | wakes a stopped process left `running` go back to `pending` at start (`Schedule::requeue`); timers and routines need no recovery because the query is the queue | Partial — arrivals and the outbox are still not rows |
-| Bus | configured, nothing publishes or reads | Absent |
+| Bus | configured; cron holders and the fire consumer use it (`scheduler.rs`), nothing else publishes or reads yet | Partial — schedules only; arrivals and wakes still travel in-process |
 | TLA+ models of inbox, outbox and debounce | none | Absent |
 
 ### Background work
@@ -187,7 +187,7 @@ And one working rule, in `AGENTS.md`: one cargo job at a time, through pueue.
 | --- | --- | --- |
 | Children: `task` hands over a brief, a cap (50 by default), a result wake, a stop | `children.rs`, 17 lines | Stub |
 | A2A tasks: a task is a child, with status, history and artifact | task methods answer not-found | Stub |
-| Timers and routines: `next_at`, `routine_run`, failing suppression | `timer`/`routine`/`routine_run`/`wake` as rows (`tsukuyomi-store/src/schedule.rs`), the `wake` and `routine` tools (pots' `pots__wake`/`pots__routine` shapes, plus a `place` because a tool has no context), and a clock (`clock.rs`): each tick fires what came due in one request (wake, run row and next time together), then hands pending wakes to the hub. A wake is `running` while its turn runs and `done`/`skipped`/`failed` after — a turn that could not run is not silence — and `running` wakes are requeued at start. The answer to a wake is posted by the platform that owns the place (`Poster`), since a wake has no request to answer. A routine does not stack: it waits while its last wake is pending or running, settles a firing that is more than a minute late instead of replaying it, and complains once per failure streak (`failing`, set on failure and cleared by a firing that works). Timers and routines not built: cron, command, child and timeout (`tests/schedule.rs`, `clock.rs`) | Partial — interval routines with a note only; the three scheduler rules are implemented but only the store-level paths have live tests |
+| Timers and routines: `next_at`, `routine_run`, failing suppression | `timer`/`routine`/`routine_run`/`wake` as rows (`tsukuyomi-store/src/schedule.rs`), the `wake` and `routine` tools (pots' `pots__wake`/`pots__routine` shapes, plus a `place` because a tool has no context), and a clock (`clock.rs`): each tick fires what came due in one request (wake, run row and next time together), then hands pending wakes to the hub. A wake is `running` while its turn runs and `done`/`skipped`/`failed` after — a turn that could not run is not silence — and `running` wakes are requeued at start. The answer to a wake is posted by the platform that owns the place (`Poster`), since a wake has no request to answer. A routine does not stack: it waits while its last wake is pending or running, settles a firing that is more than a minute late instead of replaying it, and complains once per failure streak (`failing`, set on failure and cleared by a firing that works). A routine repeats by interval or by cron. Cron timing is `[bus].scheduler_backend` (default `nats`, `TSUKUYOMI_SCHEDULER_BACKEND` wins, unknown values refused): under `nats`, one JetStream MessageScheduler holder per cron routine lives on its own subject in the `TSUKUYOMI_SCHEDULES` stream (`allow_msg_schedules`, `Limits` retention; the runtime creates it if missing) with `Nats-Schedule: 0 <expr>` (the server's cron is six-field), `Nats-Schedule-Time-Zone` (the routine's IANA zone, or `Local`), `Nats-Schedule-Target: wakes.routine.<id>` and `Nats-Schedule-TTL: 60s` on the generated fires; the server stamps `Nats-Schedule-Next` on each fire and the clock mirrors it into `routine.next_at` — display and staleness bookkeeping, never a trigger. Republish replaces (rollup), purge stops. A fire the consumer reads more than 60s after its mirrored instant is settled with no wake (the consumer half of the missed-while-down rule, since the server fires recovered schedules immediately). Under `db_poll` — or when the configured `nats` bus will not connect, loudly logged — the clock polls due rows and computes next fires in-process (`cron.rs`: five fields, day-of-month/day-of-week ORed when both are given, strictly after, in the routine's stored zone `routine.tz`, 0015, or this machine's). Either way the `routine` tool validates an expression, zone and that its time comes before arming it, the SurrealDB row is the intent, and a mirror that fails to publish never fails the tool call (the clock reconciles holders at startup and at most once a minute). Interval routines poll under both backends. Mechanism differs from pots (in-process `Cron.next`); semantics preserved — deliberate deviation, and the spec's own shape ("the bus carries only the wake sources that are already outside it: … cron"). Timers and routines not built: command, child and timeout (`tests/schedule.rs`, `clock.rs`) | Partial — interval and cron routines with a note only; the three scheduler rules are implemented but only the store-level paths have live tests |
 | Cancellation at a step boundary | `Stop::AfterFirstToolBatch` is a test seam | Absent |
 
 ### Memory and recall
@@ -241,7 +241,7 @@ And one working rule, in `AGENTS.md`: one cargo job at a time, through pueue.
 | `init`, `login`, bot creation | provider tokens named by `env` or `file` | Absent |
 | `service install/restart/logs`, systemd units | none | Absent |
 | Pull deploy with rollback | `deploy/` in pots | Absent |
-| Traces and spans | schema only, no writer | Absent |
+| Traces and spans | `trace`/`span` rows (0004) written per turn by the harness (`tracing.rs`: a `turn` episode, `model.call`/`tool.call` spans with timings and usage — facts only, never arguments or outputs — plus a `wake` episode for judge-declined batches), streamed at `GET /trace` (`platforms/trace.rs`): named, sequenced SSE events in the Responses shape (`trace.created`, `span.started`, `span.finished`, `trace.finished`/`trace.failed`), history replay via `?after=`/`?limit=` then a live tail, behind the endpoint's bearer token. The live tail polls the store (1s), it does not subscribe to the bus — pots streamed live lines off `pots.turn.<bot>` over NATS, and a bus subscription is the named next step if polling proves too coarse | Partial — writer and SSE stream run (live-store tests), tail is poll-based; no retention/pruning of trace rows yet |
 | Metrics | none | Absent |
 | Pages: desktop, login, secrets | `src/pages/` in pots | Absent |
 | Storage import | none: a one-off script, whose specification is the converter kept in `tsukuyomi-store` (`docs/import.md`) | Absent as a command — the export converts into a scratch database with that converter's counts; memory, artifacts and the edges that need them do not, and recall after a restore is unchecked |
@@ -261,7 +261,7 @@ depend on each other.
    decides to say nothing is the normal case, not an error.
 3. **The wake queue, timers and routines.** *Timers, routines and the `wake` row run
    (`schedule.rs`, `clock.rs`); a due timer records the wake it made, and wakes left
-   `running` are requeued at start. Left: the bus as the wake path, and cron.*
+   `running` are requeued at start. Left: the bus as the wake path.*
 4. **Children, and with them A2A tasks.** The cap, the brief, the result wake and
    a stop that reaches descendants. This is also the answer to `message/send`
    outliving its request.
@@ -281,7 +281,7 @@ depend on each other.
    Completions and Responses run; the session API, `/v1/conversations` and a
    client's own tools are what is left, and the busy check moves to the store's
    ownership rule with step 1.*
-9. **Operations.** Service install, deploy, trace writing, retention.
+9. **Operations.** Service install, deploy, retention. *Trace writing is done (the `/trace` stream above); retention is what is left.*
 
 Steps 1-5 are the ones that make the bot safe to leave running. Steps 6-8 are
 what make it kaguya; 9 is what makes it live on a server.

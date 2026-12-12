@@ -37,6 +37,7 @@ pub mod sweep;
 pub mod model;
 pub mod runs;
 pub mod transaction;
+pub mod trace;
 pub mod transcript;
 pub mod typed;
 pub mod verdict;
@@ -56,6 +57,7 @@ pub use sweep::Sweep;
 pub use runs::TypedRunStore;
 pub use transaction::{Committed, Slot, Transaction, transaction};
 pub use typed::TypedStore;
+pub use trace::{TracedEpisode, TracedSpan, Traces};
 
 /// Where a store is when nothing says otherwise: the deployment's server. A checkout
 /// points elsewhere in `tsukuyomi.toml`; the environment still wins over both.

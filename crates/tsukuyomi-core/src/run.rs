@@ -108,6 +108,16 @@ impl RunConfig {
         self.budget = Some(budget);
         self
     }
+
+    /// The same configuration declaring what its model accepts: whether a
+    /// native structured-output schema composes with tool calls, and
+    /// whether the model rejects a forced tool choice (so rig does not
+    /// force its output tool). Conservative defaults stand unless a
+    /// profile says otherwise.
+    pub fn with_capabilities(mut self, capabilities: ProviderCapabilities) -> Self {
+        self.capabilities = capabilities;
+        self
+    }
 }
 
 /// A rig run we drive, tagged with where it stands relative to the boundary.

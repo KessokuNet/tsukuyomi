@@ -5,7 +5,7 @@
 
 use chrono::{TimeDelta, Utc};
 use tsukuyomi::schema;
-use tsukuyomi_store::schedule::Outcome;
+use tsukuyomi_store::schedule::{Outcome, RoutineSchedule};
 use tsukuyomi_store::{SurrealConfig, SurrealRunStore, Schedule, typed};
 
 const NAMESPACE: &str = "tsukuyomi_typetest";
@@ -184,14 +184,14 @@ async fn a_routine_repeats_and_keeps_its_firings() {
     };
     let place = "discord:#test";
     let id = schedule
-        .set_routine(
-            "standup",
-            Some(place),
-            Some(60_000),
-            None,
-            Some("standup time"),
-            Some(Utc::now() - TimeDelta::seconds(1)),
-        )
+        .set_routine(&RoutineSchedule {
+            name: "standup".to_string(),
+            place: Some(place.to_string()),
+            every_ms: Some(60_000),
+            note: Some("standup time".to_string()),
+            next_at: Some(Utc::now() - TimeDelta::seconds(1)),
+            ..Default::default()
+        })
         .await
         .expect("a routine");
     assert!(id.starts_with("routine:"), "{id}");

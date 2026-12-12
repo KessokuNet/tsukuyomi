@@ -46,6 +46,7 @@ pub mod a2a;
 pub mod delta;
 pub mod discord;
 pub mod openai;
+pub mod trace;
 pub mod terminal;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};

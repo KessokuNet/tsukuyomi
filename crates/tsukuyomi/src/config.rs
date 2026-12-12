@@ -226,6 +226,11 @@ struct Profile {
     provider: String,
     /// The model id as that endpoint spells it.
     model: String,
+    /// What sort of model this is: `language` (holds a conversation) or
+    /// `decisions` (answers yes-or-no questions with probabilities, a
+    /// judge). Unset derives it from the provider's `api_type`: a
+    /// classifier wire is `decisions`, anything else is `language`.
+    kind: Option<ProfileKind>,
     /// What that model can hold, in tokens.
     ///
     /// A profile that names it gets its conversation compacted to fit; one that does not is
@@ -233,6 +238,15 @@ struct Profile {
     /// Nothing can be derived from a model's name — a window is a number the endpoint's
     /// owner states, like the endpoint itself.
     context_window: Option<u64>,
+    /// Whether this endpoint keeps a native JSON-schema constraint
+    /// (`structured_output = true`): a request that carries an
+    /// `output_schema` (the extractor's, a caller-supplied extractor in
+    /// rig's pattern) is constrained by the provider instead of merely
+    /// prompted, and it composes with tool calls instead of suppressing
+    /// them. Unset is off — pots' `parse` posture, where the text is read
+    /// and the schema is a nudge. Language profiles only: a `decisions`
+    /// profile answers probabilities natively and takes no schema.
+    structured_output: Option<bool>,
     /// How hard the model reasons before it answers, on a wire that lets the caller say:
     /// `off`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`. Unset, the endpoint's
     /// default. A wire or model that cannot honour it refuses the request and says why.
@@ -275,6 +289,59 @@ impl ReasoningEffort {
     }
 }
 
+/// `[profiles.<name>].kind`: what sort of model a profile names.
+///
+/// `language` is a model that holds a conversation — the bot's own model,
+/// a chat judge, an extractor. `decisions` answers yes-or-no questions
+/// about a state with probabilities and nothing else: a judge only, over
+/// either classifier wire (`typesafe_system_one` for Jev/Kev/OpenRouter,
+/// `openai_decisions` for OpenAI). Which wire is spoken still comes from
+/// the provider's `api_type`; the kind says what the profile may be used
+/// for, and a mismatch between the two is refused when the profile is
+/// resolved rather than discovered mid-turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProfileKind {
+    /// A model that holds a conversation.
+    #[default]
+    Language,
+    /// A classifier that answers questions with probabilities.
+    Decisions,
+}
+
+impl ProfileKind {
+    /// The name config writes.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Language => "language",
+            Self::Decisions => "decisions",
+        }
+    }
+
+    /// The kind a provider wire implies, when `kind` is left unset.
+    pub fn implied_by(api_type: ApiType) -> Self {
+        if api_type.classifies() {
+            Self::Decisions
+        } else {
+            Self::Language
+        }
+    }
+
+    /// Whether a profile of this kind may run on a wire of `api_type`.
+    fn suits(self, api_type: ApiType) -> bool {
+        match self {
+            Self::Language => !api_type.classifies(),
+            Self::Decisions => api_type.classifies(),
+        }
+    }
+}
+
+impl std::fmt::Display for ProfileKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
 /// The profile a bot runs on, with the endpoint it names resolved: what `run` needs to
 /// either construct a client or say precisely why it cannot.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -283,6 +350,8 @@ pub struct Resolved<'a> {
     pub profile: &'a str,
     /// The `[provider.<name>]` key it names: where its token is found.
     pub provider: &'a str,
+    /// What sort of model this profile names, resolved against its wire.
+    pub kind: ProfileKind,
     /// What the endpoint speaks.
     pub api_type: ApiType,
     /// Where it is, when the provider named one.
@@ -293,6 +362,9 @@ pub struct Resolved<'a> {
     pub context_window: Option<u64>,
     /// How hard it reasons, when the profile says.
     pub reasoning_effort: Option<ReasoningEffort>,
+    /// Whether this endpoint keeps a native JSON-schema constraint, when
+    /// the profile says so. See [`Profile::structured_output`].
+    pub structured_output: bool,
 }
 
 /// What a provider's wire is.
@@ -316,6 +388,18 @@ pub enum ApiType {
 }
 
 impl ApiType {
+    /// The name config writes.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::OpenaiChat => "openai_chat",
+            Self::OpenaiCompletions => "openai_completions",
+            Self::AnthropicMessages => "anthropic_messages",
+            Self::TypesafeSystemOne => "typesafe_system_one",
+            Self::OpenaiDecisions => "openai_decisions",
+            Self::Dummy => "dummy",
+        }
+    }
+
     /// Whether this wire is a classifier: it answers questions about a state, and cannot be
     /// the bot's own model.
     pub fn classifies(self) -> bool {
@@ -435,11 +519,55 @@ pub struct EmbeddingModel<'a> {
     pub dimensions: Option<usize>,
 }
 
-/// `[bus]`: where NATS listens.
+/// `[bus]`: where NATS listens, and who computes when a cron routine fires.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Bus {
     url: Option<String>,
+    /// How cron routines are triggered: `nats` (JetStream MessageScheduler
+    /// owns the timing) or `db_poll` (the clock polls SurrealDB and computes
+    /// next fires itself). Interval routines poll in both shapes.
+    scheduler_backend: Option<String>,
+}
+
+/// Who computes when a cron routine fires.
+///
+/// `nats` is the JetStream MessageScheduler (ADR-51): one holder message per
+/// routine on its own subject in the schedules stream, fired by the server
+/// into the wakes subject. It needs a NATS server at 2.14 or newer for
+/// time-zoned cron (2.12 without zones) and a stream that allows message
+/// schedules; the runtime creates that stream when it is missing.
+/// `db_poll` is the older shape: the clock reads due routines from
+/// SurrealDB and computes their next fires in-process. The routine rows are
+/// the intent in both shapes; only the timing differs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SchedulerBackend {
+    /// NATS JetStream MessageScheduler owns cron timing.
+    #[default]
+    Nats,
+    /// The clock polls SurrealDB and computes cron next-fires itself.
+    DbPoll,
+}
+
+impl SchedulerBackend {
+    /// The backend a value names, or why it names none.
+    pub fn parse(value: &str) -> Result<Self> {
+        match value.trim() {
+            "nats" => Ok(Self::Nats),
+            "db_poll" => Ok(Self::DbPoll),
+            other => bail!(
+                "scheduler_backend `{other}` is not one of `nats`, `db_poll`"
+            ),
+        }
+    }
+
+    /// The name config writes.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Nats => "nats",
+            Self::DbPoll => "db_poll",
+        }
+    }
 }
 
 impl Config {
@@ -570,14 +698,42 @@ impl Config {
                 profile.provider
             );
         };
+        // The kind, settled once here: named, or implied by the wire it
+        // will actually speak. A name that contradicts the wire is refused
+        // now — a `language` profile over a classifier provider could never
+        // hold a conversation, and a `decisions` profile over a chat wire
+        // has no probabilities to give.
+        let kind = profile.kind.unwrap_or_else(|| ProfileKind::implied_by(provider.api_type));
+        if !kind.suits(provider.api_type) {
+            bail!(
+                "profile `{name}` is kind `{kind}` but its provider `{}` speaks `{}`: \
+                 a `{kind}` profile needs {}, and this provider is {} ",
+                profile.provider,
+                provider.api_type.name(),
+                match kind {
+                    ProfileKind::Language => "a language wire (openai_chat, anthropic_messages or dummy)",
+                    ProfileKind::Decisions => "a classifier wire (typesafe_system_one or openai_decisions)",
+                },
+                provider.api_type.name(),
+            );
+        }
+        // Structured output is a language-wire declaration only.
+        if profile.structured_output == Some(true) && kind != ProfileKind::Language {
+            bail!(
+                "profile `{name}` is kind `{kind}` but sets `structured_output = true`: \
+                 only a `language` profile can constrain an answer to a schema",
+            );
+        }
         Ok(Resolved {
             profile: name.as_str(),
             provider: profile.provider.as_str(),
+            kind,
             api_type: provider.api_type,
             endpoint: provider.endpoint.as_deref(),
             model: profile.model.as_str(),
             context_window: profile.context_window,
             reasoning_effort: profile.reasoning_effort,
+            structured_output: profile.structured_output.unwrap_or(false),
         })
     }
 
@@ -763,6 +919,25 @@ impl Config {
     /// The same, with the environment supplied by the caller.
     pub fn bus_url_with(&self, env: &dyn Fn(&str) -> Option<String>) -> String {
         pick(env("NATS_URL"), self.bus.url.as_deref(), DEFAULT_BUS)
+    }
+
+    /// Who computes cron fires, resolved the same way: `TSUKUYOMI_SCHEDULER_BACKEND`,
+    /// then `[bus].scheduler_backend`, then `nats`.
+    pub fn scheduler_backend(&self) -> Result<SchedulerBackend> {
+        self.scheduler_backend_with(&|name| std::env::var(name).ok())
+    }
+
+    /// The same, with the environment supplied by the caller.
+    pub fn scheduler_backend_with(
+        &self,
+        env: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<SchedulerBackend> {
+        let value = pick(
+            env("TSUKUYOMI_SCHEDULER_BACKEND"),
+            self.bus.scheduler_backend.as_deref(),
+            SchedulerBackend::Nats.name(),
+        );
+        SchedulerBackend::parse(&value)
     }
 
     /// The embedding model, or `None` when there is no `[embedding]`: then recall matches
@@ -1240,6 +1415,100 @@ mod tests {
                 .judge()
                 .is_err()
         );
+    }
+
+    #[test]
+    fn a_profile_kind_is_named_or_implied_by_its_wire_and_mismatches_are_refused() {
+        let file = |provider_type: &str, kind: Option<&str>| {
+            let kind_line = kind.map_or_else(String::new, |kind| format!("kind = \"{kind}\"\n"));
+            config(&format!(
+                "[provider.p]\napi_type = \"{provider_type}\"\nenv = \"T\"\n\
+                 [profiles.main]\nprovider = \"p\"\nmodel = \"m\"\n{kind_line}"
+            ))
+        };
+        // Unset: the wire decides.
+        assert_eq!(
+            file("typesafe_system_one", None).profile().unwrap().unwrap().kind,
+            ProfileKind::Decisions
+        );
+        assert_eq!(
+            file("openai_decisions", None).profile().unwrap().unwrap().kind,
+            ProfileKind::Decisions
+        );
+        assert_eq!(
+            file("openai_chat", None).profile().unwrap().unwrap().kind,
+            ProfileKind::Language
+        );
+        assert_eq!(
+            file("dummy", None).profile().unwrap().unwrap().kind,
+            ProfileKind::Language
+        );
+        // Named, agreeing with the wire: kept.
+        assert_eq!(
+            file("typesafe_system_one", Some("decisions"))
+                .profile()
+                .unwrap()
+                .unwrap()
+                .kind,
+            ProfileKind::Decisions
+        );
+        assert_eq!(
+            file("openai_chat", Some("language"))
+                .profile()
+                .unwrap()
+                .unwrap()
+                .kind,
+            ProfileKind::Language
+        );
+        // Named, contradicting the wire: refused at resolution, for either wire.
+        for (provider_type, kind) in [
+            ("typesafe_system_one", "language"),
+            ("openai_decisions", "language"),
+            ("openai_chat", "decisions"),
+            ("anthropic_messages", "decisions"),
+        ] {
+            let refused = file(provider_type, Some(kind))
+                .profile()
+                .err()
+                .unwrap_or_else(|| panic!("`{kind}` over `{provider_type}` should be refused"))
+                .to_string();
+            assert!(refused.contains("kind"), "{refused}");
+            assert!(refused.contains(kind), "{refused}");
+            assert!(refused.contains(provider_type), "{refused}");
+        }
+        // An unknown kind is refused by the parse itself.
+        assert!(toml::from_str::<Config>(
+            "[provider.p]\napi_type = \"openai_chat\"\nenv = \"T\"\n\
+             [profiles.main]\nprovider = \"p\"\nmodel = \"m\"\nkind = \"embedding\"\n"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn structured_output_is_off_unless_a_language_profile_says_so() {
+        let file = |api_type: &str, structured: Option<bool>| {
+            let line = structured.map_or_else(String::new, |on| {
+                format!("structured_output = {on}\n")
+            });
+            config(&format!(
+                "[provider.p]\napi_type = \"{api_type}\"\nenv = \"T\"\n\
+                 [profiles.main]\nprovider = \"p\"\nmodel = \"m\"\n{line}"
+            ))
+        };
+        assert!(!file("openai_chat", None).profile().unwrap().unwrap().structured_output);
+        assert!(!file("openai_chat", Some(false)).profile().unwrap().unwrap().structured_output);
+        assert!(file("openai_chat", Some(true)).profile().unwrap().unwrap().structured_output);
+        assert!(file("dummy", Some(true)).profile().unwrap().unwrap().structured_output);
+        // A decisions profile takes no schema: refused however it is implied.
+        for api_type in ["typesafe_system_one", "openai_decisions"] {
+            let refused = file(api_type, Some(true))
+                .profile()
+                .err()
+                .unwrap_or_else(|| panic!("`structured_output` over `{api_type}` should be refused"))
+                .to_string();
+            assert!(refused.contains("structured_output"), "{refused}");
+            assert!(refused.contains("decisions"), "{refused}");
+        }
     }
 
     #[test]

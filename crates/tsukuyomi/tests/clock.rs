@@ -82,12 +82,14 @@ impl Inbox for Hears {
 }
 
 /// A clock over `schedule` that answers nobody.
-fn clock(schedule: Schedule) -> Scheduler {
-    Scheduler::new(
+fn clock(schedule: Schedule) -> Arc<Scheduler> {
+    Arc::new(Scheduler::new(
         schedule,
         Arc::new(Hears::default()),
         Arc::new(Poster::new(&[])),
-    )
+        tsukuyomi::clock::Backend::DbPoll,
+        None,
+    ))
 }
 
 /// Set a routine by name, due `late` before now.
@@ -99,14 +101,14 @@ async fn routine(
     late: TimeDelta,
 ) -> String {
     schedule
-        .set_routine(
-            name,
-            place,
-            Some(60_000),
-            None,
-            note,
-            Some(Utc::now() - late),
-        )
+        .set_routine(&tsukuyomi_store::schedule::RoutineSchedule {
+            name: name.to_string(),
+            place: place.map(str::to_string),
+            every_ms: Some(60_000),
+            note: note.map(str::to_string),
+            next_at: Some(Utc::now() - late),
+            ..Default::default()
+        })
         .await
         .expect("a routine")
 }

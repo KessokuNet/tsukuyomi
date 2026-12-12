@@ -58,6 +58,10 @@ tera = "2"
 turul-agent-skills = "0.1"
 
 async-trait = "0.1.83"
+# The bus client: JetStream MessageScheduler holders for cron routines (the
+# `nats` scheduler backend) and the fire consumer that turns them into wakes.
+nats = { package = "async-nats", version = "0.45" }
+bytes = "1"
 clap = { version = "4.6", features = ["derive", "env"] }
 # A developer's addresses and credential, in `.env` beside the checkout instead of an
 # `export` they have to remember: see `crates/tsukuyomi/src/env.rs` for the rule (a real
@@ -77,7 +81,7 @@ toml = "1.2"
 tempfile = "3"
 stable-eyre = "0.2"
 thiserror = "2.0.17"
-tokio = { version = "1.48", features = ["macros", "rt-multi-thread", "io-util", "net", "fs", "sync"] }
+tokio = { version = "1.48", features = ["macros", "rt-multi-thread", "io-util", "net", "fs", "sync", "time", "process"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # An answer's `messageId`: time-ordered, so a log of answers sorts the way they were made.

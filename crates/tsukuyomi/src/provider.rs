@@ -33,6 +33,8 @@ use stable_eyre::eyre::{Result, bail};
 use tsukuyomi_core::{Delta, Model, ModelReply, Sink};
 
 use crate::config::{ApiType, Resolved};
+#[cfg(test)]
+use crate::config::ProfileKind;
 use rig_core::completion::Reasoning;
 
 /// A model served by a provider rig has a client for.
@@ -190,11 +192,13 @@ mod tests {
         Resolved {
             profile: "main",
             provider: "upstream",
+            kind: ProfileKind::implied_by(api_type),
             api_type,
             endpoint,
             model: "some-model",
             context_window: None,
             reasoning_effort: None,
+            structured_output: false,
         }
     }
 
