@@ -257,8 +257,8 @@ store-as-truth); this file keeps the wire shape. Where the two disagree,
 this file wins on wire questions and `spec.md` wins on loop questions.
 
 **Tsukuyomi is one big A2A agent.** Attached to it: a Discord platform
-bridge, an HTTP API (the A2A endpoint plus `/v1`), and a web UI ported from
-the pots web UI. Everything is either inside the A2A protocol or a bridge
+bridge, an HTTP API (the A2A endpoint plus `/v1`), and a web UI.
+Everything is either inside the A2A protocol or a bridge
 to it. There is no second agent behind the bridges.
 
 ### Contexts
@@ -283,7 +283,7 @@ task:
   invisible there — you ask the agent to send a message *about* a task;
   subagent tasks never appear as Discord objects. Edits and reactions
   count as wake events like sends (judged, or unjudged in a DM / on
-  mention, as in pots). The `send` tool creates a new `Message` in an
+  mention). The `send` tool creates a new `Message` in an
   existing context as the bot itself; it is recorded as a standard
   `Message`, and Discord embed data is stored in the entry beside it.
 * **Web UI / native session API:** messages return as output generations
@@ -367,7 +367,7 @@ named conformance-slice item, not a silent property of the consumer.
 
 | Target element | Exists today | Missing / reshaping |
 | --- | --- | --- |
-| One agent, bridges attached | `wire.rs` (brains behind `Wire`), `bot.rs` assembles platforms over one `Hub` | Web UI (pots port) absent; HTTP API is the A2A listener + `/v1` renderings |
+| One agent, bridges attached | `wire.rs` (brains behind `Wire`), `bot.rs` assembles platforms over one `Hub` | Web UI absent; HTTP API is the A2A listener + `/v1` renderings |
 | Concurrency across contexts | Per-context hub tasks (`channels.rs`: one task per context, bounded queue each) | Ingress consumer is serial today (`max_ack_pending: 1`, ack on settle) — fan-out per above is a conformance-slice item; parity states the current stall honestly |
 | `discord:#…` channel context | `platforms/discord.rs` keys contexts `discord:#<channel>` | — |
 | `discord:dm:<uid>` DM context | Discord DM handling exists; key shape to confirm against the ruling | Naming audit in the conformance slice |
@@ -377,7 +377,7 @@ named conformance-slice item, not a silent property of the consumer.
 | Fork `<parent>/<sub>` + `history` + `referenceTaskIds` | `conversation.parent` exists in schema; `child` rows planned | Fork naming, history carry, `referenceTaskIds` — conformance slice |
 | Artifacts (file/branch/…) | `child.result` (planned); `artifact` table schema-only | Bucket storage, `artifact` tool, branch artifacts |
 | Push notifications | Absent (card says so) | Config rows + webhook POSTs on transitions (above) |
-| Naming: tasks, not children | Code/docs say "child" throughout (`children.rs`, parity rows) | Rename when the stub is built out — pots keeps "children", tsukuyomi says "tasks" (deliberate deviation, like cron sources) |
+| Naming: tasks, not children | Code/docs say "child" throughout (`children.rs`, parity rows) | Rename when the stub is built out — "children" is the legacy name, tsukuyomi says "tasks" (deliberate deviation, like cron sources) |
 
 ### Conflicts with current shapes (explicit)
 
@@ -400,7 +400,7 @@ named conformance-slice item, not a silent property of the consumer.
    exclusion is superseded for push only; the rest of that list stands.
 5. **"Child" vocabulary.** The mapping table below still says `child`
    where the schema does; the ruling renames the concept to *task* in
-   tsukuyomi (code, docs, parity), pots keeps "children". One mechanism,
+   tsukuyomi (code, docs, parity); "children" is the legacy name. One mechanism,
    two names — deliberate, like the cron-source deviation.
 
 ## The decisions worth arguing

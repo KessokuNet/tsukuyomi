@@ -1,6 +1,6 @@
-# Migrating pots' runtime tables
+# Migrating the legacy runtime tables
 
-The schema is the contract. pots' runtime rows are converted to meet
+The schema is the contract. The legacy runtime rows are converted to meet
 `database/schema/0002_conversation.surql`, `0003_orchestration.surql` and `0006_entry_extra.surql`;
 the non-runtime tables (`pots_memory`, `pots_artifact` and the rest) move **as they are**, with no
 conversion and no graph building. Where the schema cannot hold a non-runtime row unchanged,
@@ -23,23 +23,23 @@ The reports below are what the removed command printed, kept as the record of th
 script that produces different numbers than these is wrong in a way that paragraph is here to
 catch.
 
-## Where pots keeps it
+## Where the legacy store keeps it
 
 Verified in this checkout, not assumed:
 
-| pots | what it is | tsukuyomi |
+| legacy | what it is | tsukuyomi |
 | --- | --- | --- |
-| `pots_gw_messages`, `pots_gw_events`, `pots_gw_spans` (`src/bot/database.ts`, `GATEWAY_TABLES` in `src/gateway/surreal-tables.ts`) | the gateway log: messages, events, spans | `entry` (+ `span`/`trace`) |
-| `pots_bot_wakes` (`src/core/meta.ts:45`) | queued wakes | `wake` |
-| `pots_bot_timers` (`:48`) | timers | `timer` |
-| `pots_bot_routines`, `pots_bot_routine_runs` (`:54`, `:61`) | routines and their firings | `routine`, `routine_run` |
-| `pots_memory` (`src/core/surreal-memory.ts:419`) | facts, schemaless | `memory`, **as-is** |
-| `pots_artifact` (`src/core/artifacts.ts:89`) | artifact rows | `artifact`, **as-is** |
-| `pi_*` (`src/agent/durable-migration.ts`) | pi-durable's conversation and harness state | `conversation` only — its entries are the model's context, not the chat (see below) |
+| `pots_gw_messages`, `pots_gw_events`, `pots_gw_spans` | the gateway log: messages, events, spans | `entry` (+ `span`/`trace`) |
+| `pots_bot_wakes` | queued wakes | `wake` |
+| `pots_bot_timers` | timers | `timer` |
+| `pots_bot_routines`, `pots_bot_routine_runs` | routines and their firings | `routine`, `routine_run` |
+| `pots_memory` | facts, schemaless | `memory`, **as-is** |
+| `pots_artifact` | artifact rows | `artifact`, **as-is** |
+| `pi_*` | pi-durable's conversation and harness state | `conversation` only — its entries are the model's context, not the chat (see below) |
 
 There are **two graphs**, and they are not the same one:
 
-* pots has `about`: 21 edges in the export this document is measured against, and they are not
+* The legacy store has `about`: 21 edges in the export this document is measured against, and they are not
   only `journal -> task_ref|host` — the dump also holds `decision`, `finding`, `note`, `person`,
   `remediation` and `runbook` on the `in` side and `infra`, `journal`, `person`, `project` and
   `service` on the `out` side. Journal provenance, whatever the endpoints. It has no `cited`
@@ -48,9 +48,9 @@ There are **two graphs**, and they are not the same one:
 * this runtime's `about` is `IN memory OUT person|place|conversation`, and `cited` is
   `IN memory OUT entry` (`0005_knowledge.surql:47,52`).
 
-So pots' edges are not memory edges and cannot be written into `about`: its endpoints are
+So the source's edges are not memory edges and cannot be written into `about`: its endpoints are
 ENFORCED, and `journal`/`task_ref`/`host` do not exist here. They are copied verbatim into
-`pots_about` (`0012_journal_about.surql`), schemaless, with pots' ids and `in`/`out` strings —
+`pots_about` (`0012_journal_about.surql`), schemaless, with the source's ids and `in`/`out` strings —
 preserved, not merged, and read by nothing in this runtime until someone decides whether to
 widen `about` or model the journal.
 
@@ -58,26 +58,26 @@ widen `about` or model the journal.
 
 Every runtime column falls into one of four conversions, and the mapping below names each:
 
-1. **`rid` → id.** pots' ids are stable strings (`t:1`, a ULID); they become the record key, so
+1. **`rid` → id.** the source ids are stable strings (`t:1`, a ULID); they become the record key, so
 a resumed import finds its own rows instead of duplicating them.
 2. **epoch milliseconds (string or number) → `datetime`.** `at`, `created_at`, `due_at`,
 `started_at`, `ended_at`, `fired_at`, `next_at`.
 3. **`0`/`1` → `bool`.** `failing`, `told`, and every other numeric flag the schema types as a
 boolean.
 4. **string reference → record link.** `child`, `run`, `routine`, `wake`, `conversation`,
-`trigger`: the string is the target's pots id, resolved through the same `rid → id` mapping, so
+`trigger`: the string is the target's source id, resolved through the same `rid → id` mapping, so
 links survive the move. A reference to a row outside the export is reported, not silently
 dropped.
 
 Per table:
 
-| pots | tsukuyomi | fields |
+| legacy | tsukuyomi | fields |
 | --- | --- | --- |
 | `pots_bot_wakes` | `wake` | `id`→id, `at`→`at` (ms), `reason`→`reason` (checked against the union; an unknown reason becomes `message` and is counted), `place`→`place` (place row, created on sight), `text`→`text`, `submission`/`at_address`/`asker`→`raw` |
 | `pots_bot_timers` | `timer` | `id`→id, `due_at`→`due_at`, `note`→`note`, `state`→`state`, `set_by`→`set_by`, `created_at`→`created_at`, `fired_at`→`fired_at`, `source`→`source`, `request_id`→`request_id`, `run_id`/`child`→ links |
 | `pots_bot_routines` | `routine` | `name`→`name`, `every_ms`→`every_ms`, `cron`→`cron`, `note`→`note`, `timeout_ms`→`timeout_ms`, `created_at`→`created_at`, `next_at`→`next_at`, `failing` (0/1)→bool, `run`/`child`→ no column: reported |
 | `pots_bot_routine_runs` | `routine_run` | `id`→id, `routine`→link, `started_at`/`ended_at`→datetimes, `result`→`result`, `exit_code`→`exit_code`, `output`→`output` |
-| `pots_gw_messages`/`events` | `entry` and `conversation` (the only source of entries) | read from the export: a row carries `address`, `place`, `channel`, `person`, `at` (epoch ms), `from_me` (0/1), `seq`, `text`, `id`, `mentions_me`, `components_public`. `place` is the conversation key — the one place a real address exists — so the conversation's `key` comes from here, not from the numeric `pi_conversations` id; `at` → `at`; `text` → `text` (a row with no `text` writes no entry and is counted); `from_me` → `role` (`assistant` when 1, `user` when 0); the message's record id keeps its pots spelling as the entry's `message_id`; `seq` is pots' global sequence, used only to break ties when two messages share an `at` (the entry's own `seq` is positional, see below); `person` becomes a `person` row (address unique, channel from the row, `name`/`real_name`/`bot` NONE because the log says none of them) and the entry's `sender`, for a message that is not the bot's own — `from_me: 1` keeps `sender` NONE, as 0007 defines it |
+| `pots_gw_messages`/`events` | `entry` and `conversation` (the only source of entries) | read from the export: a row carries `address`, `place`, `channel`, `person`, `at` (epoch ms), `from_me` (0/1), `seq`, `text`, `id`, `mentions_me`, `components_public`. `place` is the conversation key — the one place a real address exists — so the conversation's `key` comes from here, not from the numeric `pi_conversations` id; `at` → `at`; `text` → `text` (a row with no `text` writes no entry and is counted); `from_me` → `role` (`assistant` when 1, `user` when 0); the message's record id keeps its source spelling as the entry's `message_id`; `seq` is the source's global sequence, used only to break ties when two messages share an `at` (the entry's own `seq` is positional, see below); `person` becomes a `person` row (address unique, channel from the row, `name`/`real_name`/`bot` NONE because the log says none of them) and the entry's `sender`, for a message that is not the bot's own — `from_me: 1` keeps `sender` NONE, as 0007 defines it |
 | `pi_conversations` | `conversation` | Every row becomes a `conversation` keyed **`pots:<rid>`** (`rid` is a number; `conversation.key` is required and unique, and the source has no address), counted as synthesized; `kind` keeps its default. `record.parent.conversationId`, when a row names one **and that row is in the export**, becomes `parent` pointing at that row's `pots:<rid>` — never a log conversation, since there is no cross-space id to join on; a parent outside the export is counted lost. **In this export no row names one** (0 of 761 carry `parent`; 760 carry `owner`), so the converter writes 0 parents and the report says so: the rule is implemented, the data has nothing for it to do. `owner_conversation_id` is the owner, not the parent, and is unused |
 | `pi_entries` | **nothing** | `record.model[]` is the model's context — user turns, assistant tool calls, tool results — and there is no id or address field on it. Counted over the export (`scripts/count-pi-joins.py`): **184,540 rows, every one of them a string `record`, every one parsed, 0 unparseable**; 11,174 user turns, of which 5,157 are `[wake]` prompts. 2,111 of those carry a `Place:` line and **2,107 name a conversation the log also has** (4 name one it does not). It is a text header, and it creates no rows: the log is the only source of entries, so these counts are a diagnostic in the report, not a mapping |
 | `pi_tasks` | — | `abort_requested` and `background` are the numeric-flag case; they have no target column today |
@@ -115,23 +115,23 @@ starting at 0. That is not cosmetic: `TypedRunStore::load` orders by `seq` and `
 turn only when the last stored entry is at `entry_count - 1` and the save's message at that index
 is the stored one (`check_prefix` in `crates/tsukuyomi-store/src/runs.rs`), so a conversation
 numbered 11152… could be read but never continued — the save would be refused as a rewrite. The
-order is pots' `at`, with the log's own `seq` as the tie-breaker for two messages in the same
+order is the source's `at`, with the log's own `seq` as the tie-breaker for two messages in the same
 millisecond.
 
 ## The edges built during the import
 
 Three separate jobs, in this order:
 
-1. **pots' own edges, verbatim.** The source table is pots' `about`, a `RELATION` table written
-   as `INSERT RELATION [`. Each row becomes a `pots_about` row under pots' own key, with `in` and
-   `out` carried as strings — not as record links — and `at` kept when pots wrote one. Nothing is
+1. **The source's own edges, verbatim.** The source table is the legacy `about`, a `RELATION` table written
+   as `INSERT RELATION [`. Each row becomes a `pots_about` row under the source's own key, with `in` and
+   `out` carried as strings — not as record links — and `at` kept when the source wrote one. Nothing is
    rewritten and nothing is dropped: a row missing an id, an `in` or an `out` is not an edge, and
    it is counted in the report rather than written as a half edge. The table is schemaless on
    purpose (0012), so a wider `in`/`out` vocabulary does not need a schema change.
 
-   This pass is keyed by pots' ids rather than the conversation mark, so it runs on every import
+   This pass is keyed by the source ids rather than the conversation mark, so it runs on every import
    and is idempotent by construction: a rerun `UPSERT`s the same keys, and `at` is written *and
-   cleared* — an edge whose time pots dropped loses it here too, rather than keeping a value its
+   cleared* — an edge whose time the source dropped loses it here too, rather than keeping a value its
    source no longer has (`tests/import.rs`, “an edge that loses its time”).
 
    Measured on the export (not remembered): 21 edges, `in` on journal, decision, finding, note,
@@ -244,7 +244,7 @@ fails to parse**.
 
 Two numbers matter beyond the headline: the **3,046 `[wake]` prompts with no `Place:` line** are
 model context that names no conversation at all, and the **4 whose `Place:` line names a
-conversation the log does not have** are the only ones where text and log disagree. Both belong in the import report by count, so a change in pots' prompt format shows up as a number rather
+conversation the log does not have** are the only ones where text and log disagree. Both belong in the import report by count, so a change in the legacy prompt format shows up as a number rather
 than a quietly smaller history.
 
 The counter needs two passes: the export writes `pi_entries` before `pots_gw_messages`, so a
@@ -253,9 +253,9 @@ a finding.
 
 ## `run`, `step` and `tool_call` have no source
 
-Read end to end, `src/agent/durable-migration.ts` migrates seven pi-durable tables —
+Read end to end, the durable-migration code migrates seven pi-durable tables —
 `record_ids`, `conversations`, `entries`, `tasks`, `submissions`, `documents`,
-`document_revisions` — and none of them is a run, a step or a tool call. pots does not keep
+`document_revisions` — and none of them is a run, a step or a tool call. The legacy runtime does not keep
 those as rows: a turn is rebuilt from its transcript, and a model call lives in the span tables
 if it lives anywhere.
 
@@ -320,7 +320,7 @@ conversation` answers `lo: 0` and `hi: n - 1` for all 8 conversations that hold 
 holds none. `tests/import.rs` proves the same thing through the loop's
 own store rather than by counting: it loads an imported conversation with `TypedRunStore::load`
 and saves one more turn over it, which `check_prefix` refuses unless the imported entries are
-contiguous from 0. Its slice deliberately carries pots-sized `seq` values (11152…), so a
+contiguous from 0. Its slice deliberately carries legacy-sized `seq` values (11152…), so a
 pass-through of the log's numbering fails the save.
 
 The second run over the same export writes nothing: it reports `770 already past the mark`,
@@ -382,14 +382,14 @@ the rows each one holds, `role = "user" AND sender = NONE` is 0 (6,642 user entr
 
 The second run over the same export writes nothing: `already past the mark: 780`, 0 entries, 0
 persons, and the 12,987 entries stay as they were. It rewrites the 21 `pots_about` edges, which
-are keyed by pots' own ids and are written before the mark is consulted.
+are keyed by the source's own ids and are written before the mark is consulted.
 
 ## What is not done, and why
 
-- **The converter is a library the script follows, not a command.** It reads a pots export and
+- **The converter is a library the script follows, not a command.** It reads a legacy export and
   writes the log into `conversation`/`entry` (with a `person` and a `sender` for what people
   said), writes `pi_conversations` as `pots:<rid>` conversations with their `parent`, copies
-  pots' `about` edges into `pots_about`, and counts `pi_entries` without writing them
+  the legacy `about` edges into `pots_about`, and counts `pi_entries` without writing them
   (`crates/tsukuyomi-store/src/import.rs`). The memory and artifact conversion is not in it yet,
   and the `about`/`cited` edges that need them are not either: a real slice of `pots_gw_*`,
   `pi_*` and `about` and then the whole export have both been run through it into scratch
@@ -406,7 +406,7 @@ are keyed by pots' own ids and are written before the mark is consulted.
 
 ## Idempotency and resuming
 
-A row is keyed by its pots id, so importing the same export twice updates rather than
+A row is keyed by its source id, so importing the same export twice updates rather than
 duplicates. Progress is a `sweep:import` row holding the last source id committed — its `mark`
 column, which 0013 adds because 0011's `at` is a datetime and an import walks ids, not time. A
 run that stops resumes after that id. A run that finished holds its largest key, so the next run

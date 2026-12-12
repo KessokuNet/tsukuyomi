@@ -5,8 +5,8 @@ Status: the builder runs (`crates/tsukuyomi/src/prompt.rs`, its template
 `discord` and `memory`. The memory line points at `recall`, `remember` and
 `memory_sql`; recall matches meaning as well as words when `[embedding]` names a model.
 
-pots' prompt (`src/bot/prompt.ts`, 738 lines) is the reference for *what* a bot
-has to know, not for where it lives. pots says all of it up front, in every
+The legacy prompt (738 lines) is the reference for *what* a bot
+has to know, not for where it lives. It says all of it up front, in every
 request: the command-line reference, the folder layout, the memory file format,
 children, jobs, timers, routines. That is several thousand tokens before the
 conversation starts. A strong model with a large window carries it. A smaller
@@ -28,7 +28,7 @@ calls for it.
 The model reads a skill with the `read` tool it already has. There is no
 `skill` tool and no command of our own: skills are the open Agent Skills format
 (a folder with a `SKILL.md` whose front matter has `name` and `description`),
-the same format pots, pi, Claude Code and Codex use, so models already know how
+the same format pi, Claude Code and Codex use, so models already know how
 to use them.
 
 ## Skills
@@ -132,11 +132,11 @@ A bot folder may hold its own `prompt.md.tera` over the same facts. It is
 compiled and rendered once at start, so a template error stops the bot there
 rather than on a turn.
 
-**The bot folder** is the bot's own, like pots' `~/.pots/bots/<id>/`:
+**The bot folder** is the bot's own, like the legacy bot folder:
 `[agent].folder` (relative to the config file) holding `AGENTS.md`, `skills/`
 and the optional template. Without one, the prompt is the core sections only.
 
-**One conversation per run.** Unlike pots' one loop over every place, the hub
+**One conversation per run.** Unlike one loop over every place, the hub
 runs a task per context, so the model sees one conversation on one platform.
 The prompt says which platform; what that platform adds is its skill's to say.
 
@@ -187,12 +187,12 @@ rules follow:
 
 * A tool describes itself in a sentence or two; how to use it well belongs in a
   skill.
-* MCP servers' tools are not all offered as tools. As in pots, they are reached
+* MCP servers' tools are not all offered as tools. They are reached
   from code mode, and the skill or the server's own listing says what is there.
 
 ## Open
 
 * Which tables are the bot's to shape and which are the runtime's. The memory
   skill says the runtime's tables are read-only, but `memory_sql` runs with the
-  runtime's own credential, as pots' does; a database user limited to the
+  runtime's own credential, as the legacy runtime's does; a database user limited to the
   bot's tables is what would make that true.

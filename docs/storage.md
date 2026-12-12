@@ -1,7 +1,7 @@
 # Storage: the tsukuyomi schema
 
 tsukuyomi keeps its state in its own SurrealDB namespace — **namespace `tsukuyomi`, database
-`kaguya`** — separate from pots' store (`kaguya`/`kaguya`, whose tables are `pots_gw_*`,
+`kaguya`** — separate from the legacy store (`kaguya`/`kaguya`, whose tables are `pots_gw_*`,
 `bot_*`, `memory`, `decision`, …). Nothing here reads, writes or migrates that one; it is
 kept where it is, ad-hoc, because that is what it has always been, and a rewrite is the
 moment to stop.
@@ -160,7 +160,7 @@ and because the thing Aperture wants a row per is the *call*.
 | `trace` | one episode: `trace_id` (unique), name, the conversation/run/wake it belongs to, root span, status |
 | `span` | one interval: `span_id` (unique), trace, `parent`, name, status, error, `attributes` as **data**, links, start/end |
 
-`attributes` is an object here, not a JSON string in a string column as it is in pots'
+`attributes` is an object here, not a JSON string in a string column as it is in the legacy
 `pots_gw_spans`: a dataset you cannot filter is a log. A span tree is a `parent` pointer and
 not an edge — a self-edge would double the rows of the highest-volume table here for a
 traversal nothing does.
@@ -552,7 +552,7 @@ Server `surrealdb-4.0.1` (the fleet's), namespace `tsukuyomi` created for this w
 * A full fixture episode (conversation, run, step, entries, tool call, wake, child, timer,
   routines, trace, spans, memory, artifact, embedding) inserted and exported, twice, in a
   scratch database that was then removed.
-* The 1024 dimensions are `embed.qwen3`'s and the fleet's own: the pots store's `embedding`
+* The 1024 dimensions are `embed.qwen3`'s and the fleet's own: the legacy store's `embedding`
   table has 89,979 rows under a `DISKANN DIMENSION 1024` index, written by the worker whose
   subject is `embed.qwen3`.
 * `0006_entry_extra`, and SurrealKit as the tool that applies the files: `tsukuyomi migrate`

@@ -4,26 +4,26 @@ Specification, 2026-12-10, reconciled with the earlier Draft 1 on `docs/spec` (`
 This is the shape of the rewrite, not a claim that the rewrite is finished. It brings the loop, the storage design and the A2A decisions into one account,
 including the parts that do not exist yet. The implementation baseline read for this document
 is `577cf1a` on `main`; later changes should update the status here rather than silently turn a
-requirement into an assertion about running code. What runs now, as a ledger of pots' features
+requirement into an assertion about running code. What runs now, as a ledger of required features
 against this design: [parity.md](parity.md).
 
 ## What is being rewritten
 
 Tsukuyomi names the framework, repository and runtime. **Kaguya** is the bot that lives in
-it, and her name does not change. **pots** names the TypeScript gateway she runs on today.
+it, and her name does not change. The legacy TypeScript gateway is what she runs on today.
 Service/image/home-directory and environment/NATS-subject renames belong to the separate
 rename plan, not to the schema cutover or this runtime specification. Historical `pots_*`
 tables are not a rename TODO.
 
-tsukuyomi is a full rewrite of pots in Rust, A2A-native. It is the agent as a program: the
+tsukuyomi is the agent as a program in Rust, A2A-native: the
 connections that hear things, the inbox that decides whether to wake, the conversation that
 survives a restart, the model/tool loop, the children working in the background, and the way
 an answer reaches somebody. It is not a tool host, an editor plugin, or another frontend
-wrapped around pots. Those are useful pieces of the repository, but none is the system.
+wrapped around the legacy gateway. Those are useful pieces of the repository, but none is the system.
 
-What it replaces is pots' runtime and orchestration, including the split that makes an API
+There is no split that makes an API
 request start an agent whose output must be reconstructed from a work feed. The model-call
-boundary and the outward wire belong to the same Rust runtime in the rewrite. That does not
+boundary and the outward wire belong to the same Rust runtime here. That does not
 mean inference is necessarily local or that tsukuyomi owns a model's weights. It means the
 runtime receives the model's output directly, instead of trying to recover deltas from a
 second agent's transcript.
@@ -39,14 +39,14 @@ machine, alongside chat and the OpenAI-compatible wire, not the scheduler disgui
 protocol.
 
 The current repository has the checkpointed loop, tool protocol and server, a typed schema
-and migration runner, an ACP bridge into pots, and a running A2A harness: `tsukuyomi run`
+and migration runner, an ACP bridge into the bot, and a running A2A harness: `tsukuyomi run`
 plugs every platform (`crates/tsukuyomi/src/platforms/`) into a wire of its own
 (`crates/tsukuyomi/src/wire.rs`), every `contextId` is a channel with its own task in the
 hub, and channels run their turns concurrently. The terminal and Discord (twilight; DMs and
 mentions) are in-process wires; `[a2a]` adds the HTTP wire on the SDK's JSON-RPC and REST
 bindings, with OpenAI's `/v1` (models, Chat Completions, Responses) on the same listener.
 A turn that someone watches streams from the model: rig's provider stream, its fragments
-out on A2A `message/stream` and `/v1` SSE as they are produced. The agent has pots' channel
+out on A2A `message/stream` and `/v1` SSE as they are produced. The agent has the channel
 actions — `send`, `react` and `call` into a platform's own API — and the tool server's tools
 over one socket connection that every context's calls share at once. The gate runs (the
 judge, the debounce, kept verdicts), and so does the clock: `wake`/`routine` tools arm rows,
@@ -57,7 +57,7 @@ repeat), arrivals as rows (the unread delta is still in memory), Slack and the c
 JavaScript sandbox.
 A profile's model is reached through rig's own client for its `api_type`
 (`crates/tsukuyomi/src/provider.rs`). The ACP bridge is a
-transitional window on pots, not evidence that tsukuyomi already runs an editor's turn itself.
+transitional window on the bot, not evidence that tsukuyomi already runs an editor's turn itself.
 
 ## The pieces and their boundaries
 
@@ -71,9 +71,9 @@ workspace; it does not reserve names for unwritten ones.
 | `tsukuyomi-core` | Rig's step machine wrapped in the checkpoint rule, the driver, `Model`, `ToolHost`, `RunStore`, and a reference file store | a platform, database schema, tool implementation, or provider choice |
 | `tsukuyomi-store` | SurrealDB access, the schema's row types and typed operations; also the older checkpoint/message pair store | prompt assembly, scheduling, or deciding which events deserve attention |
 | `tsukuyomi-toolhost` | the tool-wire types and client, greeting, calls and cancellation; `SocketToolHost` implements `ToolHost` | running the tools or choosing the agent's next step |
-| `tsukuyomi-toolserver` | the other end of that wire, built-in tools, pots-compatible environment RPC and host-local MCP connections | conversations, model calls, or agent permissions/approvals |
+| `tsukuyomi-toolserver` | the other end of that wire, built-in tools, gateway-compatible environment RPC and host-local MCP connections | conversations, model calls, or agent permissions/approvals |
 | `tsukuyomi-codemode` | the intended JavaScript-to-tools seam; currently a definition and a wrapper that refuses `codemode` execution | a working QuickJS runtime today |
-| `tsukuyomi-acp` | ACP on stdio, translating an editor's session into a pots session through HTTP and SSE | its own prompt, model, transcript store, or tool execution in an ACP turn today |
+| `tsukuyomi-acp` | ACP on stdio, translating an editor's session into a bot session through HTTP and SSE | its own prompt, model, transcript store, or tool execution in an ACP turn today |
 
 `tsukuyomi-core` depends on no other tsukuyomi crate. Rig's `AgentRun` is the sans-I/O,
 serialisable step machine; `prepare_request` builds the request. The driver decides when to
@@ -180,13 +180,13 @@ recovery is a scan for `state = 'pending'`, not a redelivery. A duplicated publi
 second turn, because claiming a wake is a conditional update.
 
 Superseded on 2026-12-11 for what travels: the queue carries the arrival itself and the row is
-written from it ([parity.md](parity.md), decisions 3 and 4; pots already sends the raw event on
-the bus, `src/gateway/inbox.ts`). The reasoning above still holds for what a queue may not own —
+written from it ([parity.md](parity.md), decisions 3 and 4; the raw event is already sent on
+the bus). The reasoning above still holds for what a queue may not own —
 the permanent dedupe index and the record — not for the payload.
 
-The pots gateway already runs this shape on this host: one durable pull consumer per bot on
+This shape already runs on this host: one durable pull consumer per bot on
 the `WAKE` stream. Its ack is later than the row: it waits until the turn the event was folded
-into has settled, or until the judge declined it (`src/gateway/settle.ts`). The order is decided
+into has settled, or until the judge declined it. The order is decided
 for this repository too: on the inbox the ack means settled — the entry written and the gate
 decided, or the turn finished — and on the outbox it means sent ([parity.md](parity.md),
 decision 9). Keep JetStream's id dedupe (`Nats-Msg-Id`, a
@@ -252,7 +252,7 @@ call; that capability does not by itself wire child cancellation into the driver
 ## Storage: one truth for each question
 
 The rewrite's schema lives in namespace **`tsukuyomi`**, database **`kaguya`**, separate from
-pots' `kaguya`/`kaguya`. No migration here imports, reads or repairs pots' store. A full rewrite
+the legacy `kaguya`/`kaguya`. No migration here imports, reads or repairs the legacy store. A full rewrite
 is not permission to apply a similarly named schema over live bot data.
 
 The detail and the experiments behind it are in [storage.md](storage.md). The invariants
@@ -352,7 +352,7 @@ our provenance fields. So recall queries the index itself: `recall` runs a KNN p
 (`embedding <|k,64|> $vector`) beside its BM25 passes and fuses them by reciprocal rank
 (`tsukuyomi-store/src/embedding.rs`, `memory.rs`).
 
-Recall is also what a turn starts with, as pots' auto-recall card is: before a run,
+Recall is also what a turn starts with, as the auto-recall card does: before a run,
 `recall.rs` asks the store about the batch — the last few things said, not who said them
 — and the best few go into the prompt as a document rig places after the preamble. It
 asks what the bot knows, not what it overheard: the conversation log is left out, so
@@ -441,7 +441,7 @@ The OpenAI-compatible surface is a requirement from 2026-12-10. Chat Completions
 Responses are the first usable wire target, and they run: `GET /v1/models` (the agent, by
 the card's name), `POST /v1/chat/completions` and `POST /v1/responses`, streamed or not, on
 the A2A listener behind its token (`crates/tsukuyomi/src/platforms/openai.rs`). A request is
-an arrival in a conversation under `openai:`, chosen as pots chooses it: for Chat Completions
+an arrival in a conversation under `openai:`, chosen by this rule: for Chat Completions
 the `x-tsukuyomi-conversation` (or `x-pots-conversation`) header, a `conversation` field,
 `prompt_cache_key`, else a hash of `user` and the first user message; for Responses
 `conversation`, `previous_response_id` (durable: `openai_response` rows, 0018), else
@@ -470,7 +470,7 @@ surface. A model with no stream of its own keeps the default, which completes an
 parts over whole. Sending the finished `ModelReply` in artificially small pieces afterwards
 is not that path. Keepalives are a fallback for a quiet connection,
 not the streaming mechanism. Nor is a trace/work-feed line an acceptable replacement for a
-model argument fragment. This is the distinction from pots' coalesced transcript/work-feed
+model argument fragment. This is the distinction from a coalesced transcript/work-feed
 path, not a requirement to expose unfiltered internal diagnostics or secrets.
 
 `prompt_cache_key` on Chat Completions, and a cache hint on Responses, must reach and be
@@ -535,7 +535,7 @@ are `initialize`, `session/new`, `session/load`, `session/prompt`, `session/canc
 outward session updates for text, thoughts and tool calls/results. The crate uses ACP's SDK
 types. Protocol frames alone go to stdout while serving.
 
-Today a session is a pots web place. A directory ending in `foo` derives room
+Today a session is a bot web place. A directory ending in `foo` derives room
 `tsukuyomi-foo`, place `web:#tsukuyomi-foo`, and session id `pots:web:#tsukuyomi-foo`.
 `--prefix` changes the prefix and `--room` pins a room. The id survives reconnection because
 it is derived, not allocated; directories with the same basename can collide. Load replays
@@ -544,14 +544,14 @@ The bridge reconnects from the last SSE frame id and avoids showing a streamed a
 when the same words arrive as a posted message.
 
 A local busy lock refuses a second prompt while the bridge follows one. Cancelling stops
-**following** the turn; it cannot cancel pots' turn through the current web-place API. The
+**following** the turn; it cannot cancel the bot's turn through the current web-place API. The
 bot continues and its message can still land. The default 30-minute wait limit is a bridge
 setting, not the answer to the native A2A request-lifetime question. These limitations must
 not be carried over as if they were native cancellation semantics.
 
 No ACP auth methods, modes, client-supplied MCP toolset or client `terminal/*`/`fs/*` calls
 are used. Image/audio prompt blocks cannot be forwarded faithfully by this bridge. The
-`Sessions` interface is the intended seam to replace its pots-web implementation later;
+`Sessions` interface is the intended seam to replace its web-place implementation later;
 there is no native session implementation in the crate now. `check` also inspects the local
 tool socket, but the bridge's bot turn does not execute local tools just because that socket
 answers.
@@ -568,9 +568,9 @@ The server supports a Unix socket with a token in `<socket>.token` (both mode 06
 stdio suitable for `ssh <host> tsukuyomi-toolserver --stdio`; SSH is the authentication in
 that mode. A trusted connection carries cwd, bot and shell environment. Those are execution
 context, not a filesystem sandbox. The built-ins are `read`, `write`, `edit`, `grep`, `find`
-and `bash`, with pots-shaped arguments/results and documented differences: exact-only edit,
+and `bash`, with the established arguments/results and documented differences: exact-only edit,
 no image resizing, glob walking rather than `fd`, and streamed shell output with truncation
-and a spill file. The server also serves pots' environment RPC, including files, readers,
+and a spill file. The server also serves the environment RPC, including files, readers,
 commands and polled watches, so it is usable independently of the rewrite.
 
 The server can execute calls concurrently; `SocketToolHost` serialises access to its
@@ -643,7 +643,7 @@ end-to-end proofs; this ordering does not make them optional. The streaming path
 continuation path and a client's own tools do not.
 
 The first pass proves a persisted native agent and its basic exchanges; it does not reproduce
-every surrounding pots service at once. Minimal A2A get/cancel and one child result, an
+every surrounding service at once. Minimal A2A get/cancel and one child result, an
 honest `/v1` stream and a real inbox/store path matter more than breadth of protocol flags.
 Missing foundations above are still required work; “not implemented” is not the same as
 “deliberately out of scope”.
@@ -664,11 +664,11 @@ A separate platform-event archive, cross-channel human identity, historical tool
 versioned prompt records, audited compaction and embedded money/prices are not modelled in
 the first schema. `entry` says what was seen; `wake` says why a turn ran; `wake.raw` can retain
 a confusing trigger. Token accounting is recorded while moving prices belong in a lookup,
-not a permanent price column on every step. Porting every chat card/form, pots' management
+not a permanent price column on every step. Porting every chat card/form, the management
 pages and its operational CLI wholesale is not asserted as first-pass work. There is no
-automatic pots data cutover in this spec. The 2026-12-10 scope decision makes pots #228 and
-#229 the final pots additions needed by Delta and the wire contract; new pots-only features
-are not a second track of this rewrite. Identity and service renames remain a separate plan.
+automatic legacy data cutover in this spec. The 2026-12-10 scope decision makes #228 and
+#229 in the legacy gateway the final additions needed by Delta and the wire contract; new legacy-only features
+are not a second track here. Identity and service renames remain a separate plan.
 
 ## Open questions
 
@@ -694,13 +694,13 @@ answer one with its reasoning and date, and update the corresponding requirement
   one conversation or an abandoned run blocking it forever?
 * **What closes the side-effect/save gap?** Which tools need idempotency keys or a durable
   call ledger, and how is an ambiguous tool outcome or outbound-send outcome reconciled?
-* **What is the exact `/v1` compatibility contract?** A conversation is selected as pots
-  selects it, `Retry-After` says one second, and a disconnect leaves the turn running. Open:
+* **What is the exact `/v1` compatibility contract?** A conversation is selected by the rule above:
+  `Retry-After` says one second, and a disconnect leaves the turn running. Open:
   which further fields and events are supported, whether resumable stream ids are part of the
   first contract, and `previous_response_id` survives a restart (durable rows, 0018; decided 2026-12-12).
 * **How does streaming settle into the existing Rig boundary?** Answered for the settle: the
   streamed call returns the same complete reply, and only that is checkpointed. Usage on `/v1`
-  is the documented four-characters-a-token estimate in the caller's units, as in pots, not
+  is the documented four-characters-a-token estimate in the caller's units, not
   the provider's count. Open: backpressure — a watcher's channel is unbounded, so a slow
   client costs memory, never the turn — and reconnecting to a stream already running.
 * **What KV implementation honours the cache hint?** What is the Responses hint called,
@@ -740,7 +740,7 @@ namespace when database credentials are supplied; without them it skips with a n
 `storage.md` records the live 4.0.1 migration and query-plan experiments. Toolserver and ACP
 tests exercise their own transports and mappings, not the absent native scheduler.
 
-Before the rewrite can replace pots, the evidence must extend across arrival/gating/dedupe,
+Before this runtime can take over, the evidence must extend across arrival/gating/dedupe,
 atomic transcript/checkpoint saves and restart recovery, child lifecycle/cancellation and
 caller visibility, plus real incremental `/v1` reasoning/text/argument streams and cache
 behaviour. A green offline loop is the foundation. It is not the whole system, which is why

@@ -1,7 +1,7 @@
-# Feature parity with pots
+# Feature parity
 
-What the bot does today, what pots does, and where the difference goes. Read at
-`a7e44da` on `main`, against pots 0.8.14 (`056cbf7`).
+What the bot does today, what is required, and where the difference goes. Read at
+`a7e44da` on `main`.
 
 This is a ledger, not a specification. The design is `spec.md` (the loop, the
 wires, what is deliberately late), `storage.md` (the schema and why each shape),
@@ -10,8 +10,7 @@ mapping). This page answers one question: *if the bot moved to tsukuyomi today,
 what would stop working?* A row changes when the code changes; a row that is
 wrong is a bug in the same way a failing test is.
 
-The pots column is what the running bot relies on, read off pots' own code, not
-off its README.
+The requirement column is what the running bot relies on.
 
 ## Can the bot move today?
 
@@ -39,7 +38,7 @@ Eight, and each one changes what counts as "needed".
 
 1. **Four surfaces, not eight.** Discord, the terminal, A2A and OpenAI's `/v1`
    are the migration path. Delta already runs and stays. Slack, Telegram, Teams,
-   the chat page and the pots pages are not on it.
+   the chat page and the web pages are not on it.
 2. **The gate is implementation, not deferral.** Every arrival is recorded, the
    cheap adapter rules and then the judge decide a wake, and being woken is not
    speaking.
@@ -52,7 +51,7 @@ Eight, and each one changes what counts as "needed".
    wake anybody.
 5. **Streaming is the model path.** Reasoning, text and tool-argument deltas
    leave as the model produces them, on A2A and on `/v1`. A finished reply cut
-   into pieces is not streaming. Pots streams only on its OpenAI and web wires —
+   into pieces is not streaming. Streaming happens only on the OpenAI and web wires —
    chat adapters show a typing sign — so the model path comes first and rendering
    deltas in a chat is a separate, later choice.
 6. **The database is the embedding backlog.** No `fastembed` in the runtime and no
@@ -60,7 +59,7 @@ Eight, and each one changes what counts as "needed".
    `embedding` row is missing or holds another sha256, sends those to an
    OpenAI-compatible `/embeddings` endpoint (rig's client, `[embedding]`), and
    upserts `embedding:[source, column]`. A restart or an endpoint that was down
-   loses nothing, since the next sweep finds the same texts; pots' custom NATS
+   loses nothing, since the next sweep finds the same texts; the custom NATS
    worker wire is not carried over. Recall reads SurrealDB's own indexes.
 7. **Ids are ULIDs.** Every id the runtime mints — a message's, a send's, a wake's,
    a child's task — is 26 characters of Crockford base32, the time first, from one
@@ -87,7 +86,7 @@ Eight, and each one changes what counts as "needed".
    makes "sent" true. A slow turn therefore holds its inbox ack and the stream
    redelivers it; the written entry and the `messageId` dedupe make that
    redelivery harmless.
-10. **The judge is a configured model, not the bot's own turn.** As in pots, a
+10. **The judge is a configured model, not the bot's own turn.** A
     judge setting names either a classifier (Jev-shaped: one `classify` call
     answering two probabilities, the cheaper path) or a chat model asked for the
     same two numbers as JSON (`{related, respond}`), and `main` means the bot's own
@@ -95,7 +94,7 @@ Eight, and each one changes what counts as "needed".
     the model that gave them, persisted per `channel:eventId` before the decision,
     so a replay does not pay for the same judgment twice; the gate compares both
     against one threshold and a verdict with an error wakes the bot rather than
-    swallowing the message. `off`, and no `[judge]` at all, is pots' default:
+    swallowing the message. `off`, and no `[judge]` at all, is the default:
     every message wakes the bot, and the bot decides whether to say anything.
     All of it runs: a chat profile or `main`, or a classifier profile (`kind = "decisions"`, or unset and implied by a classifier wire; `kind = "language"` profiles refuse classifier wires and vice versa) —
     `api_type = "typesafe_system_one"` (Jev, Kev, OpenRouter's `/systemone`,
@@ -109,7 +108,7 @@ Eight, and each one changes what counts as "needed".
     any conversation. What that adds is a **claim** — the `run.open` index stops
     two runs being created for one conversation, but not two processes driving
     the same one — so a process leases the run it drives (owner and expiry,
-    taken by a conditional update, as pots claims its wake rows) and a lapsed
+    taken by a conditional update, as wake rows are claimed) and a lapsed
     lease is how a crashed process's run is taken over. The hub's in-memory
     queues and its 256-id dedupe are the last state in the process, and they
     move to the bus and the `entry_message` index with the gate.
@@ -134,26 +133,26 @@ And one working rule, in `AGENTS.md`: one cargo job at a time, through pueue.
 
 ### Surfaces and wires
 
-| pots | tsukuyomi | status |
+| requirement | tsukuyomi | status |
 | --- | --- | --- |
-| terminal, `pots chat` | `platforms/terminal.rs` | Runs |
-| Discord: gateway, DM and mention, send, edit, react, threads, typing | `platforms/discord.rs`, `send`/`react`/`call` over the platform's own API; the turn's answer posted plainly (a reply is the bot's `send` to a message); the channel shows the bot typing while its turn works | Runs |
-| Discord: buttons, menus and forms | components posted with `call`; a click, a choice or a submission is acknowledged within Discord's 3 seconds and arrives in words at `#<channel>/<message>?interaction=<id>`; a `form:<name>` button opens the bot folder's `forms/<name>.json` at once (pots stores forms in `gw_forms`; here they are files the agent writes) | Runs; components on a reply are the replied-to person's, and anyone else's click is refused privately without a wake and `[agent].admins` may use any (pots records this in `gw_component_gates`; tsukuyomi reads it from the reply); pots' admin slash commands (`/compact`, `/page-turn`) are absent; no slash commands, no `pots form post` shorthand |
+| terminal chat | `platforms/terminal.rs` | Runs |
+| Discord: gateway, DM and mention, send, edit, react, threads, typing | `platforms/discord.rs`, `send`/`react`/`call` over the platform's own API; the turn's answer posted plainly (a reply is the bot's `send` to a message); an answer carrying file parts posts them as Discord uploads (inline bytes, size-capped; URI parts as links) via `Platform::send_parts`, text-only on surfaces without parts; the channel shows the bot typing while its turn works | Runs |
+| Discord: buttons, menus and forms | components posted with `call`; a click, a choice or a submission is acknowledged within Discord's 3 seconds and arrives in words at `#<channel>/<message>?interaction=<id>`; a `form:<name>` button opens the bot folder's `forms/<name>.json` at once (here, forms are files the agent writes) | Runs; components on a reply are the replied-to person's, and anyone else's click is refused privately without a wake and `[agent].admins` may use any (tsukuyomi reads it from the reply); the admin slash commands (`/compact`, `/page-turn`) are absent; no slash commands and no form-post shorthand |
 | A2A in: `message/send` answered with a `Message` | `wire.rs`, `platforms/a2a.rs`, bearer token, generated card | Runs today; target shape is native A2A (one big A2A agent; Discord/web/HTTP bridges; per-surface task visibility; forked contexts `<parent>/<sub>` with parent `history` + `referenceTaskIds`; native artifacts; push notifications) — `docs/a2a-native.md` "The native shape (2026-12-12)" is the wire reference the conformance slice implements to; `message/stream` streams the turn as a stream-only task's artifact chunks and ends `completed` with the answer `Message`; task methods say not-found (tasks slice) |
-| A2A out: calling another agent | `src/a2a/client.ts` in pots | Runs — `platforms/a2a_client.rs` peers from `[a2a.peers.*]` config: card fetch, send/poll, tenant echo; fake-server unit tests |
+| A2A out: calling another agent | `platforms/a2a_client.rs` | Runs — `platforms/a2a_client.rs` peers from `[a2a.peers.*]` config: card fetch, send/poll, tenant echo; fake-server unit tests |
 | OpenAI `/v1`, sessions, SSE | `platforms/openai.rs` on the A2A listener and its token: models, Chat Completions, Responses, streamed or whole; conversations (and `/v1/sessions`, the same handlers) created, read, listed by items and deleted; responses read and deleted by id | Partial — `previous_response_id` is durable (0018) and conversations persist across restarts; client tools round-trip by call id, cancel settles cancelled, and `/v1/responses/compact` runs summary compaction (0022) |
-| Delta threads | none — pots has no Delta | Runs (tsukuyomi only) |
+| Delta threads | not required | Runs (tsukuyomi only) |
 | Delta worktree mounts: keep a thread's checkouts present while answering there | harness-owned `delta thread mount --owner tsukuyomi:<thread>` per thread beside its watch (`platforms/delta.rs`); a lost mount rejoins with backoff (1s–60s cap, logged by thread), never by deleting a checkout; the mount ends only on deliberate shutdown (uploads confirm first, failed uploads leave checkouts for an explicit remount); health is the checkouts `status` reports, logged on join and on change | Runs — mount supervision in the platform, toolserver stays platform-agnostic
-| Slack, Telegram, Teams, web page, pots pages | adapters in pots | Out of scope (decision 1) |
+| Slack, Telegram, Teams, web page, pages | none | Out of scope (decision 1) |
 
 ### Ingress: receive, record, gate, wake
 
-| pots | tsukuyomi | status |
+| requirement | tsukuyomi | status |
 | --- | --- | --- |
 | Every message is recorded whether or not it wakes the bot | queue first, DB second is the decided shape (2026-12-12): platforms publish to JetStream, the harness consumes ack-waiting and writes the SurrealDB row before acking, so a crash redelivers instead of losing; on a `nats` backend the trusted chat wires publish to `TSUKUYOMI_WAKE` first and the one-per-bot consumer records the `ingress` row (0019), hands over per context concurrently (fan-out: record in stream order → ack after hand-over → settle out of band), and acks; under `db_poll`, or when the bus will not connect, arrivals enter in-process (`channels::Hub`) with the judge-declined ones held as rows (0016) | Runs on the nats backend — publish → record → hand over → ack → settle out of band (live ingress suite deleted in the test trim; the path is unit-covered and its timing suite would be ignored by default); records stay in stream order while execution fans out per context (a hung turn stalls only its context; backpressure is per-context); a failed turn stands `failed` and retries only by re-publish deduped by key (`publish_retry` is test-only today — no production caller yet); a crash between hand-over and ack strands the row `received` until a re-publish, stated not hidden; no-id arrivals dedupe only inside JetStream's window (context+words id; each redelivery mints a fresh row key, so a no-id redelivery hands over again — the hub dedupe by id does not cover it); Partial overall — under db_poll/unavailable bus ingress is in-process, and interactive wires (A2A `/v1`) stay direct hub asks by design |
 | Cheap adapter rules: a DM, a mention, the bot's own components or commands, steer while working | Discord: a DM, a mention of the bot or of a role it has (its roles asked of Discord when a message mentions a role, kept 10 minutes), a click or a form wake without the judge; everything else is marked `addressed: false`. While a turn works, what arrives is offered to it (`Steer`): the driver hands it to the model with the next tool batch's last result, unjudged, and its waiters share the turn's answer; what the turn does not take, or a watched arrival, is the next batch | Runs — steer lands only at a tool batch: a turn that calls no tool reads it as the next batch, as rig's run has no user message between model calls |
 | Debounce: an unaddressed group waits 3s after its last message, never 20s after its first; a mention ends the wait | `Debounce::CHAT` in the hub, per context: 3s of quiet ends a batch, 20s after its first message caps it | Runs |
-| Judge: "is this about me, should I answer", over the bot's responsibilities | `[judge] model = "main" \| "<profile>" \| "off"`, `threshold` (0.5): pots' prompt, questions and JSON state (the bot's name, `responsibilities.md` else `AGENTS.md`, the last 20 lines with the new ones marked), wakes when `related` and `respond` both reach the threshold. A chat model, or a classifier: System One (`rig-typesafeai`) or OpenAI Decisions. Retried after 2s and 8s; an error after that wakes. Each message's verdict is kept (`verdict`, 0009) and a batch whose every message has one is not judged again | Runs — classifier wires tested against hand-written cassettes (`tests/cassettes`, rig-cassette), not yet against a recording |
+| Judge: "is this about me, should I answer", over the bot's responsibilities | `[judge] model = "main" \| "<profile>" \| "off"`, `threshold` (0.5): the prompt, questions and JSON state (the bot's name, `responsibilities.md` else `AGENTS.md`, the last 20 lines with the new ones marked), wakes when `related` and `respond` both reach the threshold. A chat model, or a classifier: System One (`rig-typesafeai`) or OpenAI Decisions. Retried after 2s and 8s; an error after that wakes. Each message's verdict is kept (`verdict`, 0009) and a batch whose every message has one is not judged again | Runs — classifier wires tested against hand-written cassettes (`tests/cassettes`, rig-cassette), not yet against a recording |
 | Being woken is not speaking | every batch is a turn, and its answer is whatever the model wrote | Absent |
 | Unread delta: messages that did not wake the bot become context for the next turn | arrivals the judge declined are held per context (up to 50) as `arrival` rows keyed `[conversation, message_id]` (0016; a fresh ULID when the platform gives no id), lead the next woken batch, and are released only after that turn's save succeeds — a failed turn leaves them for the retry, and a restart reads them back by a fresh handle (`tests/arrival.rs`); `conversation.read_seq` advances with each finished turn's save | Runs — the rows are the hold (no in-memory mirror remains); a hold write or read that fails is logged by name and that turn proceeds without the unread delta |
 | `messageId` dedupe, so a redelivery is not a second turn | in memory, per context, last 256 ids, plus the durable `arrival` key `[conversation, message_id]` (0016) for declined arrivals; `entry_message` (0007) holds the same pair for the transcript | Partial — durable at ingress (0019 key per arrival, settled rows ack redeliveries with no second hand-over) and for declined arrivals (0016); the transcript `entry` itself is still written at turn save, so a declined arrival's permanent record is its ingress/arrival row, not an entry |
@@ -161,19 +160,19 @@ And one working rule, in `AGENTS.md`: one cargo job at a time, through pueue.
 
 ### The turn
 
-| pots | tsukuyomi | status |
+| requirement | tsukuyomi | status |
 | --- | --- | --- |
 | The loop and its checkpoint rule | `tsukuyomi-core`: `driver.rs`, `run.rs` | Runs |
 | Resumption across a process restart | `tests/resume.rs`: two processes, one tool call; and a two-call batch killed mid-batch — each call's effect happens once across that kill, the checkpoint is saved after every call (`driver.rs`); the one call in flight between executing and saving can still re-run after a crash in that window | Runs |
 | Model provider | rig's client per `api_type`: `openai_chat`, `anthropic_messages` | Runs: complete replies, and rig's stream when a turn is watched |
-| Streaming | `Model::stream` (text, reasoning, tool-argument fragments, the call written whole) → driver `Fragment`s → `Hub::watch` → canonical `TurnEvent`s (`streaming.rs`: answer/reasoning/tool-call artifact chunks with append/last, terminal finished/failed) → A2A `message/stream` rendering (`wire.rs`) and OpenAI `/v1` SSE renderings (`platforms/openai.rs`) | Runs on A2A and `/v1`; fragments are interpreted once in `streaming.rs` and each wire only renders events — no second fragment interpretation on the OpenAI edge; the terminal and Discord do not render deltas (decision 5); no abort mid-stream |
+| Streaming | `Model::stream` (text, reasoning, tool-argument fragments, the call written whole) → driver `Fragment`s → `Hub::watch` → canonical `TurnEvent`s (`streaming.rs`: answer/reasoning/tool-call artifact chunks with append/last, terminal finished/failed) → A2A `message/stream` rendering (`wire.rs`) and OpenAI `/v1` SSE renderings (`platforms/openai.rs`) | Runs on A2A and `/v1`; fragments are interpreted once in `streaming.rs` and each wire only renders events — no second fragment interpretation on the OpenAI edge; the terminal and Discord do not render deltas (decision 5); no abort mid-stream; chat surfaces receive per-step progress as whole messages (ProgressPoster; the model's own step text only, tool calls never posted), final answer unchanged |
 | Bot definition: persona, responsibilities, skills | `prompt.rs`: a Tera template (built in, or the bot folder's `prompt.md.tera`) over the name, the folder's `AGENTS.md`, the conversation's platform and the `<available_skills>` catalog from `turul-agent-skills` (the folder's `skills/`, then `~/.agents/skills`, and the skills tsukuyomi ships, last), rebuilt for every new run; a skill with `metadata: platform` is listed only on that platform | Runs; one shipped skill, `discord` |
 | Compaction when the context is full | soft: the oldest tool results are replaced | Runs |
 | Summary compaction, "turning the page" | `compact.rs` projection + `driver.rs` record_summary (0022); `/v1/responses/compact` | Runs |
 
 ### Durability
 
-| pots | tsukuyomi | status |
+| requirement | tsukuyomi | status |
 | --- | --- | --- |
 | Transcript and checkpoint saved as one atomic step | `TypedRunStore::save`: one `BEGIN … COMMIT` request for the run, the new entries, the count and the cursor, guarded by a compare that what was read is unchanged (`transaction.rs`, `tests/typed_runs.rs`) | Runs |
 | The typed `conversation`/`run`/`entry` store behind the loop | `bot::run` drives the loop on `TypedRunStore`; append-only, a rewrite is refused; the old pair store remains only for `place` | Runs |
@@ -185,67 +184,67 @@ And one working rule, in `AGENTS.md`: one cargo job at a time, through pueue.
 
 ### Background work
 
-| pots | tsukuyomi | status |
+| requirement | tsukuyomi | status |
 | --- | --- | --- |
-| Tasks (pots: children — same mechanism, deliberate naming deviation): `task` hands over a brief, a cap (50 by default), a result wake, a stop | `tasks.rs` runner + `task` tool (start/list/result/wait/stop, descendants stopped deepest-first), `child` rows (0003) with `spawned` parent edges; routine `brief`s start tasks (0021, clock dispatch) | Runs — `tests/tasks.rs` kept in tree but ignored by default since the test trim (`#![cfg(any())]`; wire/store paths unit-covered); a brief routine's model is its profile's `provider/model` (0028) or the bot's configured profile, never a hardcoded dummy |
-| A2A tasks: a task is a spawned subagent session with status, history and artifact (pots calls the same mechanism a child; tsukuyomi calls it a task — deliberate naming deviation, like the cron sources) | `wire.rs` task methods over the same rows: get/list/cancel/subscribe (current shape once), push configs (create/get/list/delete) + webhook POSTs on transitions; card advertises push (`platforms/a2a.rs`) | Runs — wire unit tests (`tests/tasks.rs` ignored by default since the test trim); subscribe streams the current shape once (poll tail is `/trace`'s shape, not duplicated here) |
-| Timers and routines: `next_at`, `routine_run`, failing suppression | `timer`/`routine`/`routine_run`/`wake` as rows (`tsukuyomi-store/src/schedule.rs`), the `wake` and `routine` tools (pots' `pots__wake`/`pots__routine` shapes, plus a `place` because a tool has no context), and a clock (`clock.rs`): each tick fires what came due in one request (wake, run row and next time together), then hands pending wakes to the hub. A wake is `running` while its turn runs and `done`/`skipped`/`failed` after — a turn that could not run is not silence — and `running` wakes are requeued at start. The answer to a wake is posted by the platform that owns the place (`Poster`), since a wake has no request to answer. A routine does not stack: it waits while its last wake is pending or running, settles a firing that is more than a minute late instead of replaying it, and complains once per failure streak (`failing`, set on failure and cleared by a firing that works). A routine repeats by interval or by cron. Cron timing is `[bus].scheduler_backend` (default `nats`, `TSUKUYOMI_SCHEDULER_BACKEND` wins, unknown values refused): under `nats`, one JetStream MessageScheduler holder per cron routine lives on its own subject in the `TSUKUYOMI_SCHEDULES` stream (`allow_msg_schedules`, `Limits` retention; the runtime creates it if missing) with `Nats-Schedule: 0 <expr>` (the server's cron is six-field), `Nats-Schedule-Time-Zone` (the routine's IANA zone, or `Local`), `Nats-Schedule-Target: wakes.routine.<id>` and `Nats-Schedule-TTL: 60s` on the generated fires; the server stamps `Nats-Schedule-Next` on each fire and the clock mirrors it into `routine.next_at` — display and staleness bookkeeping, never a trigger. Republish replaces (rollup), purge stops. A fire the consumer reads more than 60s after its mirrored instant is settled with no wake (the consumer half of the missed-while-down rule, since the server fires recovered schedules immediately). Under `db_poll` — or when the configured `nats` bus will not connect, loudly logged — the clock polls due rows and computes next fires in-process (`cron.rs`: five fields, day-of-month/day-of-week ORed when both are given, strictly after, in the routine's stored zone `routine.tz`, 0015, or this machine's). Either way the `routine` tool validates an expression, zone and that its time comes before arming it, the SurrealDB row is the intent, and a mirror that fails to publish never fails the tool call (the clock reconciles holders at startup and at most once a minute). Interval routines poll under both backends. Mechanism differs from pots (in-process `Cron.next`); semantics preserved — deliberate deviation, and the spec's own shape ("the bus carries only the wake sources that are already outside it: … cron"). Command routines run bounded by their timeout (`clock.rs`); child routines run as durable tasks via `brief` (0021) with a place, or ephemeral sessions without one | Runs — note, command (bounded, timeout-killed) and brief kinds by clock dispatch, with stored kind/enabled/profile (0027/0028) and exactly-one-payload validation; timing suites ignored by default since the test trim, store paths live-tested |
+| Tasks (a spawned subagent, deliberate naming deviation): `task` hands over a brief, a cap (50 by default), a result wake, a stop | `tasks.rs` runner + `task` tool (start/list/result/wait/stop, descendants stopped deepest-first), `child` rows (0003) with `spawned` parent edges; routine `brief`s start tasks (0021, clock dispatch) | Runs — `tests/tasks.rs` kept in tree but ignored by default since the test trim (`#![cfg(any())]`; wire/store paths unit-covered); a brief routine's model is its profile's `provider/model` (0028) or the bot's configured profile, never a hardcoded dummy |
+| A2A tasks: a task is a spawned subagent session with status, history and artifact (the mechanism is called a task here, deliberately — like the cron sources) | `wire.rs` task methods over the same rows: get/list/cancel/subscribe (current shape once), push configs (create/get/list/delete) + webhook POSTs on transitions; card advertises push (`platforms/a2a.rs`) | Runs — wire unit tests (`tests/tasks.rs` ignored by default since the test trim); subscribe streams the current shape once (poll tail is `/trace`'s shape, not duplicated here) |
+| Timers and routines: `next_at`, `routine_run`, failing suppression | `timer`/`routine`/`routine_run`/`wake` as rows (`tsukuyomi-store/src/schedule.rs`), the `wake` and `routine` tools (the `pots__wake`/`pots__routine` shapes, plus a `place` because a tool has no context), and a clock (`clock.rs`): each tick fires what came due in one request (wake, run row and next time together), then hands pending wakes to the hub. A wake is `running` while its turn runs and `done`/`skipped`/`failed` after — a turn that could not run is not silence — and `running` wakes are requeued at start. The answer to a wake is posted by the platform that owns the place (`Poster`), since a wake has no request to answer. A routine does not stack: it waits while its last wake is pending or running, settles a firing that is more than a minute late instead of replaying it, and complains once per failure streak (`failing`, set on failure and cleared by a firing that works). A routine repeats by interval or by cron. Cron timing is `[bus].scheduler_backend` (default `nats`, `TSUKUYOMI_SCHEDULER_BACKEND` wins, unknown values refused): under `nats`, one JetStream MessageScheduler holder per cron routine lives on its own subject in the `TSUKUYOMI_SCHEDULES` stream (`allow_msg_schedules`, `Limits` retention; the runtime creates it if missing) with `Nats-Schedule: 0 <expr>` (the server's cron is six-field), `Nats-Schedule-Time-Zone` (the routine's IANA zone, or `Local`), `Nats-Schedule-Target: wakes.routine.<id>` and `Nats-Schedule-TTL: 60s` on the generated fires; the server stamps `Nats-Schedule-Next` on each fire and the clock mirrors it into `routine.next_at` — display and staleness bookkeeping, never a trigger. Republish replaces (rollup), purge stops. A fire the consumer reads more than 60s after its mirrored instant is settled with no wake (the consumer half of the missed-while-down rule, since the server fires recovered schedules immediately). Under `db_poll` — or when the configured `nats` bus will not connect, loudly logged — the clock polls due rows and computes next fires in-process (`cron.rs`: five fields, day-of-month/day-of-week ORed when both are given, strictly after, in the routine's stored zone `routine.tz`, 0015, or this machine's). Either way the `routine` tool validates an expression, zone and that its time comes before arming it, the SurrealDB row is the intent, and a mirror that fails to publish never fails the tool call (the clock reconciles holders at startup and at most once a minute). Interval routines poll under both backends. Mechanism differs (in-process `Cron.next`); semantics preserved — deliberate deviation, and the spec's own shape ("the bus carries only the wake sources that are already outside it: … cron"). Command routines run bounded by their timeout (`clock.rs`); child routines run as durable tasks via `brief` (0021) with a place, or ephemeral sessions without one | Runs — note, command (bounded, timeout-killed) and brief kinds by clock dispatch, with stored kind/enabled/profile (0027/0028) and exactly-one-payload validation; clock/schedule suites run on a fake now since the test trim (mockall doubles), tasks timing suite still ignored by default |
 | Cancellation at a step boundary | `Stop::AfterFirstToolBatch` is a test seam | Absent |
 
 ### Memory and recall
 
-| pots | tsukuyomi | status |
+| requirement | tsukuyomi | status |
 | --- | --- | --- |
 | Memory rows with `about`/`cited` links | `remember` writes `memory` and its `about` (a person made from the address when new); `forget` deletes both; no `cited` yet (`memory.rs`, `tsukuyomi-store/src/memory.rs`, `tests/memory.rs`) | Runs |
 | Recall over text and vectors: KNN with rerank, plus hybrid semantic and BM25 (`db_recall`) | `recall`: BM25 over `memory` and every table with a `FULLTEXT` index (the bot's own included; the runtime's history left out), one pass per column, plus, with `[embedding]`, a KNN pass over `embedding` (facts, the bot's tables, the user's and assistant's entries), all merged by reciprocal rank; `about` narrows to one person's memories; an embedder that is down falls back to words and says so (`tests/memory.rs`) | Runs — rerank blends evidence with fused rank over a 0.40 floor, hit counts recorded per record (0025), stale-hash vectors excluded from KNN but word-findable |
-| Auto-recall card: a wake carries what the store says bears on it | `recall.rs`: before a run, the store is asked about the batch (its last four texts, when they carry a topic) through the same BM25+KNN fusion, and the best six go into the prompt as a document rig puts after the preamble. It searches what the bot knows — memories and its own tables — and never the conversation log, so another channel's messages are not pushed into this one's prompt (`recall_known`; the `recall` tool still searches the log). A 2.5 s bound, a fallback to words when the embedder fails, and one complaint a minute for a store that is down. On unless `[memory].auto_recall = false` (`tests/memory.rs`) | Runs — the wait is inline, not prefetched at the arrival as pots does |
+| Auto-recall card: a wake carries what the store says bears on it | `recall.rs`: before a run, the store is asked about the batch (its last four texts, when they carry a topic) through the same BM25+KNN fusion, and the best six go into the prompt as a document rig puts after the preamble. It searches what the bot knows — memories and its own tables — and never the conversation log, so another channel's messages are not pushed into this one's prompt (`recall_known`; the `recall` tool still searches the log). A 2.5 s bound, a fallback to words when the embedder fails, and one complaint a minute for a store that is down. On unless `[memory].auto_recall = false` (`tests/memory.rs`) | Runs — the wait is inline, not prefetched at the arrival |
 | Extraction pass: a model reads what was said and files what the bot did not | `[memory].extract = "main" \| "<profile>"` names the model, and `extract_every` (30m by default) how often a background sweep runs: `extract.rs` reads the transcript written since its high-water mark (`sweep:extract`, 0011), groups it by conversation, and asks that model for facts under a JSON schema (rig's `output_schema`), each written with `remember` so the store's own dedupe applies. A window that fails is not advanced, so it is retried; a successful one moves the mark past what it read. Nothing on the turn's path waits for it (`tests/memory.rs`) | Runs, off by default — a sweep, not a call per turn |
 | `memory_sql`: freeform SurrealQL against the bot's database | `memory_sql` over `/sql`, `params` as `$variables`, every statement's answer, a 10 s bound and an 8,000-character cap | Runs — with the runtime's credential, so the runtime's tables are protected only by the memory skill's word |
 | Embedding pipeline | the sweep in `embed.rs`: every minute and after each memory write, the `text` of `memory`, of the bot's own tables and of user/assistant `entry` rows whose vector is missing or stale by hash, batched to `/embeddings`; vectors of deleted records pruned hourly (`tests/memory.rs`) | Runs — against a fake embedder in tests; no live endpoint tried yet |
-| Artifacts | schema only | Absent |
+| Artifacts | bucket bytes + metadata rows (0029), artifact tools, `carried` linkage, A2A rendering (text/data/file parts, 256KiB inline cap) | Runs — published URLs absent |
 | Dreaming and pruning | dream sweep (`dreaming.rs` store+harness): finished traces and routine runs pruned by window, step payloads emptied with rows standing | Runs — live suite (`tests/dreaming.rs`) |
 | Reading another context as a tool | none | Absent |
 
 ### Tools
 
-| pots | tsukuyomi | status |
+| requirement | tsukuyomi | status |
 | --- | --- | --- |
-| `read`, `write`, `edit`, `grep`, `find`, `bash` | `tsukuyomi-toolserver`, pots-shaped arguments | Runs |
+| `read`, `write`, `edit`, `grep`, `find`, `bash` | `tsukuyomi-toolserver`, with the established argument shapes | Runs |
 | `send`, `react`, `call` | `platforms::Actions` | Runs |
-| `codemode` | `CodeModeHost` advertises it and refuses with `Unsupported` | Stub |
+| `codemode` | `python_codemode` in the toolserver (`tools/python.rs`): pooled Python workers calling the other tools as functions, prints captured as log lines | Runs — live-proven against the toolserver; a script's stops (recursion, size, timeout) are tool errors |
 | `screen` | none | Absent |
-| `background`, `jobs`, `job_output`, `job_stop` | none | Absent |
+| `background`, `jobs`, `job_output`, `job_stop` | one-shot command routines (`bg-` prefix) + shared stop-signal registry (`clock.rs`/`wake_tools.rs`) | Runs — background jobs are command routines; see Timers row |
 | `task` | `TaskTools` (`tasks.rs`: start/list/result/wait/stop) | Runs |
 | `sql` (`memory_sql`) and `db_recall` | the `memory_sql` and `recall` tools (row above) | Runs |
-| `memory`, artifact tools, `use`, `pots__wake/routine/form/page/context/turn_page` | none | Absent |
+| `memory`, artifact tools, `use`, legacy wake/routine/form/page/context tools | memory + artifact tools (`memory.rs`); wake/routine tools exist (Timers row) | Partial — `use`/`form`/`page`/`context`/`turn_page` absent |
 | MCP over stdio | `tsukuyomi-toolserver` | Runs |
-| MCP over HTTP | written in the config, not connected | Absent |
+| MCP over HTTP | toolserver `McpHost` streamable-HTTP transport (rmcp), bearer token by env/file name, same masking choke point as stdio | Runs — `tests/mcp.rs` loopback fake endpoint |
 | Environment RPC | `tsukuyomi-toolserver` | Runs |
 | Secret masking in tool output | `mask.rs` known-value + shape layers at the registry and server choke points, streamed chunks included | Runs — `tests/masking.rs` |
 
 ### Sessions and streaming
 
-| pots | tsukuyomi | status |
+| requirement | tsukuyomi | status |
 | --- | --- | --- |
-| `/v1/models`, `/v1/conversations`, `/v1/chat/completions`, `/v1/responses`, `/v1/responses/compact` | `platforms/openai.rs`: models, chat completions, responses; conversations (`/v1/sessions` aliases) created/read/deleted with items; responses read/deleted by id; compact (summary compaction, below); a request is a conversation under `openai:`, keyed as pots keys it; a second request for a busy one is 409 with `Retry-After` | Partial — `/v1/responses/compact` runs summary compaction; the busy check is the listener's, not the store's |
+| `/v1/models`, `/v1/conversations`, `/v1/chat/completions`, `/v1/responses`, `/v1/responses/compact` | `platforms/openai.rs`: models, chat completions, responses; conversations (`/v1/sessions` aliases) created/read/deleted with items; responses read/deleted by id; compact (summary compaction, below); a request is a conversation under `openai:`, keyed as the wire specifies; a second request for a busy one is 409 with `Retry-After` | Partial — `/v1/responses/compact` runs summary compaction; the busy check is the listener's, not the store's |
 | Session API: create, prompt, stream, tool result, cancel, delete | conversations/sessions: create, read, items, delete as rows (0018); prompt and stream are the Responses turn in that conversation; `previous_response_id` durable across restarts (`tests/sessions.rs` proves a listener restart) | Partial — cancel route and client-tool results ride the Responses turn; `/v1/sessions` and `/v1/conversations` are one handler set under two names |
 | SSE turn stream | A2A `message/stream` is the canonical stream (`Task` → artifact chunks → `completed`/`failed`); OpenAI SSE is a rendering of the same `TurnEvent`s: `chat.completion.chunk`s and `[DONE]`, the Responses API's named, numbered events; keepalive comments | Runs |
-| ACP | `tsukuyomi-acp` bridges to a pots web place | Partial — transitional |
+| ACP | `tsukuyomi-acp` bridges to a bot web place | Partial — transitional |
 
 ### Operations
 
-| pots | tsukuyomi | status |
+| requirement | tsukuyomi | status |
 | --- | --- | --- |
 | Apply the schema | `tsukuyomi migrate`, embedded, `--dry-run` | Runs |
 | Run the bot | `tsukuyomi run` | Runs |
 | One bot per process | one process, one bot | Runs |
 | Many bots on one machine | the gateway serves every bot | Absent |
-| `init`, `login`, bot creation | provider tokens named by `env` or `file` | Absent |
+| `init`, `login`, bot creation | provider tokens named by `env` or `file` | Absent — not needed: one agent runs on this deployment by design
 | `service install/restart/logs`, systemd units | none | Absent |
-| Pull deploy with rollback | `deploy/` in pots | Absent |
-| Traces and spans | `trace`/`span` rows (0004) written per turn by the harness (`tracing.rs`: a `turn` episode, `model.call`/`tool.call` spans with timings and usage — facts only, never arguments or outputs — plus a `wake` episode for judge-declined batches), also streamed at `GET /trace` (`platforms/trace.rs`, SSE by default, the same events as a CBOR sequence at `?format=cbor-seq`): named, sequenced SSE events in the Responses shape (`trace.created`, `span.started`, `span.finished`, `trace.finished`/`trace.failed`), history replay via `?after=`/`?limit=` then a live tail, behind the endpoint's bearer token. The live tail polls the store (1s), it does not subscribe to the bus — pots streamed live lines off `pots.turn.<bot>` over NATS, and a bus subscription is the named next step if polling proves too coarse | Partial — writer and SSE stream run (live-store tests), tail is poll-based; dreaming prunes finished trace rows by window (Dreaming row) |
+| Pull deploy with rollback | none | Absent — not applicable: a host deploy script, not bot code
+| Traces and spans | `trace`/`span` rows (0004) written per turn by the harness (`tracing.rs`: a `turn` episode, `model.call`/`tool.call` spans with timings and usage — content streamed whole (request projection, reasoning, reply, tool arguments and results as returned, each capped at 4000 chars with the cut stated) — plus a `wake` episode for judge-declined batches), also streamed at `GET /trace` (`platforms/trace.rs`, SSE by default, the same events as a CBOR sequence at `?format=cbor-seq`): named, sequenced SSE events in the Responses shape (`trace.created`, `span.started`, `span.finished`, `trace.finished`/`trace.failed`), history replay via `?after=`/`?limit=` then a live tail, behind the endpoint's bearer token. The live tail polls the store (1s), it does not subscribe to the bus — a bus subscription is the named next step if polling proves too coarse | Partial — writer and SSE stream run (live-store tests), tail is poll-based; dreaming prunes finished trace rows by window (Dreaming row) |
 | Metrics | none | Absent |
-| Pages: desktop, login, secrets | `src/pages/` in pots | Absent |
+| Pages: desktop, login, secrets | none | Absent |
 | Storage import | none: a one-off script, whose specification is the converter kept in `tsukuyomi-store` (`docs/import.md`) | Absent as a command — the export converts into a scratch database with that converter's counts; memory, artifacts and the edges that need them do not, and recall after a restore is unchecked |
 
 ## Order of work
@@ -264,11 +263,11 @@ depend on each other.
 3. **The wake queue, timers and routines.** *Timers, routines and the `wake` row run
    (`schedule.rs`, `clock.rs`); a due timer records the wake it made, and wakes left
    `running` are requeued at start. Left: the bus as the wake path.*
-4. **Tasks (pots: children), and with them A2A tasks.** The cap, the brief, the result wake and
+4. **Tasks, and with them A2A tasks.** The cap, the brief, the result wake and
    a stop that reaches descendants. This is also the answer to `message/send`
    outliving its request.
 5. **The outbox.** A send id per answer, written before the platform is called,
-   so a crash repeats a delivery attempt and not a message. Pots' protection there
+   so a crash repeats a delivery attempt and not a message. The protection there
    rests on the `gw_outbox` row for Discord, Telegram and Teams, whose `findSent`
    is a stub; the row is the part to copy, not the assumption that a platform can
    be asked what it already has.
@@ -303,14 +302,14 @@ what make it kaguya; 9 is what makes it live on a server.
   is the other half — which wakes are still pending — and decision 9 is what makes
   that safe.
 
-## Where pots is the reference
+## Where the requirements came from
 
-| area | pots |
+| area | requirement |
 | --- | --- |
-| ingress, gate, waker | `src/gateway/inbox.ts`, `waker.ts`, `judge-input.ts`, `src/agent/judge.ts` |
-| outbox, settle, recovery | `src/gateway/outbox.ts`, `settle.ts`, `spec/Outbox.tla` |
-| children, tasks | `src/agent/children.ts`, `src/bot/child-store.ts`, `docs/child-tasks.md` |
-| memory, recall, embeddings | `src/bot/memory-*.ts`, `src/bot/embed-queue.ts`, `src/core/embed-nats.ts`, `src/core/embedding-sync.ts`, `docs/memory.md` |
-| tools | `src/agent/pots-tools.ts`, `screen.ts`, `jobs.ts`, `codemode.ts`, `src/core/redact.ts` |
-| sessions, streaming | `src/channels/openai/*`, `src/cli/turn-stream.ts`, `docs/openai.md` |
-| operations | `src/cli/*`, `src/pages/*`, `deploy/` |
+| ingress, gate, waker | the inbox, waker and judge-input definitions |
+| outbox, settle, recovery | the outbox and settle definitions and their TLA+ model |
+| tasks | the task definitions and store |
+| memory, recall, embeddings | the memory, recall and embedding definitions |
+| tools | the tool definitions (screen, jobs, codemode) and secret redaction |
+| sessions, streaming | the OpenAI-wire session and turn-stream definitions |
+| operations | the CLI, pages and deploy definitions |

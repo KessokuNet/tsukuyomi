@@ -208,7 +208,7 @@ summarize the span before a kept tail, records the summary, and seeds the turn f
 * **`serialize`**: the span as labelled lines (`[User]:`, `[Assistant]:`,
   `[Assistant tool calls]: name args`, `[Tool result name]: body cut to 2,000 characters
   with the cut stated`), reasoning dropped. Lines are dropped oldest-first until the
-  request fits the window, and the request says so — pots' fitted-transcript rule.
+  request fits the window, and the request says so — the fitted-transcript rule.
 * **The shape** (`SUMMARY_SHAPE`): Goal, Constraints & Preferences, Progress, Key
   Decisions with reasons, Next Steps, Critical Context — a handoff, not a synopsis.
 * **`projected`**: summary message + kept tail. The transcript is never rewritten;
