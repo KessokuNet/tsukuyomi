@@ -26,11 +26,22 @@
 #
 # ```sh
 # podman run -d --name tsukuyomi-tools -v tsukuyomi-run:/run/tsukuyomi \
-#   tsukuyomi tsukuyomi-toolserver --socket /run/tsukuyomi/tsukuyomi-tools.sock
+#   --entrypoint /usr/local/bin/tsukuyomi-toolserver tsukuyomi \
+#   --socket /run/tsukuyomi/tsukuyomi-tools.sock
+# podman run --rm -v $PWD/tsukuyomi.toml:/etc/tsukuyomi/tsukuyomi.toml:Z,ro \
+#   --env-file .env tsukuyomi migrate
 # podman run -d --name tsukuyomi -v tsukuyomi-run:/run/tsukuyomi \
-#   -v $PWD/tsukuyomi.toml:/etc/tsukuyomi/tsukuyomi.toml:ro -v $PWD/bot:/workspace \
-#   --env-file .env tsukuyomi migrate && podman start tsukuyomi
+#   -v $PWD/tsukuyomi.toml:/etc/tsukuyomi/tsukuyomi.toml:Z,ro -v $PWD/bot:/workspace:Z \
+#   --env-file .env tsukuyomi
 # ```
+#
+# A sketch, not a run of one: the store, the bot folder and a `.env` naming the credential are
+# the caller's. Two things here were settled by building and running the image, not by reading
+# it. The toolserver is a second binary rather than a subcommand, so it takes `--entrypoint` —
+# `tsukuyomi tsukuyomi-toolserver` answers "unrecognized subcommand". And the schema gets a
+# container of its own, because a container keeps the command it was created with, so
+# `podman start` on the one that migrated would migrate again instead of running the bot. The
+# bind mounts carry `:Z` for the reason above.
 #
 # `--locked` is not decoration: the image must be the dependency set the repository tested, and
 # `Cargo.lock` is the only record of it.
