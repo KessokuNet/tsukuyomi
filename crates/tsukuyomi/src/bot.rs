@@ -45,6 +45,7 @@ use crate::scheduler::NatsTrigger;
 use crate::embed::{Embed, Embedder, sweep};
 use crate::extract::Extractor;
 use crate::judge::Judge;
+use crate::decision::DecisionTools;
 use crate::memory::MemoryTools;
 use crate::offline::OfflineModel;
 use crate::platforms::a2a::A2a;
@@ -188,6 +189,8 @@ pub async fn run(config: &Config) -> Result<()> {
     let tools: Arc<dyn tsukuyomi_core::ToolHost> = Arc::new(
         crate::platforms::a2a_client::A2aTools::new(config.a2a_peers()?, tools),
     );
+    // The toy `decision` profile beside them: deterministic heuristics, no model.
+    let tools: Arc<dyn tsukuyomi_core::ToolHost> = Arc::new(DecisionTools::new(tools));
     // Tasks beside them: the runner needs the hub, which does not exist
     // until the agent below is built — so it is assembled here with an
     // empty inbox cell and handed the hub once the hub exists (below).
