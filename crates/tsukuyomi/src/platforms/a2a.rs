@@ -140,7 +140,7 @@ pub fn card(url: &str, secured: bool) -> AgentCard {
         ],
         capabilities: AgentCapabilities {
             streaming: Some(true),
-            push_notifications: Some(false),
+            push_notifications: Some(true),
             extensions: None,
             extended_agent_card: Some(false),
         },

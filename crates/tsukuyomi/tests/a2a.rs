@@ -248,7 +248,7 @@ async fn the_card_says_where_and_how_to_call() {
     .expect("an agent card");
     assert_eq!(card.name, "tsukuyomi");
     assert_eq!(card.supported_interfaces.len(), 2);
-    assert_eq!(card.capabilities.push_notifications, Some(false));
+    assert_eq!(card.capabilities.push_notifications, Some(true));
     assert!(card.security_schemes.is_some(), "a token is advertised");
 }
 

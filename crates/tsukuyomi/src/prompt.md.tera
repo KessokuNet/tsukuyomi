@@ -20,3 +20,7 @@ Skills tell you how to do things here. When the work calls for one, read its SKI
 
 {{ skills }}
 {%- endif %}
+{%- if rules %}
+
+{{ rules }}
+{%- endif %}

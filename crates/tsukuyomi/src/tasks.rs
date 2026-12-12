@@ -1,0 +1,718 @@
+//! Tasks: the same agent, started with a brief, working while this one talks.
+//!
+//! A task is not a thread: it has its own conversation, its own run and its
+//! own tools, and it ends by answering. Pots calls the same mechanism a
+//! *child*; tsukuyomi says *task* throughout (2026-12-12 ruling, deliberate
+//! naming deviation — the schema table keeps its 0003 name `child`).
+//!
+//! * **a cap** on how many run at once, shared by all of them, so a task
+//!   that starts tasks cannot exhaust the machine;
+//! * **a brief** — the first message, and the one that says who asked and
+//!   where, because a task has no conversation to read;
+//! * **a result** — its final answer: read with the `task` tool, waited
+//!   for with it, and, when nobody was waiting, woken into the parent
+//!   conversation as one line, because a result that arrives nowhere is
+//!   lost;
+//! * **a stop** that ends it and everything it started.
+//!
+//! Each task is a conversation in the same store, so the machinery it uses
+//! is the one the parent uses — which is why a task is cheap and why its
+//! work survives a restart (the run's checkpoint, like any turn's).
+//!
+//! A routine firing that names a brief starts a task instead of a wake
+//! (`routine_run.child`), through [`Tasks::start_routine`].
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use serde_json::{Value, json};
+use tsukuyomi_core::{Error, Result, ToolDef, ToolHost};
+use tsukuyomi_store::schedule::Schedule;
+use tsukuyomi_store::tasks::{Push, Task, Tasks as Store};
+
+use crate::channels::{Arrival, ContextId, Inbox};
+
+/// How long a `wait` may block one tool call: none by default (until the
+/// tasks end); `seconds` caps it. A wait that times out says so.
+const WAIT_CEILING: Duration = Duration::from_secs(3600);
+
+/// The task runner and its tools, beside every tool `inner` serves.
+pub struct TaskTools {
+    store: Store,
+    schedule: Schedule,
+    /// The hub a started task's brief is handed to, and a finished task's
+    /// end is woken into: set by the bot once the hub exists (the runner
+    /// cannot exist before its store, and the hub cannot exist before its
+    /// tools — the same knot `WakeTools` avoids by never asking).
+    inbox: Mutex<Option<Arc<dyn Inbox>>>,
+    inner: Arc<dyn ToolHost>,
+    /// What a pushed update looks like is built here; the poster is a
+    /// plain HTTP client so a test can aim it at a loopback listener. It
+    /// carries a timeout (spec §4.3.3 recommends 10–30 s for webhook
+    /// requests): a push is awaited on a task's transition, and an
+    /// unbounded poster could stall the runner on a dead webhook.
+    poster: reqwest::Client,
+    /// Tasks currently running under this process, by id: what `stop`
+    /// aborts. A task started elsewhere (after a restart) is not in here;
+    /// stopping it settles its row — its run, resumed by no one, ends
+    /// stopped rather than working forever.
+    running: Arc<Mutex<HashMap<String, tokio::task::AbortHandle>>>,
+}
+
+impl TaskTools {
+    /// The task tools over `store`, beside `inner`.
+    pub fn new(store: Store, schedule: Schedule, inner: Arc<dyn ToolHost>) -> Self {
+        Self {
+            store,
+            schedule,
+            inbox: Mutex::new(None),
+            inner,
+            poster: reqwest::Client::builder()
+                .timeout(Duration::from_secs(15))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new()),
+            running: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// The hub started tasks run on and ended tasks wake into.
+    pub fn with_inbox(self, inbox: Arc<dyn Inbox>) -> Self {
+        self.set_inbox(inbox);
+        self
+    }
+
+    /// Hand the runner its hub after assembly (the bot builds tools before
+    /// the hub exists; see `bot.rs`).
+    pub fn set_inbox(&self, inbox: Arc<dyn Inbox>) {
+        *self.inbox.lock().unwrap() = Some(inbox);
+    }
+
+    /// The names this host answers itself.
+    const NAMES: [&str; 1] = ["task"];
+
+    /// The `task` tool, as the model sees it.
+    fn definition(&self) -> ToolDef {
+        ToolDef::new(
+            "task",
+            "Tasks: agents that work in the background, so you stay free to talk. \
+             action start: a new task with a short title and a brief (place: the address \
+             of the place it works for, by default the place you work on; \
+             profile and model: optional, defaulting to yours). It starts with an \
+             empty conversation and the brief, and has this tool too. \
+             list: your tasks. result: a task's last final message (task: its ID). \
+             wait: waits until the tasks listed in tasks have ended (any: true for any \
+             one of them; seconds caps the wait), then gives each one's end and final \
+             message; while you wait you do nothing else. \
+             stop: stops a task and everything it started. \
+             A task's end wakes its parent conversation with one line naming it. \
+             All tasks share the cap.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["start", "list", "result", "wait", "stop"] },
+                    "title": { "type": "string" },
+                    "brief": { "type": "string" },
+                    "place": { "type": "string" },
+                    "profile": { "type": "string" },
+                    "model": { "type": "string" },
+                    "task": { "type": "string" },
+                    "tasks": { "type": "array", "items": { "type": "string" } },
+                    "any": { "type": "boolean" },
+                    "seconds": { "type": "number" }
+                },
+                "required": ["action"]
+            }),
+        )
+    }
+
+    fn inbox(&self) -> Result<Arc<dyn Inbox>> {
+        self.inbox
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| Error::Tool("tasks cannot run yet: no hub is wired".into()))
+    }
+
+    /// Start a task for `parent` (a conversation key) with `brief`, and run
+    /// it to its end in the background. Answers the task row.
+    ///
+    /// The task's conversation is `<parent>/<ulid>` when it forked from a
+    /// parent (the native fork shape), else a fresh `task:<ulid>` key.
+    pub async fn start(
+        &self,
+        parent: Option<&str>,
+        brief: &str,
+        profile: Option<&str>,
+        model: &str,
+    ) -> Result<Task> {
+        let context = match parent {
+            Some(parent) => format!("{parent}/{}", crate::id()),
+            None => format!("task:{}", crate::id()),
+        };
+        let task = self
+            .store
+            .start(&context, parent, brief, profile, model)
+            .await?;
+        self.run(task.id.clone(), context, brief.to_string());
+        Ok(task)
+    }
+
+    /// Start the task a routine firing began, naming it in `routine_run`:
+    /// the routine's brief is the task's brief, in a fresh context.
+    /// `profile`/`model` are the routine's resolved profile (0027) —
+    /// `None`/the bot default when it named none, or named one that did
+    /// not resolve — recorded on the task row as every task records the
+    /// profile and model it was started with.
+    pub async fn start_routine(
+        &self,
+        routine_id: &str,
+        place: &str,
+        brief: &str,
+        profile: Option<&str>,
+        model: &str,
+    ) -> Result<Task> {
+        let task = self.start(Some(place), brief, profile, model).await?;
+        // Name the task in the firing that started it, so "why does this
+        // task exist" is answerable from the routine side too.
+        if let Err(error) = self.store.link_routine(routine_id, &task.id).await {
+            tracing::warn!(%error, routine = routine_id, task = task.id, "a routine's task was not named in its firing");
+        }
+        Ok(task)
+    }
+
+    /// Run one started task to its end: ask the hub in its own context,
+    /// settle its row, push its transitions, and wake its parent when
+    /// nobody was waiting.
+    fn run(&self, id: String, context: String, brief: String) {
+        let me = self.clone_shallow();
+        let key = id.clone();
+        let handle = tokio::spawn(async move {
+            me.run_task(id, context, brief).await;
+        });
+        self.running
+            .lock()
+            .unwrap()
+            .insert(key, handle.abort_handle());
+    }
+
+    async fn run_task(&self, id: String, context: String, brief: String) {
+        let result = async {
+            let inbox = self.inbox()?;
+            self.store.mark_working(&id).await?;
+            self.push(&id).await;
+            let from = format!("restart: the task {id} was started with this brief");
+            let arrival = Arrival::say(format!("[brief from {from}]\n{brief}"));
+            let slot = inbox
+                .ask(ContextId::from(context.clone()), arrival)
+                .await
+                .map_err(|error| Error::Tool(error.to_string()))?;
+            let reply = slot
+                .await
+                .map_err(|_| Error::Tool("the task's turn ended without answering".into()))?;
+            match reply {
+                Ok(answer) => Ok(answer.text.clone()),
+                Err(reason) => Err(Error::Tool(reason.to_string())),
+            }
+        }
+        .await;
+        let settled = match result {
+            Ok(text) => self.store.finish_answered(&id, &text).await,
+            Err(error) => self.store.finish_failed(&id, &error.to_string()).await,
+        };
+        match settled {
+            Ok(task) => {
+                self.push(&task.id).await;
+                self.wake_parent(&task).await;
+            }
+            Err(error) => {
+                tracing::warn!(%error, task = id, "a task's end was not kept");
+            }
+        }
+        self.running.lock().unwrap().remove(&id);
+    }
+
+    /// One line into the parent conversation when a task ends — the end
+    /// the parent is told. A `wait` reads the row itself, so this wake is
+    /// for the unattended case; a parent that both waited and is woken
+    /// reads one extra line naming an end it already saw, which is noise
+    /// it can ignore, never a lost result. (Tracking live waiters to
+    /// suppress it is a refinement, not a correctness need.)
+    async fn wake_parent(&self, task: &Task) {
+        let Some(parent) = task.parent.as_deref() else {
+            return;
+        };
+        let line = match task.outcome.as_deref() {
+            Some("answered") => {
+                let first = task
+                    .result
+                    .as_deref()
+                    .unwrap_or_default()
+                    .lines()
+                    .find(|line| !line.trim().is_empty())
+                    .unwrap_or("(no text)");
+                format!("task {} finished: {}", task.id, first)
+            }
+            Some("failed") => format!(
+                "task {} could not answer: {}",
+                task.id,
+                task.error.as_deref().unwrap_or("unknown")
+            ),
+            _ => format!("task {} ended ({:?})", task.id, task.outcome),
+        };
+        let wake = self
+            .schedule
+            .wake(parent, &line, "child", Some(&task.id))
+            .await;
+        if let Err(error) = wake {
+            tracing::warn!(%error, task = task.id, "a task's end could not wake its parent");
+        }
+    }
+
+    /// POST a task's transition to every webhook registered for it.
+    /// Best-effort and loud: a push that fails is one warning, never a
+    /// failed end (the row is the record; the push is a doorbell).
+    ///
+    /// The payload is a spec `StreamResponse` (§3.1.7, §4.3.3) — a
+    /// `statusUpdate`, preceded by an `artifactUpdate` when the task
+    /// answered — POSTed as `application/a2a+json`, with the
+    /// registration's `AuthenticationInfo` (or its legacy bearer token)
+    /// as the `Authorization` header.
+    async fn push(&self, task_id: &str) {
+        let pushes = match self.store.pushes(task_id).await {
+            Ok(pushes) => pushes,
+            Err(error) => {
+                tracing::warn!(%error, task = task_id, "a task's push registrations could not be read");
+                return;
+            }
+        };
+        let Some(task) = self.store.task(task_id).await.ok().flatten() else {
+            return;
+        };
+        let events = push_events(&task);
+        for push in &pushes {
+            let authorization = push_authorization(push);
+            if let Some(authorization) = &authorization
+                && reqwest::header::HeaderValue::from_str(authorization).is_err()
+            {
+                tracing::warn!(task = task_id, url = push.url, "a task push's credentials are not a valid authorization header; not delivered");
+                continue;
+            }
+            for event in &events {
+                let body = match serde_json::to_string(event) {
+                    Ok(body) => body,
+                    Err(error) => {
+                        tracing::warn!(%error, task = task_id, "a task push could not be rendered");
+                        continue;
+                    }
+                };
+                let mut request = self
+                    .poster
+                    .post(&push.url)
+                    .header("content-type", "application/a2a+json")
+                    .body(body);
+                if let Some(authorization) = &authorization {
+                    request = request.header("authorization", authorization.as_str());
+                }
+                match request.send().await {
+                    Ok(response) if response.status().is_success() => {}
+                    Ok(response) => {
+                        tracing::warn!(task = task_id, url = push.url, status = %response.status(), "a task push was refused by its webhook");
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, task = task_id, url = push.url, "a task push could not be delivered");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A shallow clone sharing the running registry (the runner spawns
+    /// itself): same store, schedule, inbox, poster.
+    fn clone_shallow(&self) -> Self {
+        Self {
+            store: self.store.clone(),
+            schedule: self.schedule.clone(),
+            inbox: Mutex::new(self.inbox.lock().unwrap().clone()),
+            inner: Arc::clone(&self.inner),
+            poster: self.poster.clone(),
+            running: Arc::clone(&self.running),
+        }
+    }
+
+    /// One task row by id (the wire's `tasks/get`).
+    pub async fn task_row(&self, id: &str) -> Result<Option<Task>> {
+        self.store.task(id).await
+    }
+
+    /// Every task row (the wire's `tasks/list`).
+    pub async fn all_rows(&self) -> Result<Vec<Task>> {
+        self.store.all().await
+    }
+
+    /// Register a push webhook for a task (the wire's push config).
+    pub async fn register_push(
+        &self,
+        task: &str,
+        url: &str,
+        token: Option<&str>,
+        auth_scheme: Option<&str>,
+        auth_credentials: Option<&str>,
+    ) -> Result<Push> {
+        self.store
+            .register_push(task, url, token, auth_scheme, auth_credentials)
+            .await
+    }
+
+    /// A task's push registrations.
+    pub async fn pushes(&self, task: &str) -> Result<Vec<Push>> {
+        self.store.pushes(task).await
+    }
+
+    /// Remove one push registration.
+    pub async fn remove_push(&self, id: &str) -> Result<bool> {
+        self.store.remove_push(id).await
+    }
+
+    /// Stop a task and everything it started: descendants settle first
+    /// (deepest first, so no new descendant appears while stopping), then
+    /// the task itself. Each abort is local when it runs here; a task
+    /// started elsewhere settles its row stopped — its run, resumed by
+    /// no one, ends there rather than working forever.
+    pub async fn stop(&self, id: &str) -> Result<Task> {
+        self.stop_tree(id).await
+    }
+
+    async fn stop_tree(&self, id: &str) -> Result<Task> {
+        // Guard the walk: a cycle in spawned edges (impossible through
+        // `start`, which always forks a fresh context) must not loop.
+        let mut queue = vec![id.to_string()];
+        let mut seen = std::collections::HashSet::new();
+        let mut order: Vec<String> = Vec::new();
+        while let Some(current) = queue.pop() {
+            if !seen.insert(current.clone()) {
+                continue;
+            }
+            order.push(current.clone());
+            for child in self.store.children_of(&current).await? {
+                queue.push(child.id);
+            }
+        }
+        // Deepest first: reverse discovery order puts leaves before roots.
+        let mut settled = None;
+        for victim in order.iter().rev() {
+            if let Some(handle) = self.running.lock().unwrap().remove(victim) {
+                handle.abort();
+            }
+            let task = self.store.finish_stopped(victim).await?;
+            self.push(victim).await;
+            if victim == id {
+                settled = Some(task);
+            }
+        }
+        settled.ok_or_else(|| Error::Tool(format!("no task `{id}`")))
+    }
+
+    /// `task` with `action` start.
+    async fn start_action(&self, arguments: &Value, place: &str) -> Result<Value> {
+        let brief = text(arguments, "brief")?;
+        let profile = arguments.get("profile").and_then(Value::as_str);
+        let model = arguments
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or("offline");
+        let title = arguments.get("title").and_then(Value::as_str);
+        let with_title = match title {
+            Some(title) => format!("{title}\n{brief}"),
+            None => brief.to_string(),
+        };
+        let task = self.start(Some(place), &with_title, profile, model).await?;
+        Ok(Value::String(format!(
+            "task {} started in {}:\n{}",
+            task.id, task.context, task.brief
+        )))
+    }
+
+    /// `task` with `action` list.
+    async fn list_action(&self) -> Result<Value> {
+        let tasks = self.store.all().await?;
+        if tasks.is_empty() {
+            return Ok(Value::String("No tasks yet.".to_string()));
+        }
+        let lines: Vec<String> = tasks
+            .iter()
+            .map(|task| {
+                format!(
+                    "{} [{}] {} — {}",
+                    task.id,
+                    task.state,
+                    task.context,
+                    first_line(&task.brief)
+                )
+            })
+            .collect();
+        Ok(Value::String(lines.join("\n")))
+    }
+
+    /// `task` with `action` result.
+    async fn result_action(&self, arguments: &Value) -> Result<Value> {
+        let id = text(arguments, "task")?;
+        let task = self
+            .store
+            .task(id)
+            .await?
+            .ok_or_else(|| Error::Tool(format!("no task `{id}`")))?;
+        let head = format!("{} [{}] in {}:\n{}", task.id, task.state, task.context, task.brief);
+        let body = match (&task.outcome, &task.result, &task.error) {
+            (_, Some(result), _) => result.clone(),
+            (_, None, Some(error)) => format!("It could not answer: {error}"),
+            _ => "No final message yet.".to_string(),
+        };
+        Ok(Value::String(format!("{head}\n{body}")))
+    }
+
+    /// `task` with `action` wait.
+    async fn wait_action(&self, arguments: &Value) -> Result<Value> {
+        let ids: Vec<String> = arguments
+            .get("tasks")
+            .and_then(Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if ids.is_empty() {
+            return Err(Error::Tool("wait takes `tasks`: the ids to wait for".into()));
+        }
+        let any = arguments.get("any").and_then(Value::as_bool) == Some(true);
+        let seconds = arguments
+            .get("seconds")
+            .and_then(Value::as_f64)
+            .map(Duration::from_secs_f64)
+            .unwrap_or(WAIT_CEILING)
+            .min(WAIT_CEILING);
+        let deadline = tokio::time::Instant::now() + seconds;
+        loop {
+            let mut ended: Vec<Task> = Vec::new();
+            let mut pending = 0usize;
+            for id in &ids {
+                match self.store.task(id).await? {
+                    Some(task) if task.outcome.is_some() => ended.push(task),
+                    Some(_) => pending += 1,
+                    None => {
+                        return Err(Error::Tool(format!("no task `{id}`")));
+                    }
+                }
+            }
+            if pending == 0 || (any && !ended.is_empty()) {
+                let lines: Vec<String> = ended
+                    .iter()
+                    .map(|task| {
+                        match (&task.outcome, &task.result, &task.error) {
+                            (Some(outcome), _, Some(error)) if outcome == "failed" => {
+                                format!("{} failed: {error}", task.id)
+                            }
+                            (_, Some(result), _) => format!("{}: {}", task.id, result.trim()),
+                            _ => format!("{} ended ({:?})", task.id, task.outcome),
+                        }
+                    })
+                    .collect();
+                return Ok(Value::String(lines.join("\n")));
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Ok(Value::String(format!(
+                    "still working after {}s: {}",
+                    seconds.as_secs(),
+                    ids.join(", ")
+                )));
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+
+    /// `task` with `action` stop.
+    async fn stop_action(&self, arguments: &Value) -> Result<Value> {
+        let id = text(arguments, "task")?;
+        let task = self.stop(id).await?;
+        Ok(Value::String(format!("{} stopped.", task.id)))
+    }
+}
+
+fn first_line(text: &str) -> String {
+    let line = text
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("(empty)");
+    let clipped: String = line.chars().take(150).collect();
+    if line.chars().count() > 150 {
+        format!("{clipped}…")
+    } else {
+        clipped
+    }
+}
+
+fn text<'a>(arguments: &'a Value, key: &str) -> Result<&'a str> {
+    arguments
+        .get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| Error::Tool(format!("this tool needs `{key}`, a string")))
+}
+
+/// The `StreamResponse`s a transition of `task` pushes, in stream order:
+/// the answer as an artifact update when there is one (the same
+/// `<id>:result` artifact `tasks/get` renders), then the status update —
+/// a failed task's reason as its status message, as on the wire.
+fn push_events(task: &Task) -> Vec<::a2a::StreamResponse> {
+    use ::a2a::{
+        Artifact, Message, Part, Role, StreamResponse, TaskArtifactUpdateEvent,
+        TaskStatus, TaskStatusUpdateEvent,
+    };
+    let state = crate::wire::task_state(&task.state);
+    let mut events = Vec::new();
+    if let Some(result) = &task.result {
+        events.push(StreamResponse::ArtifactUpdate(TaskArtifactUpdateEvent {
+            task_id: task.id.clone(),
+            context_id: task.context.clone(),
+            artifact: Artifact {
+                artifact_id: format!("{}:result", task.id),
+                name: Some("result".to_string()),
+                description: None,
+                parts: vec![Part::text(result.clone())],
+                metadata: None,
+                extensions: None,
+            },
+            append: Some(false),
+            last_chunk: Some(true),
+            metadata: None,
+        }));
+    }
+    let message = match (&task.error, &state) {
+        (Some(error), ::a2a::TaskState::Failed) => {
+            let mut message = Message::new(Role::Agent, vec![Part::text(error.clone())]);
+            message.context_id = Some(task.context.clone());
+            message.task_id = Some(task.id.clone());
+            Some(message)
+        }
+        _ => None,
+    };
+    events.push(StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
+        task_id: task.id.clone(),
+        context_id: task.context.clone(),
+        status: TaskStatus {
+            state,
+            message,
+            timestamp: None,
+        },
+        metadata: None,
+    }));
+    events
+}
+
+/// The `Authorization` value a push carries: its `AuthenticationInfo`
+/// (`<scheme> <credentials>`, spec §4.3.3) when the config named one,
+/// else the legacy bearer token.
+fn push_authorization(push: &Push) -> Option<String> {
+    match (&push.auth_scheme, &push.auth_credentials) {
+        (Some(scheme), Some(credentials)) => Some(format!("{scheme} {credentials}")),
+        (Some(scheme), None) => Some(scheme.clone()),
+        (None, _) => push.token.as_ref().map(|token| format!("Bearer {token}")),
+    }
+}
+
+#[async_trait]
+impl ToolHost for TaskTools {
+    async fn definitions(&self) -> Result<Vec<ToolDef>> {
+        let mut tools = self.inner.definitions().await?;
+        tools.retain(|tool| !Self::NAMES.contains(&tool.name.as_str()));
+        tools.push(self.definition());
+        Ok(tools)
+    }
+
+    async fn execute(&self, name: &str, arguments: &Value) -> Result<Value> {
+        if name != "task" {
+            return self.inner.execute(name, arguments).await;
+        }
+        // Tools are context-free: the model copies the place it works for,
+        // exactly as `send` does. `place` defaults to the task's parent
+        // key when given; start requires it (or a brief-only fresh task).
+        let place = arguments.get("place").and_then(Value::as_str);
+        match arguments.get("action").and_then(Value::as_str) {
+            Some("start") => {
+                let place = place.ok_or_else(|| {
+                    Error::Tool("start takes `place`: the conversation it forks from".into())
+                })?;
+                self.start_action(arguments, place).await
+            }
+            Some("list") => self.list_action().await,
+            Some("result") => self.result_action(arguments).await,
+            Some("wait") => self.wait_action(arguments).await,
+            Some("stop") => self.stop_action(arguments).await,
+            Some(other) => Err(Error::Tool(format!(
+                "`task` actions are start, list, result, wait and stop, not `{other}`"
+            ))),
+            None => Err(Error::Tool("`task` takes an `action`".into())),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A webhook receiver parses what it is POSTed with an A2A
+    /// `StreamResponse` reader (spec §4.3.3), so the pushed shape is a
+    /// wire contract, not a courtesy dump: a status update in spec
+    /// state words, the answer as an artifact update before it, and
+    /// the config's `AuthenticationInfo` as the authorization.
+    #[test]
+    fn a_pushed_transition_is_a_stream_response_with_its_authentication() {
+        let task = Task {
+            id: "child:1".to_string(),
+            context: "discord:#x/1".to_string(),
+            parent: None,
+            brief: "the brief".to_string(),
+            profile: None,
+            model: "offline/offline".to_string(),
+            state: "done".to_string(),
+            outcome: Some("answered".to_string()),
+            result: Some("the answer".to_string()),
+            error: None,
+        };
+        let events = push_events(&task);
+        let bodies: Vec<String> = events
+            .iter()
+            .map(|event| serde_json::to_string(event).expect("renderable"))
+            .collect();
+        assert!(bodies[0].contains("\"artifactUpdate\""), "{}", bodies[0]);
+        assert!(bodies[1].contains("\"statusUpdate\""), "{}", bodies[1]);
+        assert!(
+            bodies[1].contains("TASK_STATE_COMPLETED"),
+            "{}",
+            bodies[1]
+        );
+        // The receiver's reader accepts what the poster sends.
+        for body in &bodies {
+            let _: ::a2a::StreamResponse =
+                serde_json::from_str(body).expect("a receiver can parse it");
+        }
+
+        let push = Push {
+            id: "task_push:1".to_string(),
+            task: task.id.clone(),
+            url: "http://127.0.0.1/hook".to_string(),
+            token: Some("legacy".to_string()),
+            auth_scheme: Some("Bearer".to_string()),
+            auth_credentials: Some("secret-token".to_string()),
+        };
+        assert_eq!(push_authorization(&push).as_deref(), Some("Bearer secret-token"));
+        let legacy = Push {
+            auth_scheme: None,
+            auth_credentials: None,
+            ..push
+        };
+        assert_eq!(push_authorization(&legacy).as_deref(), Some("Bearer legacy"));
+    }
+}

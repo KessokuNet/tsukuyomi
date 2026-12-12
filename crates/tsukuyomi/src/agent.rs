@@ -21,6 +21,7 @@
 //! What the judge answered is kept per message in the store when there is one, so a message
 //! judged before — delivered again, or still unread after a restart — is not paid for twice.
 //! What the store says bears on a batch is put into its prompt before the run ([`Recall`]),
+//! the standing rules the store keeps are composed into the prompt's prefix ([`Rules`]),
 //! and what the bot answered is read back after it when `[memory].extract` names a model
 //! ([`Extractor`]).
 //!
@@ -38,15 +39,17 @@ use chrono::Utc;
 use rig_agent::run::RunSpec;
 use rig_core::completion::Document;
 use tsukuyomi_core::{
-    ContextBudget, Driver, Fragment, Model, RunConfig, RunStore, Stop, ToolDef, ToolHost,
+    Compacted, ContextBudget, Driver, Error as CoreError, Fragment, Model, RunConfig, RunStore,
+    Stop, ToolDef, ToolHost,
 };
 use tsukuyomi_store::{Held, Memories};
 use tsukuyomi_store::verdict::Kept;
 
-use crate::channels::{Arrival, ContextId, Steer, TurnError, Turns, Watchers};
+use crate::channels::{Arrival, CompactError, ContextId, Steer, TurnError, Turns, Watchers};
 use crate::judge::{Judge, Line, Verdict};
 use crate::prompt::Prompt;
 use crate::recall::Recall;
+use crate::rules::Rules;
 
 /// How many of a channel's last messages the judge is shown, as pots' `judgeContextMessages`.
 const RECENT: usize = 20;
@@ -79,6 +82,9 @@ pub struct Agent {
     verdicts: Option<Memories>,
     /// What the store says bears on a turn, put into its prompt. `None` asks nothing.
     recall: Option<Recall>,
+    /// The standing rules the store keeps, composed into the prompt's prefix.
+    /// `None` keeps the base prompt alone, as before they were data.
+    rules: Option<Rules>,
     /// Where a turn's trace is written. `None` runs untraced, exactly as
     /// before this existed; a bound is not a requirement.
     tracer: Option<crate::tracing::Tracer>,
@@ -107,6 +113,7 @@ impl Agent {
             judge: None,
             verdicts: None,
             recall: None,
+            rules: None,
             tracer: None,
             recent: Mutex::new(HashMap::new()),
         })
@@ -127,6 +134,15 @@ impl Agent {
     /// The same bot, given what `recall` says bears on each turn.
     pub fn with_recall(mut self, recall: Recall) -> Self {
         self.recall = Some(recall);
+        self
+    }
+
+    /// The same bot, its standing rules read from the store and composed into
+    /// every new run's prompt prefix. Amendable in the store, taken up on the
+    /// next turn; a run already in flight keeps the prompt it was checkpointed
+    /// with, rules and all.
+    pub fn with_rules(mut self, rules: Rules) -> Self {
+        self.rules = Some(rules);
         self
     }
 
@@ -332,6 +348,57 @@ impl Agent {
 }
 
 impl Turns for Agent {
+    /// Compact between turns, with the bot's own model and window: the same
+    /// summarizer an automatic compaction uses, asked now. With no window
+    /// configured the kept tail still bounds the span — about
+    /// [`tsukuyomi_core::compact::DEFAULT_KEEP_RECENT_TOKENS`] tokens stay
+    /// verbatim — and the summarization input is fitted only by the cut.
+    async fn compact(&self, context: &ContextId) -> Result<Compacted, CompactError> {
+        let budget = self.budget.unwrap_or_else(|| {
+            tsukuyomi_core::ContextBudget::new(u64::MAX / 4).with_reserve(0)
+        });
+        let driver = Driver::new(&*self.model, &*self.host, &*self.store);
+        match driver.compact(context.as_str(), &budget).await {
+            Ok(compacted) => {
+                match &compacted.summary {
+                    Some(summary) => tracing::info!(
+                        %context,
+                        from = summary.from,
+                        through = summary.through,
+                        before = compacted.before,
+                        after = compacted.after,
+                        "conversation compacted on request"
+                    ),
+                    None => tracing::info!(
+                        %context,
+                        "compaction on request found nothing to summarize"
+                    ),
+                }
+                Ok(compacted)
+            }
+            Err(CoreError::Unsupported { what }) => {
+                Err(CompactError::Busy(what.to_string()))
+            }
+            Err(error) => Err(CompactError::Failed(error.to_string())),
+        }
+    }
+
+    /// Clear a run left checkpointed and waiting — a turn suspended on its
+    /// sender's tools, or one a stopped process left behind — so whoever
+    /// speaks next starts from the transcript, not from a turn nobody
+    /// finished. A turn running now is flagged by the hub, not cleared
+    /// under its own driver.
+    async fn cancel(&self, context: &ContextId) -> bool {
+        let driver = Driver::new(&*self.model, &*self.host, &*self.store);
+        match driver.cancel_run(context.as_str()).await {
+            Ok(cleared) => cleared,
+            Err(error) => {
+                tracing::warn!(%context, %error, "a waiting run could not be cleared on cancel");
+                false
+            }
+        }
+    }
+
     async fn turn(
         &self,
         context: &ContextId,
@@ -427,6 +494,10 @@ impl Turns for Agent {
                     person: row.person,
                     text: row.text,
                     addressed: row.addressed,
+                    // Held rows are plain arrivals, judged and replayed as
+                    // text: they carry no sender's tools or answers.
+                    offered: Vec::new(),
+                    tool_answers: Vec::new(),
                 });
             }
         }
@@ -438,9 +509,19 @@ impl Turns for Agent {
 
         let mut spec = self.spec.clone();
         if let Some(prompt) = &self.prompt {
+            // The standing rules, read anew so an amendment is this turn's:
+            // a store that cannot answer costs the block, not the turn (see
+            // `Rules`). The budget is this turn's, so the window floor and
+            // its truncation order are decided here, where the window is known.
+            let block = match &self.rules {
+                Some(rules) => rules.block(self.budget).await,
+                None => None,
+            };
             // A run already in flight keeps the prompt it was checkpointed with; this is the
             // one a new run starts from.
-            spec.preamble = Some(prompt.conversation(context.as_str())?);
+            spec.preamble = Some(
+                prompt.conversation_with_rules(context.as_str(), block.as_deref())?,
+            );
         }
         // What the store says bears on this batch goes into the prompt as a document, which
         // rig places after the system preamble; a resumed run keeps the prompt it was
@@ -454,8 +535,25 @@ impl Turns for Agent {
                 additional_props: HashMap::new(),
             });
         }
+        // Tools a sender brought ride beside the agent's own in this turn's
+        // catalogue, reserved for the sender to answer; tool answers it
+        // brought answer the calls those presented in earlier turns. Both
+        // are the batch's, whichever arrival carried them.
+        let mut catalogue = self.tools.clone();
+        for arrival in &batch {
+            catalogue.extend(arrival.offered.iter().cloned());
+        }
+        let external: Vec<String> = batch
+            .iter()
+            .flat_map(|arrival| arrival.offered.iter())
+            .map(|tool| tool.name.clone())
+            .collect();
+        let answers: Vec<(String, String)> = batch
+            .iter()
+            .flat_map(|arrival| arrival.tool_answers.iter().cloned())
+            .collect();
         let config = RunConfig::new(spec)
-            .with_tools(&self.tools)?
+            .with_tools(&catalogue)?
             .with_capabilities(
                 rig_core::completion::ProviderCapabilities::new()
                     .with_native_output_tool_composition(self.structured_output),
@@ -522,12 +620,21 @@ impl Turns for Agent {
             Some(Self::prompt(&arrived))
         };
         driver = driver.with_steer(&steer_hook);
+        // Calls the sender reserved are answered by the sender, never run
+        // by the agent's host; and a cancel flagged on this turn's steer
+        // stops the drive at its next boundary.
+        if !external.is_empty() {
+            driver = driver.with_external_tools(&external);
+        }
+        let cancel_hook = || steer.is_cancelled();
+        driver = driver.with_cancel(&cancel_hook);
         let outcome = match driver
-            .drive(
+            .drive_with_answers(
                 context.as_str(),
                 &config,
                 Self::prompt(&batch),
                 Stop::AtDone,
+                &answers,
             )
             .await
         {
@@ -543,11 +650,31 @@ impl Turns for Agent {
             }
         };
 
+        if let Some(summary) = &outcome.summary {
+            tracing::info!(
+                %context,
+                from = summary.from,
+                through = summary.through,
+                before = summary.before,
+                after = summary.after,
+                "conversation summarized before the turn: soft trimming was not enough"
+            );
+        }
+        if let Some(error) = &outcome.summary_error {
+            tracing::warn!(
+                %context,
+                %error,
+                "the summary this turn needed was not recorded; it ran on the unsummarized context"
+            );
+        }
         if let Some(episode) = episode {
             episode.finish(None);
         }
-        // No response means the turn did not reach `Done` — a suspension, which only a test
-        // asks for today. The answer is then empty: the checkpoint is what says where it is.
+        // No response means the turn did not reach `Done` — a suspension: the
+        // run stopped at a call only its sender can answer, checkpointed
+        // with that call open. The answer is then empty — the calls already
+        // streamed to whoever watched, and the checkpoint is what says
+        // where the turn is waiting.
         // A suspended turn read its held arrivals but did not finish, so
         // they stay held — rows standing, exactly as a failed turn leaves
         // them. Releasing rows for a turn that never completed would lose

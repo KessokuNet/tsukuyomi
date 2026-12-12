@@ -31,7 +31,22 @@ async fn live(database: &str) -> Option<Memories> {
     };
     config.database = database.to_string();
     println!("arrival: {} on {NAMESPACE}/{database}", config.url);
-    let db = typed::connect(&config).await.expect("a connection");
+    // Tests in this binary run in parallel on a fresh server: two handles
+    // selecting/creating databases in the one namespace at once can meet a
+    // transaction conflict on the catalog. The setup is idempotent, so a
+    // bounded retry is the honest answer, not a shared lock between tests.
+    let mut attempt = 0;
+    let db = loop {
+        attempt += 1;
+        match typed::connect(&config).await {
+            Ok(db) => break db,
+            Err(error) if attempt < 12 => {
+                eprintln!("arrival connect attempt {attempt} for {database}: {error}; retrying");
+                tokio::time::sleep(std::time::Duration::from_millis(150 * attempt)).await;
+            }
+            Err(error) => panic!("a connection after {attempt} attempts: {error}"),
+        }
+    };
     db.query(format!("REMOVE DATABASE IF EXISTS {database};"))
         .await
         .and_then(|response| response.check())

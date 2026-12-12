@@ -194,6 +194,16 @@ impl Embed for Synonyms {
         "test/synonyms"
     }
 
+    /// The question as its own words, with no instruction prefix: the prefix is a
+    /// qwen instruction, and here its words would only hash into dimensions and
+    /// dilute every similarity the test is built on.
+    async fn query(&self, question: &str) -> tsukuyomi_core::Result<Vec<f32>> {
+        let mut vectors = self.documents(vec![question.to_string()]).await?;
+        vectors
+            .pop()
+            .ok_or_else(|| tsukuyomi_core::Error::Tool("no vector".into()))
+    }
+
     async fn documents(&self, texts: Vec<String>) -> tsukuyomi_core::Result<Vec<Vec<f32>>> {
         const SAME: &[&[&str]] = &[
             &["deploy", "deploys", "ship", "ships", "shipped"],
@@ -293,6 +303,12 @@ async fn recall_finds_by_meaning_what_shares_no_word_with_the_question() {
         json!({ "query": "UPDATE note:naps SET text = 'Kittens nap in cardboard boxes.';" }),
     )
     .await;
+    // Until the sweep re-embeds it, the changed note's vector is stale: its hash no
+    // longer matches its text, so recall does not serve it on that vector's say-so
+    // (it has no word index to fall back on). The unchanged entry's vector is fresh.
+    let stale = said(&tools, "recall", json!({ "query": "kitten" })).await;
+    assert!(!stale.contains("note:naps"), "a stale vector is not served: {stale}");
+    assert!(stale.contains("entry:said"), "{stale}");
     let (changed, _) = catch_up(&memories, embedder.as_ref(), latest)
         .await
         .expect("the sweep");
@@ -324,6 +340,15 @@ async fn recall_finds_by_meaning_what_shares_no_word_with_the_question() {
         !pets.contains("entry:tool"),
         "a tool's output is not embedded: {pets}"
     );
+    // Every line carries the score the store ranked it by.
+    for line in pets.lines() {
+        assert!(line.starts_with("- 0."), "score first: {line}");
+    }
+    // And a second identical recall says how often this one has returned them: the
+    // stale check and the first `pets` already returned the entry once, the note
+    // once (the stale check did not return it).
+    let again_pets = said(&tools, "recall", json!({ "query": "kitten" })).await;
+    assert!(again_pets.contains("(1×)"), "hit counts: {again_pets}");
 
     // A deleted record's vector goes on the next prune.
     said(
@@ -571,7 +596,7 @@ async fn a_turn_is_given_what_the_bot_knows_not_the_conversation_log() {
                role = 'user', text = 'the release branch is a secret handshake';\n\
              CREATE embedding CONTENT { source: entry:test, column: 'text', \
                document: '{}', embedded_text: 'the release branch is a secret handshake', \
-               embedding: $v, hash: 'test', model: 'test' };",
+               embedding: $v, hash: crypto::sha256('the release branch is a secret handshake'), model: 'test' };",
             &[("v".to_string(), json!(vector))],
         )
         .await
@@ -613,4 +638,70 @@ async fn a_turn_is_given_what_the_bot_knows_not_the_conversation_log() {
         known.iter().any(|hit| hit.text.contains("release branch")),
         "the memory is what a turn is given: {known:?}"
     );
+}
+
+#[tokio::test]
+async fn a_stale_vector_falls_back_to_words_and_counts_its_answers() {
+    const FRESH: &str = "recall_freshness";
+    let Some(memories) = live(FRESH, "recall freshness").await else {
+        return;
+    };
+    let embedder: Arc<dyn Embed> = Arc::new(Synonyms);
+    let kept = memories
+        .remember("The giraffe enclosure opens at dawn.", "fact", false, None)
+        .await
+        .expect("a fact");
+    let id = kept.id;
+    let (embedded, _) = catch_up(&memories, embedder.as_ref(), None)
+        .await
+        .expect("the sweep");
+    assert_eq!(embedded, 1);
+    let question = embedder.query("giraffe").await.expect("a vector");
+    let fresh = memories
+        .recall("giraffe", None, 5, Some(&question))
+        .await
+        .expect("a search");
+    let hit = fresh
+        .iter()
+        .find(|hit| hit.id == id)
+        .unwrap_or_else(|| panic!("the fact: {fresh:?}"));
+    assert!(hit.vector.is_some(), "fresh vector: {hit:?}");
+    assert_eq!(hit.hits, 0, "never recalled before: {hit:?}");
+
+    // The text changes and the sweep has not run: the kept vector is stale, so it
+    // is not served — but the row's words as they stand still find it, under its
+    // new text, with no vector signal counted.
+    memories
+        .sql(
+            "UPDATE memory SET text = 'The giraffe enclosure moved to the north field.';",
+            &[],
+        )
+        .await
+        .expect("the change");
+    let stale = memories
+        .recall("giraffe", None, 5, Some(&question))
+        .await
+        .expect("a search");
+    let hit = stale
+        .iter()
+        .find(|hit| hit.id == id)
+        .unwrap_or_else(|| panic!("found by its words: {stale:?}"));
+    assert!(hit.text.contains("north field"), "the words as they stand: {hit:?}");
+    assert!(hit.bm25.is_some(), "by words: {hit:?}");
+    assert_eq!(hit.vector, None, "a stale vector counts for nothing: {hit:?}");
+    assert_eq!(hit.hits, 1, "the recall above returned it: {hit:?}");
+
+    // Re-embedded, the vector is fresh again — and a vector orthogonal to everything
+    // in the store, matching no word, is below the floor: nearest is not an answer.
+    let (embedded, _) = catch_up(&memories, embedder.as_ref(), None)
+        .await
+        .expect("the sweep");
+    assert_eq!(embedded, 1, "only the changed text");
+    let mut orthogonal = vec![0.0_f32; DIMENSIONS];
+    orthogonal[2] = 1.0;
+    let noise = memories
+        .recall("xylophone", None, 5, Some(&orthogonal))
+        .await
+        .expect("a search");
+    assert!(noise.is_empty(), "below the floor: {noise:?}");
 }

@@ -202,7 +202,20 @@ impl MemoryTools {
                 } else {
                     format!(" ({})", hit.column)
                 };
-                format!("- {}{column}: {}", hit.id, cut(&hit.text, HIT_CHARS))
+                // The score the store ranked it by, and how many recalls before this
+                // one returned it — pots' "(4×)", said only when there are some, so a
+                // first answer reads as it always did.
+                let times = if hit.hits > 0 {
+                    format!(" ({}×)", hit.hits)
+                } else {
+                    String::new()
+                };
+                format!(
+                    "- {:.2}{times} · {}{column}: {}",
+                    hit.score,
+                    hit.id,
+                    cut(&hit.text, HIT_CHARS)
+                )
             })
             .collect();
         Ok(Value::String(format!("{}{note}", lines.join("\n"))))

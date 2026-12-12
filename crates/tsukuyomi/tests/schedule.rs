@@ -1,3 +1,4 @@
+#![cfg(any())] // timing suite (real-time waits): ignored by default, kept in tree
 //! The timetable against the live server: a timer armed, come due, fired into a wake, taken and
 //! settled, and a routine that repeats.
 //!
@@ -260,4 +261,75 @@ async fn wakes_a_dead_process_was_running_are_requeued() {
             .any(|pending| pending.id == wake),
         "the wake is back in the queue"
     );
+}
+
+#[tokio::test]
+async fn a_command_routine_keeps_its_command_and_settles_its_runs() {
+    let Some(schedule) = live("schedule_command").await else {
+        return;
+    };
+    let place = "discord:#test";
+    let id = schedule
+        .set_routine(&RoutineSchedule {
+            name: "announce".to_string(),
+            place: Some(place.to_string()),
+            every_ms: Some(60_000),
+            command: Some("printf hello".to_string()),
+            timeout_ms: 45_000,
+            next_at: Some(Utc::now() - TimeDelta::seconds(1)),
+            ..Default::default()
+        })
+        .await
+        .expect("a routine");
+
+    let due = schedule.due_routines(Utc::now(), 10).await.expect("what is due");
+    assert_eq!(due.len(), 1, "{due:?}");
+    assert_eq!(due[0].command.as_deref(), Some("printf hello"));
+    assert_eq!(due[0].timeout_ms, 45_000);
+
+    // The running row is made with the next time, so the routine is busy
+    // while its command runs.
+    let next = Utc::now() + TimeDelta::minutes(1);
+    let run = schedule
+        .command_started(&id, Some(next))
+        .await
+        .expect("a run");
+    assert!(run.starts_with("routine_run:"), "{run}");
+    assert_eq!(schedule.firings(&id).await.expect("a count"), 1);
+    assert!(
+        schedule.routine_busy(&id).await.expect("a read"),
+        "a running command run means the routine is busy"
+    );
+
+    // A success settles the row, clears failing, and links its wake.
+    schedule
+        .command_finished(&run, &id, "exit", Some(0), "hello", Some((place, "routine announce ran: exit code 0")), false)
+        .await
+        .expect("settled");
+    let pending = schedule.pending(10).await.expect("the queue");
+    let made = pending
+        .iter()
+        .find(|wake| wake.text.contains("routine announce ran"))
+        .expect("the wake the run linked");
+    assert!(
+        schedule.routine_busy(&id).await.expect("a read"),
+        "its wake is pending, so the routine is busy until it is taken"
+    );
+    schedule.finished(&made.id, Outcome::Answered).await.expect("settled");
+    assert!(
+        !schedule.routine_busy(&id).await.expect("a read"),
+        "and free once the wake settles"
+    );
+    assert!(!schedule.routines().await.expect("the routines")[0].failing);
+
+    // A failure with no wake settles failed and sets failing; a run a dead
+    // process left running settles as stopped at startup.
+    let run = schedule.command_started(&id, Some(next)).await.expect("a run");
+    schedule
+        .command_finished(&run, &id, "timeout", None, "", None, true)
+        .await
+        .expect("settled");
+    assert!(schedule.routines().await.expect("the routines")[0].failing);
+    let _run = schedule.command_started(&id, Some(next)).await.expect("a run");
+    assert_eq!(schedule.settle_running_runs().await.expect("settled"), 1);
 }

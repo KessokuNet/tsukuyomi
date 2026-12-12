@@ -4,7 +4,8 @@
 //! only what stays the same for a conversation, and it says only what no single tool can say
 //! for itself. The rest is in skills, which the model reads when the work calls for them.
 //!
-//! Code gathers the facts (the bot's name, its `AGENTS.md`, the skill catalog) and a Tera
+//! Code gathers the facts (the bot's name, its `AGENTS.md`, the skill catalog, the
+//! standing rules from the store) and a Tera
 //! template decides how they are said. The template is compiled in (`prompt.md.tera`); a bot
 //! folder may hold its own `prompt.md.tera` instead. A section appears only when its fact
 //! does, so the prompt never points at something the bot does not have.
@@ -110,7 +111,7 @@ impl Prompt {
             max_skills: DEFAULT_MAX_SKILLS,
             last: Mutex::new(None),
         };
-        prompt.build(Some("discord"), Some("discord:#0"), true)?;
+        prompt.build(Some("discord"), Some("discord:#0"), true, None)?;
         Ok(prompt)
     }
 
@@ -137,14 +138,27 @@ impl Prompt {
     /// The system prompt for a conversation on `platform` (the namespace of its context id:
     /// `discord`, `a2a`, …), as it stands now: the persona and the skills as they are on disk.
     pub fn system(&self, platform: Option<&str>) -> Result<String, PromptError> {
-        self.build(platform, None, false)
+        self.build(platform, None, false, None)
     }
 
     /// The system prompt for the conversation `here` (its context id, `discord:#123`, which
     /// is also its address), so the bot knows where its answer goes.
     pub fn conversation(&self, here: &str) -> Result<String, PromptError> {
+        self.conversation_with_rules(here, None)
+    }
+
+    /// The same, with `rules` — the standing-rules block composed for this turn
+    /// ([`crate::rules`]) — set into the prompt. The built-in template carries it
+    /// last, after the skills; a bot folder's own template may place `{{ rules }}`
+    /// where it likes, and one that never mentions it still gets the block,
+    /// appended at the end, so an amended rule cannot be silently templated away.
+    pub fn conversation_with_rules(
+        &self,
+        here: &str,
+        rules: Option<&str>,
+    ) -> Result<String, PromptError> {
         let platform = here.split_once(':').map(|(namespace, _)| namespace);
-        self.build(platform, Some(here), false)
+        self.build(platform, Some(here), false, rules)
     }
 
     /// `loud` says each skill that was left out, and why: at start that is worth a warning,
@@ -154,6 +168,7 @@ impl Prompt {
         platform: Option<&str>,
         here: Option<&str>,
         loud: bool,
+        rules: Option<&str>,
     ) -> Result<String, PromptError> {
         let mut context = Context::new();
         context.insert("name", &self.name);
@@ -169,7 +184,16 @@ impl Prompt {
         );
         context.insert("persona", &self.persona());
         context.insert("skills", &self.skills(platform, loud));
-        Ok(self.tera.render(TEMPLATE, &context)?.trim().to_string())
+        context.insert("rules", &rules);
+        let rendered = self.tera.render(TEMPLATE, &context)?.trim().to_string();
+        // The guarantee, whatever the template: a composed block the render
+        // does not carry is appended, at the end of the preamble — still
+        // inside the cached prefix, and after everything the template put
+        // there, so nothing it said is displaced.
+        Ok(match rules {
+            Some(block) if !rendered.contains(block) => format!("{rendered}\n\n{block}"),
+            _ => rendered,
+        })
     }
 
     /// What the bot is called, when the configuration says.
@@ -515,6 +539,36 @@ mod tests {
             with.contains("`recall`") && with.contains("`memory_sql`"),
             "{with}"
         );
+    }
+
+    #[test]
+    fn the_rules_reach_the_prompt_even_when_a_template_never_mentions_them() {
+        // The breakage this pins: a rule amended in the store but templated
+        // away would silently stop standing, on every turn, with the row
+        // still there to look correct in the database.
+        let block = "[rules] Standing rules:\n- Always say what you did.";
+        let prompt = Prompt::new(None, None, Vec::new()).unwrap();
+        let system = prompt
+            .conversation_with_rules("discord:#1", Some(block))
+            .unwrap();
+        assert!(system.contains(block), "{system}");
+        assert!(
+            system.ends_with(block),
+            "the built-in template carries the rules last: {system}"
+        );
+
+        // A bot folder's own template that ignores `rules` gets the block
+        // appended rather than losing it.
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::write(folder.path().join(TEMPLATE), "{{ name }} says: {{ persona }}")
+            .unwrap();
+        let custom = Prompt::new(None, Some(folder.path().into()), Vec::new()).unwrap();
+        let system = custom
+            .conversation_with_rules("discord:#1", Some(block))
+            .unwrap();
+        assert!(system.contains(block), "{system}");
+        // And no rules composed is no block appended.
+        assert!(!custom.conversation("discord:#1").unwrap().contains("[rules]"));
     }
 
     #[test]

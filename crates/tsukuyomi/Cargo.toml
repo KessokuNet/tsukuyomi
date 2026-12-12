@@ -62,17 +62,21 @@ surrealkit.workspace = true
 toml.workspace = true
 tokio = { workspace = true, features = ["io-std", "signal", "process", "time"] }
 ulid.workspace = true
+# Task push notifications POST transitions to caller webhooks.
+reqwest.workspace = true
 
 [dev-dependencies]
 # Replays recorded classifier traffic, so the judge's wires are tested without a key.
 rig-cassette.workspace = true
-reqwest = { workspace = true, features = ["stream"] }
 # rig's scripted model, so the provider's stream is tested through rig's own erasure.
 rig-core = { workspace = true, features = ["test-utils"] }
 tempfile.workspace = true
 ciborium.workspace = true
 # The shard's tests bound every wait, so a broken hub fails instead of hanging.
 tokio = { workspace = true, features = ["time"] }
+# The embedded in-memory engine (`connect("memory")`), for tests that prove store
+# behaviour without a server; the runtime client does not carry it.
+surrealdb = { workspace = true, features = ["kv-mem"] }
 
 [lints]
 workspace = true

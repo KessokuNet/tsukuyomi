@@ -24,6 +24,9 @@ use crate::scheduler::CronTrigger;
 const LONGEST: TimeDelta = TimeDelta::days(365);
 /// How many a routine may repeat by: one second. Anything shorter is a spin, not a schedule.
 const SHORTEST_MS: i64 = 1_000;
+/// How long a command run may take when the routine gives no `timeout`:
+/// pots' default for a `--run` routine (`routines.ts`).
+const DEFAULT_TIMEOUT_MS: i64 = 10 * 60_000;
 
 /// The `wake` and `routine` tools, beside every tool `tools` serves.
 pub struct WakeTools {
@@ -83,10 +86,9 @@ impl WakeTools {
             ),
             ToolDef::new(
                 "routine",
-                "Add, list or remove a routine: a wake that comes back on its own. action is \
+                "Add, list or remove a routine: work that comes back on its own. action is \
                  add, list or remove. add takes name (letters, digits, - and _), place (the \
-                 conversation it wakes, as an address), every (90s, 30m, 2h, 1d) or cron (a five-field expression \"0 9 * * 1-5\", with an optional tz naming an IANA zone such as Asia/Tokyo; without one it fires in this machine's zone) and note (what \
-                 it says). remove takes name. Listing answers every routine with its next time.",
+                 conversation it wakes, as an address), a timing — every (90s, 30m, 2h, 1d), cron (a five-field expression \"0 9 * * 1-5\", with an optional tz naming an IANA zone such as Asia/Tokyo; without one it fires in this machine's zone), or after (90s, 30m, 2h, 1d; also `in`, and `timeout` with no command) to fire once after that long — and exactly one kind of work: note (what the wake says; needs place), brief (also `child`: start a task with it forked from place, or an ephemeral child session when there is no place), or command (also `run`: a shell command run at each firing; its output wakes the place when it has one, and a failure wakes it once per failure streak). place is required for note and optional for brief and command. profile (optional) names a configured profile for model work a brief firing starts; it is stored for any kind, but a note or command firing starts no model run, so it changes nothing there. enabled: false holds the routine without firing it. With command, timeout (90s, 30m, 2h, 1d) stops a run after that long; default 10m. remove takes name. Listing answers every routine with its next time.",
                 object(
                     json!({
                         "action": { "type": "string", "enum": ["add", "list", "remove"] },
@@ -95,7 +97,16 @@ impl WakeTools {
                         "every": { "type": "string" },
                         "cron": { "type": "string" },
                         "tz": { "type": "string" },
-                        "note": { "type": "string" }
+                        "note": { "type": "string" },
+                        "brief": { "type": "string" },
+                        "child": { "type": "string" },
+                        "enabled": { "type": "boolean" },
+                        "profile": { "type": "string" },
+                        "command": { "type": "string" },
+                        "run": { "type": "string" },
+                        "timeout": { "type": ["string", "number"] },
+                        "after": { "type": "string" },
+                        "in": { "type": "string" }
                     }),
                     &["action"],
                 ),
@@ -189,11 +200,23 @@ impl WakeTools {
                             .map(|every| format!(" every {}s", every / 1000))
                             .or_else(|| routine.cron.clone().map(|cron| format!(" cron {cron}")))
                             .unwrap_or_default();
+                        let held = if routine.enabled { "" } else { " (held)" };
+                        let profile = routine
+                            .profile
+                            .as_deref()
+                            .map(|profile| format!(" profile {profile}"))
+                            .unwrap_or_default();
+                        let work = if let Some(command) = &routine.command {
+                            format!("runs {command:?} (timeout {}ms)", routine.timeout_ms)
+                        } else if let Some(brief) = &routine.brief {
+                            format!("starts a task: {brief}")
+                        } else {
+                            routine.note.clone().unwrap_or_default()
+                        };
                         format!(
-                            "- {}{every}, next {when}, at {}: {}",
-                            routine.name,
+                            "- {name}{held}{every}{profile}, next {when}, at {}: {work}",
+                            name = routine.name,
                             routine.place.as_deref().unwrap_or("(no place)"),
-                            routine.note.as_deref().unwrap_or("")
                         )
                     })
                     .collect();
@@ -233,24 +256,171 @@ impl WakeTools {
                         "a routine's name is letters, digits, - and _".to_string(),
                     ));
                 }
-                let place = text(arguments, "place")?;
-                let note = text(arguments, "note")?;
+                // place is required only where a firing wakes one (a note);
+                // a command keeps its output on its run row and a brief
+                // without a place starts an ephemeral child session.
+                let place = arguments
+                    .get("place")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|place| !place.is_empty())
+                    .map(str::to_string);
+                // Accepted for any kind and stored as given (0027); it is
+                // applied at fire time only where the firing starts model
+                // work, and an unconfigured name falls back to the default
+                // there rather than refusing the routine here.
+                let profile = arguments
+                    .get("profile")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|profile| !profile.is_empty())
+                    .map(str::to_string);
+                // `child` is pots' name for the payload `brief` carries here.
+                let brief = arguments
+                    .get("brief")
+                    .or_else(|| arguments.get("child"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|brief| !brief.is_empty())
+                    .map(str::to_string);
+                // The work: pots' `--run` (here `command`, as the row names
+                // it, with `run` kept as its alias), validated before
+                // anything is armed, as cron is. A command and a brief are
+                // two different firings; giving both is a mistake to name,
+                // not a precedence to guess.
+                let command_arg = arguments.get("command").or_else(|| arguments.get("run"));
+                let command = match command_arg {
+                    None => None,
+                    Some(value) => {
+                        let command = value
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|command| !command.is_empty())
+                            .ok_or_else(|| Error::Tool("command is empty".to_string()))?;
+                        Some(command.to_string())
+                    }
+                };
+                if command.is_some() && brief.is_some() {
+                    return Err(Error::Tool(
+                        "a routine runs a command or starts a child with brief/child, not both"
+                            .to_string(),
+                    ));
+                }
+                let enabled = arguments
+                    .get("enabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                // `timeout`: with a command, how long a run may take (pots'
+                // `--timeout is for --run`, default 10m). Without one it is
+                // the one-shot timing — fire once after this long — which
+                // `after`/`in` say directly.
+                let timeout = match arguments.get("timeout") {
+                    None => None,
+                    Some(Value::Number(ms)) => ms.as_i64().filter(|ms| *ms > 0).map(TimeDelta::milliseconds),
+                    Some(_) => Some(asked(text(arguments, "timeout")?)?),
+                };
+                if arguments.get("timeout").is_some() && timeout.is_none() {
+                    return Err(Error::Tool("timeout must be more than 0".to_string()));
+                }
+                // Exactly one payload, as the store requires: a note given
+                // beside a command or a brief is refused here, where the
+                // model can fix it, rather than kept on the row and ignored.
+                let note = arguments
+                    .get("note")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|note| !note.is_empty())
+                    .map(str::to_string);
+                if note.is_some() && (brief.is_some() || command.is_some()) {
+                    return Err(Error::Tool(
+                        "a routine carries exactly one of note, brief/child or command/run"
+                            .to_string(),
+                    ));
+                }
+                if note.is_none() && brief.is_none() && command.is_none() {
+                    return Err(Error::Tool(
+                        "a routine needs exactly one of note, brief/child or command/run"
+                            .to_string(),
+                    ));
+                }
+                if note.is_some() && place.is_none() {
+                    return Err(Error::Tool(
+                        "a note routine needs place: the conversation it wakes".to_string(),
+                    ));
+                }
+                let timeout_ms = if command.is_some() {
+                    timeout.map_or(DEFAULT_TIMEOUT_MS, |limit| limit.num_milliseconds())
+                } else {
+                    0
+                };
                 let now = Utc::now();
+                // The timing: every, cron, or once after a duration (`after`,
+                // `in`, or a bare `timeout` with no command). Exactly one,
+                // validated before arming like the cron expression is.
+                let after_arg = arguments.get("after").or_else(|| arguments.get("in")).or_else(|| {
+                    if command.is_none() {
+                        arguments.get("timeout")
+                    } else {
+                        None
+                    }
+                });
+                let timings = [
+                    arguments.get("every").is_some(),
+                    arguments.get("cron").is_some(),
+                    after_arg.is_some(),
+                ];
+                if timings.iter().filter(|present| **present).count() > 1 {
+                    return Err(Error::Tool(
+                        "a routine repeats by every or by cron, not both — or fires once after a duration"
+                            .to_string(),
+                    ));
+                }
                 let (every_ms, cron, tz, when, how) =
-                    match (arguments.get("every"), arguments.get("cron")) {
-                        (Some(_), Some(_)) => {
+                    match (arguments.get("every"), arguments.get("cron"), after_arg) {
+                        (None, None, None) => {
                             return Err(Error::Tool(
-                                "a routine repeats by every or by cron, not both"
+                                "a routine needs every (90s, 30m, 2h, 1d), a cron expression, or after (90s, 30m, 2h, 1d) to fire once"
                                     .to_string(),
                             ));
                         }
-                        (None, None) => {
+                        // Unreachable: the timings count above already refused
+                        // more than one of every/cron/after. Named so the match
+                        // is exhaustive without a wildcard hiding a new shape.
+                        (Some(_), Some(_), None) => {
                             return Err(Error::Tool(
-                                "a routine needs every (90s, 30m, 2h, 1d) or a cron expression"
+                                "a routine repeats by every or by cron, not both — or fires once after a duration"
                                     .to_string(),
                             ));
                         }
-                        (Some(_), None) => {
+                        (_, _, Some(after_value)) => {
+                            let after = match after_value {
+                                Value::Number(ms) => ms
+                                    .as_i64()
+                                    .filter(|ms| *ms > 0)
+                                    .map(TimeDelta::milliseconds)
+                                    .ok_or_else(|| Error::Tool("after must be more than 0".to_string()))?,
+                                _ => asked(after_value.as_str().unwrap_or_default())?,
+                            };
+                            if after.num_milliseconds() <= 0 {
+                                return Err(Error::Tool("after must be more than 0".to_string()));
+                            }
+                            let label_owned;
+                            let label = match after_value.as_str() {
+                                Some(text) => text,
+                                None => {
+                                    label_owned = format!("{}ms", after.num_milliseconds());
+                                    &label_owned
+                                }
+                            };
+                            (
+                                None,
+                                None,
+                                None,
+                                now + after,
+                                format!("once after {label}"),
+                            )
+                        }
+                        (Some(_), None, None) => {
                             let every = asked(text(arguments, "every")?)?;
                             if every.num_milliseconds() < SHORTEST_MS {
                                 return Err(Error::Tool(format!(
@@ -267,7 +437,7 @@ impl WakeTools {
                                 format!("every {}", text(arguments, "every")?),
                             )
                         }
-                        (None, Some(_)) => {
+                        (None, Some(_), None) => {
                             let expression = text(arguments, "cron")?;
                             let parsed = crate::cron::Cron::parse(expression)
                                 .map_err(Error::Tool)?;
@@ -302,16 +472,22 @@ impl WakeTools {
                     };
                 let schedule = RoutineSchedule {
                     name: name.to_string(),
-                    place: Some(place.to_string()),
+                    place,
                     every_ms,
                     cron: cron.map(str::to_string),
                     tz,
-                    note: Some(note.to_string()),
+                    note,
+                    brief,
+                    command,
+                    timeout_ms,
+                    enabled,
+                    profile,
                     next_at: Some(when),
                 };
                 let routine = self.schedule.set_routine(&schedule).await?;
                 if let Some(trigger) = &self.trigger
                     && schedule.cron.is_some()
+                    && schedule.enabled
                 {
                     // The row just written, re-read by id so the mirror
                     // carries exactly what the store holds, next_at included.

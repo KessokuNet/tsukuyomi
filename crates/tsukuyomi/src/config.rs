@@ -69,6 +69,9 @@ pub struct Config {
     /// What the bot does with its memory beyond the tools.
     #[serde(default)]
     memory: Memory,
+    /// How long the sweep keeps its own bookkeeping before pruning it.
+    #[serde(default)]
+    dreaming: DreamingConf,
     /// The folder the file was read from: what a relative path in it is relative to.
     #[serde(skip)]
     home: Option<PathBuf>,
@@ -119,6 +122,27 @@ struct A2a {
     env: Option<String>,
     /// The file the bearer token is read from.
     file: Option<PathBuf>,
+    /// The other agents this bot may call, by name: `[a2a.peers.kikuri]`.
+    #[serde(default)]
+    peers: BTreeMap<String, A2aPeer>,
+}
+
+/// `[a2a.peers.<name>]`: one remote agent, and where the token that reaches it lives.
+///
+/// The token follows the provider rule: `env` or `file` names where it is, never the
+/// value — and neither names none, which calls the peer without one, as pots does (a
+/// peer with no token is handed to). `timeout` bounds one request to the peer.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct A2aPeer {
+    /// Where the peer's card is read; the card names its JSON-RPC interface.
+    url: Option<String>,
+    /// The variable the bearer token is read from.
+    env: Option<String>,
+    /// The file the bearer token is read from.
+    file: Option<PathBuf>,
+    /// How long one request may take: `30s`, `2m`, … (`crate::duration`'s shapes).
+    timeout: Option<String>,
 }
 
 /// The HTTP wire, resolved: where it binds, what it advertises, and the token it demands.
@@ -442,6 +466,44 @@ fn yes() -> bool {
     true
 }
 
+/// `[dreaming]`: how long each kind of runtime row is kept before the
+/// dream sweep prunes it, and how often that sweep runs. A window is a
+/// duration such as `7d`, or `off` to keep a kind forever; unset keys take
+/// the defaults [`Config::dreaming`] names.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DreamingConf {
+    /// Finished trace episodes (with their spans), kept this long.
+    traces: Option<String>,
+    /// Finished routine firings, kept this long.
+    routine_runs: Option<String>,
+    /// `step` raw payloads, kept this long before the payload is emptied.
+    step_payloads: Option<String>,
+    /// How often the dream sweep runs.
+    every: Option<String>,
+}
+
+/// `[dreaming]`, resolved: a window of `None` is a kind kept forever, and
+/// a sweep with every window `None` does not run at all.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DreamingSetting {
+    /// Finished traces, with their spans, older than this go.
+    pub traces: Option<std::time::Duration>,
+    /// Routine firings no longer running, older than this go.
+    pub routine_runs: Option<std::time::Duration>,
+    /// `step` payloads older than this are emptied; the rows stand.
+    pub step_payloads: Option<std::time::Duration>,
+    /// How often the sweep looks.
+    pub every: std::time::Duration,
+}
+
+impl DreamingSetting {
+    /// Whether any window is on: with none on, the sweep would only look.
+    pub fn enabled(&self) -> bool {
+        self.traces.is_some() || self.routine_runs.is_some() || self.step_payloads.is_some()
+    }
+}
+
 impl Default for Memory {
     fn default() -> Self {
         Self {
@@ -737,6 +799,30 @@ impl Config {
         })
     }
 
+    /// `[profiles.<name>]` as the `provider/model` a task row names: the
+    /// same resolution [`profile_named`](Self::profile_named) gives the
+    /// bot's own profile, for a routine that asks for a different one.
+    pub fn profile_model(&self, name: &str) -> Result<String> {
+        let resolved = self.profile_named(name)?;
+        Ok(format!("{}/{}", resolved.provider, resolved.model))
+    }
+
+    /// Every profile's `provider/model`, by name, for whoever must resolve
+    /// a stored profile name later (the clock, at a routine's firing).
+    /// A profile that does not resolve is left out: at fire time it is
+    /// indistinguishable from a name that was never configured, and the
+    /// firing falls back to the default model rather than failing.
+    pub fn profile_models(&self) -> BTreeMap<String, String> {
+        self.profiles
+            .keys()
+            .filter_map(|name| {
+                self.profile_model(name)
+                    .ok()
+                    .map(|model| (name.clone(), model))
+            })
+            .collect()
+    }
+
     /// Who decides whether a message that was not addressed to the bot wakes it.
     pub fn judge(&self) -> Result<JudgeSetting<'_>> {
         let Some(judge) = &self.judge else {
@@ -780,6 +866,63 @@ impl Config {
         Ok(MemorySetting {
             auto_recall: self.memory.auto_recall,
             extract,
+            every,
+        })
+    }
+
+    /// How long the dream sweep keeps each kind of row: the environment
+    /// (`TSUKUYOMI_DREAMING_TRACES`, `_ROUTINE_RUNS`, `_STEP_PAYLOADS`,
+    /// `_EVERY`), then the file, then the defaults — traces and routine
+    /// runs seven days, as pots keeps its spans (`SPAN_RETENTION_DAYS`),
+    /// step payloads thirty days, and a sweep every hour, as pots prunes.
+    /// `off` keeps a kind forever. A window of zero is refused rather than
+    /// believed: it would prune everything finished, and `off` already
+    /// says "keep it" without the ambiguity.
+    pub fn dreaming(&self) -> Result<DreamingSetting> {
+        self.dreaming_with(&|name| std::env::var(name).ok())
+    }
+
+    /// The same, with the environment supplied by the caller.
+    pub fn dreaming_with(&self, env: &dyn Fn(&str) -> Option<String>) -> Result<DreamingSetting> {
+        use std::time::Duration;
+        let window = |key: &str, file: &Option<String>, set: &str, days: u64| -> Result<Option<Duration>> {
+            let value = pick(env(set), file.as_deref(), "");
+            if value.is_empty() {
+                return Ok(Some(Duration::from_secs(days * 86_400)));
+            }
+            if value == "off" {
+                return Ok(None);
+            }
+            let span = crate::duration::parse(&value)
+                .map_err(|why| stable_eyre::eyre::eyre!("`[dreaming].{key}`: {why}; write a duration such as `7d`, or `off`"))?;
+            let span = span.to_std().unwrap_or(Duration::ZERO);
+            if span.is_zero() {
+                bail!("`[dreaming].{key}` is zero; name a window, or `off` to keep it forever");
+            }
+            Ok(Some(span))
+        };
+        let every_text = pick(env("TSUKUYOMI_DREAMING_EVERY"), self.dreaming.every.as_deref(), "1h");
+        let every = crate::duration::parse(&every_text)
+            .map_err(|why| stable_eyre::eyre::eyre!("`[dreaming].every`: {why}"))?
+            .to_std()
+            .unwrap_or(std::time::Duration::ZERO);
+        if every.is_zero() {
+            bail!("`[dreaming].every` must be longer than zero");
+        }
+        Ok(DreamingSetting {
+            traces: window("traces", &self.dreaming.traces, "TSUKUYOMI_DREAMING_TRACES", 7)?,
+            routine_runs: window(
+                "routine_runs",
+                &self.dreaming.routine_runs,
+                "TSUKUYOMI_DREAMING_ROUTINE_RUNS",
+                7,
+            )?,
+            step_payloads: window(
+                "step_payloads",
+                &self.dreaming.step_payloads,
+                "TSUKUYOMI_DREAMING_STEP_PAYLOADS",
+                30,
+            )?,
             every,
         })
     }
@@ -859,6 +1002,65 @@ impl Config {
             url,
             token,
         }))
+    }
+
+    /// The other agents this bot may call, resolved: `[a2a.peers.<name>]` with each
+    /// peer's token read from the place it names, and its request timeout settled
+    /// (30 s unless `timeout` says otherwise).
+    ///
+    /// A peer with no `url`, with both token places named, or with a timeout that is
+    /// not a duration longer than zero, is refused by name — a peer nobody can reach
+    /// must not quietly vanish from the tool the model is told about.
+    pub fn a2a_peers(&self) -> Result<Vec<crate::platforms::a2a_client::Peer>> {
+        self.a2a_peers_with(&|name| std::env::var(name).ok())
+    }
+
+    /// The same, with the environment supplied by the caller.
+    pub fn a2a_peers_with(
+        &self,
+        env: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<Vec<crate::platforms::a2a_client::Peer>> {
+        let mut peers = Vec::with_capacity(self.a2a.peers.len());
+        for (name, peer) in &self.a2a.peers {
+            let owner = format!("`[a2a.peers.{name}]`");
+            let url = peer
+                .url
+                .as_deref()
+                .filter(|url| !url.trim().is_empty())
+                .ok_or_else(|| {
+                    stable_eyre::eyre::eyre!("{owner} has no `url`: name where the peer's card is")
+                })?
+                .to_string();
+            let token = match (&peer.env, &peer.file) {
+                (Some(variable), Some(path)) => bail!(
+                    "{owner} names both the variable {variable} and the file {}; a token \
+                     comes from one place, so give one",
+                    path.display()
+                ),
+                (Some(variable), None) => Some(from_env(&owner, variable, env)?),
+                (None, Some(path)) => Some(from_file(&owner, path)?),
+                (None, None) => None,
+            };
+            let timeout = match peer.timeout.as_deref() {
+                None => std::time::Duration::from_secs(30),
+                Some(text) => {
+                    let parsed = crate::duration::parse(text)
+                        .map_err(|why| stable_eyre::eyre::eyre!("{owner} `timeout`: {why}"))?;
+                    parsed.to_std().ok().filter(|timeout| !timeout.is_zero()).ok_or_else(|| {
+                        stable_eyre::eyre::eyre!(
+                            "{owner} `timeout` is {text:?}; it must be longer than zero"
+                        )
+                    })?
+                }
+            };
+            peers.push(crate::platforms::a2a_client::Peer {
+                name: name.clone(),
+                url,
+                token,
+                timeout,
+            });
+        }
+        Ok(peers)
     }
 
     /// The Discord bot token, or `None` when there is no `[discord]` section.
@@ -1263,6 +1465,48 @@ mod tests {
     }
 
     #[test]
+    fn a2a_peers_resolve_their_tokens_and_timeouts_by_name() {
+        let configured = config(
+            "[a2a.peers.kikuri]\nurl = \"http://100.95.2.77:8790/\"\nenv = \"KIKURI_TOKEN\"\ntimeout = \"45s\"\n\n[a2a.peers.open]\nurl = \"http://127.0.0.1:9000\"\n",
+        );
+        let peers = configured
+            .a2a_peers_with(&env(&[("KIKURI_TOKEN", "a secret")]))
+            .expect("the peers");
+        assert_eq!(peers.len(), 2);
+        let kikuri = peers.iter().find(|peer| peer.name == "kikuri").expect("kikuri");
+        assert_eq!(kikuri.url, "http://100.95.2.77:8790/");
+        assert_eq!(kikuri.timeout, std::time::Duration::from_secs(45));
+        // The value reached the peer, never its Debug output.
+        assert_eq!(kikuri.token.as_deref(), Some("a secret"));
+        assert!(!format!("{kikuri:?}").contains("a secret"), "{:?}", kikuri);
+        let open = peers.iter().find(|peer| peer.name == "open").expect("open");
+        assert_eq!(open.token, None);
+        assert_eq!(open.timeout, std::time::Duration::from_secs(30));
+        // Nothing configured is no peers, not an error.
+        assert!(config("").a2a_peers_with(&env(&[])).expect("none").is_empty());
+    }
+
+    #[test]
+    fn a2a_peers_refuse_a_missing_url_both_token_places_and_a_zero_timeout() {
+        let no_url = config("[a2a.peers.kikuri]\nenv = \"KIKURI_TOKEN\"\n");
+        let error = no_url.a2a_peers_with(&env(&[])).expect_err("no url");
+        assert!(error.to_string().contains("[a2a.peers.kikuri]"), "{error}");
+        assert!(error.to_string().contains("no `url`"), "{error}");
+
+        let both = config(
+            "[a2a.peers.kikuri]\nurl = \"http://127.0.0.1:9000\"\nenv = \"KIKURI_TOKEN\"\nfile = \"/run/secrets/kikuri.token\"\n",
+        );
+        let error = both.a2a_peers_with(&env(&[])).expect_err("both places");
+        assert!(error.to_string().contains("both the variable"), "{error}");
+
+        let zero = config(
+            "[a2a.peers.kikuri]\nurl = \"http://127.0.0.1:9000\"\ntimeout = \"0s\"\n",
+        );
+        let error = zero.a2a_peers_with(&env(&[])).expect_err("zero timeout");
+        assert!(error.to_string().contains("longer than zero"), "{error}");
+    }
+
+    #[test]
     fn discord_is_on_when_its_section_is_and_needs_its_token() {
         assert!(config("").discord_with(&env(&[])).expect("off").is_none());
         let on = config("[discord]\nenv = \"DISCORD_TOKEN\"\n");
@@ -1551,5 +1795,49 @@ mod tests {
                 .memory()
                 .is_err()
         );
+    }
+
+    #[test]
+    fn dreaming_defaults_to_pots_windows_and_off_keeps_a_kind_forever() {
+        use std::time::Duration;
+        let bare = config("").dreaming().unwrap();
+        assert_eq!(bare.traces, Some(Duration::from_secs(7 * 86_400)));
+        assert_eq!(bare.routine_runs, Some(Duration::from_secs(7 * 86_400)));
+        assert_eq!(bare.step_payloads, Some(Duration::from_secs(30 * 86_400)));
+        assert_eq!(bare.every, Duration::from_secs(3_600));
+        assert!(bare.enabled());
+
+        let named = config(
+            "[dreaming]\ntraces = \"30d\"\nroutine_runs = \"off\"\nstep_payloads = \"90d\"\nevery = \"15m\"\n",
+        )
+        .dreaming()
+        .unwrap();
+        assert_eq!(named.traces, Some(Duration::from_secs(30 * 86_400)));
+        assert_eq!(named.routine_runs, None, "off keeps the kind forever");
+        assert_eq!(named.step_payloads, Some(Duration::from_secs(90 * 86_400)));
+        assert_eq!(named.every, Duration::from_secs(15 * 60));
+
+        let all_off = config(
+            "[dreaming]\ntraces = \"off\"\nroutine_runs = \"off\"\nstep_payloads = \"off\"\n",
+        )
+        .dreaming()
+        .unwrap();
+        assert!(!all_off.enabled(), "every kind off: no sweep runs");
+
+        // The environment wins over the file, as everywhere else.
+        let file = config("[dreaming]\ntraces = \"30d\"\n");
+        let won = file
+            .dreaming_with(&env(&[("TSUKUYOMI_DREAMING_TRACES", "1d")]))
+            .unwrap();
+        assert_eq!(won.traces, Some(Duration::from_secs(86_400)));
+    }
+
+    #[test]
+    fn a_zero_dreaming_window_is_refused_rather_than_believed() {
+        assert!(config("[dreaming]\ntraces = \"0s\"\n").dreaming().is_err());
+        assert!(config("[dreaming]\nevery = \"0s\"\n").dreaming().is_err());
+        assert!(config("[dreaming]\ntraces = \"a week\"\n").dreaming().is_err());
+        // An unknown key never reaches dreaming(): the file itself is refused.
+        assert!(toml::from_str::<Config>("[dreaming]\nunknown = \"1d\"\n").is_err());
     }
 }

@@ -1,6 +1,8 @@
 //! The bus is the ingress path: arrivals are published to JetStream first,
-//! consumed ack-waiting, recorded in SurrealDB, and acked only when settled
-//! (parity decisions 3, 4 and 9; pots' `src/gateway/events.ts` is the shape).
+//! recorded in SurrealDB before they are acked, and handed over per context
+//! concurrently — record in stream order, execution fanned out, settle
+//! written out of band (parity decisions 3, 4 and 9; docs/a2a-native.md,
+//! "Concurrency across contexts").
 //!
 //! Two halves, one stream (`TSUKUYOMI_WAKE`, subjects `arrivals.>`):
 //!
@@ -12,20 +14,22 @@
 //!   error to the platform, never a silent drop — and never a fallback that
 //!   bypasses the row: queue first, DB second, ack on settle.
 //! * **Consume** — [`Bus::run`] pulls with one durable consumer
-//!   (`tsukuyomi-ingress`), strictly in stream order, one message at a time.
-//!   For each delivery it writes the `ingress` row (0019) before anything
-//!   else, hands the arrival to the hub *unacked*, and acks only when that
-//!   arrival settles: declined by the gate (the turn's empty answer), or the
-//!   turn it woke has finished. A turn failure nacks, so the broker
-//!   redelivers and the row's key dedupes it. A message that can never be an
-//!   arrival (unusable payload) is terminated and logged, so nothing behind
-//!   it waits forever. A row already `settled` acks at once: the redelivery
-//!   of a finished arrival starts nothing.
+//!   (`tsukuyomi-ingress`). For each delivery it writes the `ingress` row
+//!   (0019) in stream order, then queues the hand-over on that context's
+//!   own dispatcher: records in stream order, hand-overs fanned out per
+//!   context. Each context's dispatcher hands its arrivals to the hub in
+//!   the order they were recorded while other contexts proceed, each
+//!   context's own hub task serializes its turns, and the settle is
+//!   written by a spawned waiter when the turn ends. A hub refusal nacks
+//!   (the broker redelivers; the row's key dedupes it). A message that
+//!   can never be an arrival (unusable payload) is terminated and logged,
+//!   so nothing behind it waits forever. A row already `settled` acks at
+//!   once: the redelivery of a finished arrival starts nothing.
 //!
 //! The consumer is one per bot, never one per channel (spec: "It is one
-//! consumer per bot"). Hand-overs stay in stream order even though turns
-//! run per context in the hub: the hub batches and debounces, the bus only
-//! guarantees the order messages were first seen.
+//! consumer per bot"). Records stay in stream order even though turns run
+//! per context in the hub: the hub batches and debounces, the bus only
+//! guarantees the order messages were first recorded.
 //!
 //! The interactive wires (A2A `message/send`, OpenAI `/v1`) are *not* this
 //! path: a caller there is waiting for its answer on the same connection,
@@ -33,6 +37,9 @@
 //! without a waiter — the platforms' inbound events — which is exactly the
 //! traffic a crash used to lose.
 
+use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -53,10 +60,23 @@ pub const STREAM: &str = "TSUKUYOMI_WAKE";
 pub const CONSUMER: &str = "tsukuyomi-ingress";
 /// The subject family arrivals are published under.
 pub const SUBJECTS: &str = "arrivals.>";
-/// How long a delivery may go unacked before the broker redelivers it: sized
-/// for a turn, as pots sizes its ack wait — a slow turn holds its ack, and
-/// the redelivery it causes is harmless (the row dedupes it).
-const ACK_WAIT: Duration = Duration::from_secs(300);
+/// How long a pulled message may sit unacked before the broker
+/// redelivers it. The ack follows the hand-over, which may wait behind
+/// its own context's queue, so a redelivery during that wait hands a
+/// copy over again — the row key and the hub's message-id dedupe are
+/// what make that harmless. A crash-recovery bound, not a turn bound.
+const ACK_WAIT: Duration = Duration::from_secs(30);
+
+/// One recorded arrival's hand-over — ask, ack, and the settle waiter —
+/// as a future the consumer loop has not polled yet. Boxed, so recording
+/// a delivery never names the broker's acker type and never polls the
+/// hand-over: polling is the context dispatcher's job (see [`Bus::run`]).
+type HandOver = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+/// The hand-over queue and task of one context. The queue is FIFO by
+/// construction, which is what makes a dispatcher's hand-overs happen in
+/// the order their arrivals were recorded.
+type Dispatcher = (tokio::sync::mpsc::UnboundedSender<HandOver>, tokio::task::JoinHandle<()>);
 
 /// One arrival as it travels: the payload is the arrival itself (spec:
 /// superseded 2026-12-11 — the queue carries the arrival and the row is
@@ -96,6 +116,10 @@ impl Envelope {
             person: self.person.clone(),
             text: self.text.clone(),
             addressed: self.addressed,
+            // The bus carries arrivals, not a sender's tools or their
+            // answers: those ride the waiting connection that asked.
+            offered: Vec::new(),
+            tool_answers: Vec::new(),
         }
     }
 
@@ -133,6 +157,10 @@ pub struct Bus {
     /// consumer on the shared stream (no replay of earlier tests'
     /// arrivals into this test's hub).
     deliver_last: bool,
+    /// How long one fetch may batch before yielding: 30s in deployment,
+    /// near-zero in tests so a published arrival is handed over promptly
+    /// instead of at the batch's expiry.
+    fetch_expires: Duration,
 }
 
 impl Bus {
@@ -171,7 +199,7 @@ impl Bus {
             })
             .await
             .map_err(|error| format!("the ingress stream {stream_name}: {error}"))?;
-        Ok(Self { jetstream, stream, memories, consumer_name: consumer_name.to_string(), deliver_last: false })
+        Ok(Self { jetstream, stream, memories, consumer_name: consumer_name.to_string(), deliver_last: false, fetch_expires: Duration::from_secs(30) })
     }
 
     /// Start this bus's consumer at the last message instead of replaying
@@ -179,6 +207,12 @@ impl Bus {
     /// only what it publishes. The deployment never sets this.
     pub fn with_deliver_last(mut self) -> Self {
         self.deliver_last = true;
+        self
+    }
+
+    /// Shorten the fetch batch (tests; see the field).
+    pub fn with_fetch_expires(mut self, expires: Duration) -> Self {
+        self.fetch_expires = expires;
         self
     }
 
@@ -215,11 +249,34 @@ impl Bus {
         Ok(())
     }
 
+    /// Publish a retry of an arrival the bus already kept: same envelope
+    /// (so the same ingress row key), but a fresh `Nats-Msg-Id` — the
+    /// stream's own dedupe would otherwise swallow the retry inside its
+    /// window. The database key is the permanent dedupe; this header is
+    /// only the doorbell's short memory, so a retry legitimately re-sounds
+    /// it and lets the row dedupe.
+    pub async fn publish_retry(&self, envelope: &Envelope) -> Result<(), String> {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "Nats-Msg-Id",
+            HeaderValue::from(format!("{}:{}", envelope.dedupe_id(), crate::id())),
+        );
+        let payload = serde_json::to_vec(envelope)
+            .map_err(|error| format!("encoding an arrival for the bus: {error}"))?;
+        self.jetstream
+            .publish_with_headers(Envelope::subject(), headers, payload.into())
+            .await
+            .map_err(|error| format!("publishing an arrival retry to the bus: {error}"))?
+            .await
+            .map_err(|error| format!("the bus did not keep an arrival retry: {error}"))?;
+        Ok(())
+    }
+
     /// The durable pull consumer that takes arrivals, created if missing.
     ///
-    /// One per bot, explicit acks, `max_ack_pending` 1: the next message is
-    /// handed over only after the previous one settled (or was nacked), so
-    /// hand-overs are in stream order. `ack_wait` is sized for a turn.
+    /// One per bot, explicit acks. Records stay in stream order (pull,
+    /// record — cheap, bounded); execution fans out per context (see
+    /// `run`), so a hung turn stalls only its own context, never the bot.
     pub async fn consumer(
         &self,
     ) -> Result<nats::jetstream::consumer::Consumer<pull::Config>, String> {
@@ -231,7 +288,7 @@ impl Bus {
                     filter_subject: SUBJECTS.to_string(),
                     ack_policy: nats::jetstream::consumer::AckPolicy::Explicit,
                     ack_wait: ACK_WAIT,
-                    max_ack_pending: 1,
+                    max_ack_pending: 64,
                     deliver_policy: if self.deliver_last {
                         nats::jetstream::consumer::DeliverPolicy::Last
                     } else {
@@ -244,14 +301,21 @@ impl Bus {
             .map_err(|error| format!("the ingress consumer {}: {error}", self.consumer_name))
     }
 
-    /// Run the ingress consumer until `stop` turns true: pull one, record
-    /// it, hand it to the hub, settle it, ack it — in that order, per
-    /// message. An in-hand message settles before the loop takes another;
-    /// shutdown waits for it, so its ack or nak reaches the broker and the
-    /// arrival is redelivered on the next start instead of held in limbo.
-    pub async fn run<H: ?Sized>(self: Arc<Self>, hub: Arc<H>, mut stop: Stop)
+    /// Run the ingress consumer until `stop` turns true: pull up to eight,
+    /// record each in stream order, and queue each hand-over on its
+    /// context's dispatcher — records in stream order, hand-overs fanned
+    /// out per context. The recording half never waits on a hand-over: a
+    /// context whose hub queue is full backpressures only its own
+    /// dispatcher, while the loop goes on recording other contexts'
+    /// arrivals. Shutdown stops pulling, then drains: every dispatcher
+    /// finishes the hand-overs already queued for it — ask and ack,
+    /// against a still-living hub, which the caller shuts down only once
+    /// this returns — before `run` ends. The settle waiters those
+    /// hand-overs spawned stay detached, settling their rows out of band
+    /// exactly as before (see [`Self::record_arrival`]).
+    pub async fn run<H>(self: Arc<Self>, hub: Arc<H>, mut stop: Stop)
     where
-        H: crate::channels::Inbox,
+        H: crate::channels::Inbox + ?Sized,
     {
         let consumer = match self.consumer().await {
             Ok(consumer) => consumer,
@@ -260,15 +324,51 @@ impl Bus {
                 return;
             }
         };
+        // One hand-over dispatcher per context, started at its first
+        // recorded arrival and kept for the run's life (the hub keeps a
+        // task per context the same way). A dispatcher's queue holds
+        // only unacked deliveries — the ack follows its ask — so the
+        // broker's `max_ack_pending` bounds how deep all of them together
+        // can get; the channel itself need not be bounded to bound that.
+        let mut dispatchers: HashMap<ContextId, Dispatcher> = HashMap::new();
         loop {
             tokio::select! {
                 _ = crate::platforms::stopped(&mut stop) => break,
-                fetched = consumer.fetch().max_messages(1).expires(Duration::from_secs(30)).messages() => {
+                fetched = consumer.fetch().max_messages(8).expires(self.fetch_expires).messages() => {
                     match fetched {
                         Ok(mut messages) => {
                             while let Some(message) = messages.next().await {
                                 match message {
-                                    Ok(message) => self.on_arrival(message, hub.clone()).await,
+                                    Ok(message) => {
+                                        if let Some((context, hand_over)) =
+                                            self.record_arrival(message, hub.clone()).await
+                                        {
+                                            let queued = {
+                                                let (queue, _) = dispatchers.entry(context.clone()).or_insert_with(|| {
+                                                    let (queue, mut hand_overs) =
+                                                        tokio::sync::mpsc::unbounded_channel::<HandOver>();
+                                                    let task = tokio::spawn(async move {
+                                                        while let Some(hand_over) = hand_overs.recv().await {
+                                                            hand_over.await;
+                                                        }
+                                                    });
+                                                    (queue, task)
+                                                });
+                                                queue.send(hand_over).is_ok()
+                                            };
+                                            if !queued {
+                                                // The dispatcher is gone (its task ended under
+                                                // it): the hand-over was never asked and its
+                                                // delivery never acked, so the broker redelivers
+                                                // it and the row — `received`, standing in the
+                                                // store — dedupes the replay. Logged, not lost
+                                                // silently; the next arrival for the context
+                                                // starts a fresh dispatcher.
+                                                tracing::warn!(context = %context, "a recorded arrival's hand-over dispatcher is gone; the delivery stays unacked for redelivery");
+                                                dispatchers.remove(&context);
+                                            }
+                                        }
+                                    }
                                     Err(error) => tracing::warn!(%error, "an arrival could not be read from the bus"),
                                 }
                             }
@@ -281,29 +381,60 @@ impl Bus {
                 }
             }
         }
+        // Stop has ended the pulling. Dropping each sender closes its
+        // queue; a dispatcher drains what is already queued for it —
+        // every ask and ack above — and then ends, and each is awaited
+        // here, before the caller closes the hub under them. A dispatcher
+        // blocked on a full hub queue waits as it did inline before: a
+        // hung context holds shutdown, as a hung turn holds
+        // `Hub::shutdown`, and nothing queued is dropped on the way out.
+        for (context, (queue, task)) in dispatchers {
+            drop(queue);
+            if let Err(error) = task.await {
+                tracing::warn!(%error, context = %context, "a context's hand-over dispatcher did not end cleanly");
+            }
+        }
     }
 
-    /// One delivery: record, hand over, settle, ack — or nak/term why not.
+    /// One delivery, recording half: decode, write the `ingress` row, and
+    /// answer the hand-over still to do — `None` when the delivery is
+    /// finished here (termed, nacked for redelivery, or acked as an
+    /// already-settled row). The hand-over future asks, acks and spawns
+    /// the settle waiter when the context's dispatcher polls it; this
+    /// half never awaits it, which is the fan-out: the loop records in
+    /// stream order and moves on, however long a hand-over waits on its
+    /// own context's hub queue.
     ///
-    /// The ack means settled (decision 9): the row is written and the gate
-    /// decided (declined: the hub answers empty, which is a settle), or the
-    /// turn it woke has finished. A hub refusal (shut down) nacks with a
-    /// short delay. A turn failure nacks: the row stands `failed`, the
-    /// redelivery re-records by key and retries. An unusable payload terms:
-    /// it can never become an arrival, and acking nothing behind it would
-    /// wait forever — landed, logged by subject, so it is seen, not lost
+    /// The ack follows a successful hand-over (decision 9, fan-out shape):
+    /// the row is written and the hub accepted the arrival; the row's
+    /// settle (`settled`/`failed`) is written by the spawned waiter when
+    /// the turn ends. A hub refusal naks: the broker redelivers and the
+    /// row's key dedupes it. A crash between ask and ack is the one
+    /// window that strands a `received` row until a re-publish — stated
+    /// in parity, not hidden. An unusable payload terms: it can never
+    /// become an arrival, and acking nothing behind it would wait
+    /// forever — landed, logged by subject, so it is seen, not lost
     /// silently.
-    async fn on_arrival<H: ?Sized>(&self, message: nats::jetstream::Message, hub: Arc<H>)
+    async fn record_arrival<H>(
+        &self,
+        message: nats::jetstream::Message,
+        hub: Arc<H>,
+    ) -> Option<(ContextId, HandOver)>
     where
-        H: crate::channels::Inbox,
+        H: crate::channels::Inbox + ?Sized,
     {
-        let subject = message.subject.to_string();
-        let envelope: Envelope = match serde_json::from_slice(&message.payload) {
+        // Split first: the payload is ours to read now, the acker is ours
+        // to ack with once the arrival is recorded AND handed over. The
+        // acker moves into the hand-over future below, unpolled until its
+        // context's dispatcher takes it.
+        let (raw, _acker) = message.split();
+        let subject = raw.subject.to_string();
+        let envelope: Envelope = match serde_json::from_slice(&raw.payload) {
             Ok(envelope) => envelope,
             Err(error) => {
                 tracing::warn!(%error, subject, "a bus message is not an arrival; it is terminated");
-                let _ = message.ack_with(AckKind::Term).await;
-                return;
+                let _ = _acker.ack_with(AckKind::Term).await;
+                return None;
             }
         };
         let incoming = Received::new(
@@ -318,69 +449,83 @@ impl Bus {
                 // Nothing was kept, so nothing may be acked: nak and let the
                 // broker bring it again once the store is back.
                 tracing::warn!(%error, context = envelope.context, "an arrival could not be recorded; it is nacked for redelivery");
-                let _ = message.ack_with(AckKind::Nak(Some(Duration::from_secs(1)))).await;
-                return;
+                let _ = _acker.ack_with(AckKind::Nak(Some(Duration::from_secs(1)))).await;
+                return None;
             }
         };
-        let key = recorded.key.clone();
         if recorded.settled() {
             // A redelivery of a finished arrival: the row says settled, the
             // gate already decided — ack without handing anything over.
-            let _ = message.ack().await;
-            return;
+            let _ = _acker.ack().await;
+            return None;
         }
+        let key = recorded.key.clone();
         let context = ContextId::from(envelope.context.clone());
-        let slot = match hub.ask(context.clone(), envelope.arrival()).await {
-            Ok(slot) => slot,
-            Err(error) => {
-                tracing::warn!(%error, context = envelope.context, "the hub refused an arrival; it is nacked for redelivery");
-                let _ = message.ack_with(AckKind::Nak(Some(Duration::from_secs(1)))).await;
-                return;
+        let arrival = envelope.arrival();
+        let memories = self.memories.clone();
+        let context_name = envelope.context.clone();
+        let acker = _acker;
+        // The hand-over, unpolled: it asks the hub (awaiting room in that
+        // context's queue, as `Hub::ask` contracts), acks once accepted,
+        // and spawns the settle waiter. Polled only by this context's
+        // dispatcher, sequentially with the context's other hand-overs —
+        // and the loop queued it only after this recording, in stream
+        // order — so same-context hand-overs reach the hub in the order
+        // their rows were written, while other contexts' dispatchers run
+        // their own hand-overs meanwhile.
+        let hand_over = async move {
+            let slot = match hub.ask(context.clone(), arrival).await {
+                Ok(slot) => slot,
+                Err(error) => {
+                    // The hub refused (shut down): not acked — the broker
+                    // redelivers, and the row's key dedupes the replay. Mark
+                    // the row failed so a later read names what happened.
+                    tracing::warn!(%error, context = context_name.as_str(), "the hub refused a recorded arrival; it is nacked for redelivery");
+                    if let Some(keys) = key.as_ref().map(|value| vec![value.clone()]) {
+                        let _ = memories.settle_ingress(&keys, "failed").await;
+                    }
+                    let _ = acker.ack_with(AckKind::Nak(Some(Duration::from_secs(1)))).await;
+                    return;
+                }
+            };
+            // Handed over: ack now. A crash before this ack redelivers (the
+            // row dedupes); a crash after it but before the turn ends strands
+            // the row `received` until a re-publish — the stated contract
+            // (parity), not a silent loss: the record stands.
+            if let Err(error) = acker.ack().await {
+                tracing::warn!(%error, context = context_name.as_str(), "a handed-over arrival could not be acked");
             }
+            // Fan out: the settle-waiter owns the slot to the end of its turn;
+            // the dispatcher moves to the context's next hand-over meanwhile.
+            // The waiter is detached, as before: a graceful shutdown's
+            // `run` drain awaits the hand-overs above, then the caller
+            // closes the hub, whose shutdown lets running and queued turns
+            // finish — the slot resolves, and the waiter writes the settle
+            // from the store handle it holds. Exit before that write and
+            // the row stands `received` over a turn the store already
+            // recorded: stale bookkeeping, never a lost arrival.
+            tokio::spawn(async move {
+                let state = match slot.await {
+                    Ok(Ok(_)) => "settled",
+                    Ok(Err(reason)) => {
+                        tracing::warn!(%reason, context = context_name, "an arrival's turn failed; its row stands failed for the retry's key");
+                        "failed"
+                    }
+                    Err(_) => {
+                        tracing::warn!(context = context_name, "an arrival's turn ended without an answer; its row stands failed");
+                        "failed"
+                    }
+                };
+                if let Some(keys) = key.as_ref().map(|value| vec![value.clone()])
+                    && let Err(error) = memories.settle_ingress(&keys, state).await
+                {
+                    tracing::warn!(%error, context = context_name, "an arrival's settle was not kept");
+                }
+            });
         };
-        // Unacked while the turn runs: that is the point. A crash here
-        // leaves the message for redelivery, and the row (already written)
-        // dedupes it. `ack_wait` on the consumer is sized for a turn; a
-        // turn longer than that redelivers mid-flight, and the second
-        // delivery finds the row still `received` — recorded again under
-        // the same key, handed over again, and the hub's own per-context
-        // dedupe answers it with the running turn's answer rather than
-        // starting a second one. Pots holds the same window and calls it
-        // rare; so do we.
-        match slot.await {
-            Err(_) => {
-                // The context's task ended under it (a panicked turn): the
-                // arrival never settled. Record the failure, nak for retry.
-                if let Some(keys) = key.as_ref().map(|value| vec![value.clone()]) {
-                    if let Err(error) = self.memories.settle_ingress(&keys, "failed").await {
-                        tracing::warn!(%error, context = envelope.context, "an arrival's failure was not kept");
-                    }
-                }
-                tracing::warn!(context = envelope.context, "an arrival's turn ended without an answer; it is nacked for redelivery");
-                let _ = message.ack_with(AckKind::Nak(Some(Duration::from_secs(1)))).await;
-            }
-            Ok(Ok(_answer)) => {
-                // Settled: declined (empty answer) or the turn finished.
-                if let Some(keys) = key.as_ref().map(|value| vec![value.clone()]) {
-                    if let Err(error) = self.memories.settle_ingress(&keys, "settled").await {
-                        tracing::warn!(%error, context = envelope.context, "an arrival's settle was not kept");
-                    }
-                }
-                if let Err(error) = message.ack().await {
-                    tracing::warn!(%error, context = envelope.context, "a settled arrival could not be acked");
-                }
-            }
-            Ok(Err(reason)) => {
-                if let Some(keys) = key.as_ref().map(|value| vec![value.clone()]) {
-                    if let Err(error) = self.memories.settle_ingress(&keys, "failed").await {
-                        tracing::warn!(%error, context = envelope.context, "an arrival's failure was not kept");
-                    }
-                }
-                tracing::warn!(%reason, context = envelope.context, "an arrival's turn failed; it is nacked for redelivery");
-                let _ = message.ack_with(AckKind::Nak(Some(Duration::from_secs(1)))).await;
-            }
-        }
+        Some((context, Box::pin(hand_over)))
     }
+
 }
 
 #[cfg(test)]

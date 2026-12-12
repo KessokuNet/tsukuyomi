@@ -22,12 +22,15 @@
 //!   platform calls its wire in process; another agent calls the HTTP one;
 //! * **platforms** — the surfaces, each an A2A client of its own wire: the terminal, the HTTP
 //!   endpoint and Discord today, Slack and the web page next; and the `call` tool, through
-//!   which the agent uses a platform's own API;
+//!   which the agent uses a platform's own API. The outbound half ([`platforms::a2a_client`])
+//!   is here too: the `a2a` tool that calls another agent named in `[a2a.peers.*]`;
 //! * **wakes** — the queue of what to do next: a message that mentions the bot, a timer, a
 //!   child finishing, a wake from the bus. One turn at a time per conversation, in arrival
 //!   order, and a turn that finds a run in flight resumes it rather than starting another;
-//! * **children** — the same agent, started with a brief, working in the background, with
-//!   a cap on how many at once, and their results coming back as wakes.
+//! * **tasks** — the same agent, started with a brief, working in the background, with
+//!   a cap on how many at once, and their results coming back as wakes;
+//! * **children** — the placeless twin of a task: a brief-carrying routine with
+//!   no place to fork from starts an ephemeral hub session per firing instead.
 //! * **env** — the `.env` a developer keeps beside the checkout, read before anything reads a
 //!   variable: the credential of `docker-compose.yml` without an `export` first.
 //! * **config** — everything that is not a secret, in `tsukuyomi.toml`: the environment wins
@@ -41,10 +44,10 @@
 //! Discord through in-process wires, other agents through the SDK's JSON-RPC and REST
 //! bindings — and `tests/a2a.rs` drives it over HTTP. What is not here yet: the gate (Discord
 //! answers DMs and mentions, and every arrival is a wake), tasks (a `child` is one, and
-//! children are stubs), and Slack and the web page.
+//! tasks run — see [`tasks`]), and Slack and the web page.
 //!
-//! [`wakes`] and [`children`] are stubs: each says what it will hold and why the shape is
-//! worth having, and neither runs. What does run is [`wiring`] (the parts, assembled),
+//! [`wakes`] is a stub: it says what it will hold and why the shape is
+//! worth having, and it does not run. What does run is [`wiring`] (the parts, assembled),
 //! [`offline`] (a deterministic model and tool that prove the loop across a process
 //! boundary — see `tests/resume.rs`), and the `tsukuyomi` binary with its usage text.
 
@@ -53,9 +56,9 @@
 pub mod agent;
 pub mod bot;
 pub mod channels;
+pub mod children;
 pub mod duration;
 pub mod clock;
-pub mod children;
 pub mod config;
 pub mod cron;
 pub mod embed;
@@ -69,8 +72,11 @@ pub mod platforms;
 pub mod prompt;
 pub mod tracing;
 pub mod recall;
+pub mod rules;
+pub mod dreaming;
 pub mod provider;
 pub mod ingress;
+pub mod tasks;
 pub mod scheduler;
 pub mod streaming;
 pub mod schema;

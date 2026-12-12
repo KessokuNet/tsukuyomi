@@ -8,7 +8,9 @@
 //!
 //! The turn's tools are the host's plus pots' channel actions — `send`, `react` and `call`
 //! ([`Actions`]) — so the agent speaks where it judges it should, and uses each platform's own
-//! API for what those do not cover.
+//! API for what those do not cover. Beside them, when `[a2a.peers.*]` names any, the `a2a`
+//! tool ([`crate::platforms::a2a_client::A2aTools`]) hands a message to another agent and
+//! brings its answer back.
 //!
 //! The model comes from the configured `[profiles.<name>]`. With nothing configured — which
 //! is how a checkout starts — that is [`OfflineModel`], the dummy: it answers from the
@@ -52,6 +54,7 @@ use crate::platforms::terminal::Terminal;
 use crate::platforms::{Actions, Platform};
 use crate::provider::Provider;
 use crate::recall::Recall;
+use crate::rules::Rules;
 use crate::wake_tools::WakeTools;
 use crate::wire::Wire;
 
@@ -171,6 +174,20 @@ pub async fn run(config: &Config) -> Result<()> {
         None => wake_tools,
     };
     let tools = Arc::new(wake_tools);
+    // Calling another agent, beside them: the `a2a` tool over `[a2a.peers.*]`.
+    // With no peer configured it advertises nothing (see `A2aTools`).
+    let tools: Arc<dyn tsukuyomi_core::ToolHost> = Arc::new(
+        crate::platforms::a2a_client::A2aTools::new(config.a2a_peers()?, tools),
+    );
+    // Tasks beside them: the runner needs the hub, which does not exist
+    // until the agent below is built — so it is assembled here with an
+    // empty inbox cell and handed the hub once the hub exists (below).
+    let task_tools = Arc::new(crate::tasks::TaskTools::new(
+        tsukuyomi_store::Tasks::new(store.as_ref().clone()),
+        schedule.clone(),
+        tools as Arc<dyn tsukuyomi_core::ToolHost>,
+    ));
+    let tools: Arc<dyn tsukuyomi_core::ToolHost> = task_tools.clone();
     // Measured before either is moved into the agent: the prompt it will render
     // and the definitions it will advertise, which is what every request pays for
     // before the conversation starts.
@@ -197,6 +214,11 @@ pub async fn run(config: &Config) -> Result<()> {
     if let Some(judge) = judge(config, &model)? {
         agent = agent.with_judge(judge).with_verdicts(memories.clone());
     }
+    // The standing rules live in the store (`rule`, 0026), so the bot always
+    // has them to read: amending a row is the next turn's behavior, with no
+    // redeploy. Read every turn in `Agent::turn`, throttled and never fatal.
+    tracing::info!("each turn reads the standing rules from the store");
+    agent = agent.with_rules(Rules::new(memories.clone()));
     let memory = config.memory()?;
     if memory.auto_recall {
         tracing::info!(
@@ -207,15 +229,37 @@ pub async fn run(config: &Config) -> Result<()> {
     }
     let extractor = extractor(config, &model, &memories, &written)?;
     let hub = Arc::new(Hub::new(agent).with_debounce(Debounce::CHAT));
+    task_tools.set_inbox(Arc::clone(&hub) as Arc<dyn Inbox>);
 
+    // The model brief-carrying routine firings run their tasks on: the
+    // configured profile's `provider/model`, or the offline dummy's name
+    // when no profile is configured (a checkout without a model). Every
+    // other profile resolves the same way (0027), so a routine naming
+    // one runs its task on that profile's model instead.
+    let task_model = match config.profile()? {
+        Some(resolved) => format!("{}/{}", resolved.provider, resolved.model),
+        None => "offline".to_string(),
+    };
+    let profile_models = config.profile_models();
+    // Placeless brief routines start ephemeral sessions through the same
+    // hub as every other arrival: a fresh context per firing, the same
+    // agent and tools (send included), as the bot.
+    let child_starter: Arc<dyn crate::clock::ChildStarter> = Arc::new(
+        crate::children::HubChildStarter::new(Arc::clone(&hub) as Arc<dyn Inbox>),
+    );
     let (stop, stopping) = tokio::sync::watch::channel(false);
-    let clock = Arc::new(Scheduler::new(
-        schedule,
-        Arc::clone(&hub) as Arc<dyn Inbox>,
-        Arc::new(Poster::with_sending(&platforms, sending)),
-        effective,
-        trigger.clone(),
-    ));
+    let clock = Arc::new(
+        Scheduler::new(
+            schedule,
+            Arc::clone(&hub) as Arc<dyn Inbox>,
+            Arc::new(Poster::with_sending(&platforms, sending)),
+            effective,
+            trigger.clone(),
+        )
+        .with_tasks(Arc::clone(&task_tools), &task_model)
+        .with_profile_models(profile_models)
+        .with_child_starter(child_starter),
+    );
     let ticking = tokio::spawn({
         let clock = Arc::clone(&clock);
         let stopping = stopping.clone();
@@ -228,8 +272,8 @@ pub async fn run(config: &Config) -> Result<()> {
         let stopping = stopping.clone();
         async move { clock.run_fires(stopping).await }
     });
-    // The ingress consumer: one per bot, handing arrivals to the hub
-    // unacked until they settle. `None` under db_poll or a bus that would
+    // The ingress consumer: one per bot, recording then handing arrivals
+    // over per context concurrently. `None` under db_poll or a bus that would
     // not connect: `run` is not spawned, and trusted wires ask directly.
     let consuming = bus.clone().map(|bus| {
         let hub: Arc<dyn Inbox> = Arc::clone(&hub) as Arc<dyn Inbox>;
@@ -247,17 +291,24 @@ pub async fn run(config: &Config) -> Result<()> {
             stopping.clone(),
         ))
     });
+    // The dream sweep prunes the bot's own bookkeeping on the same clock
+    // shape: none spawned when `[dreaming]` keeps everything.
+    let dreaming = crate::dreaming::Dreaming::new(
+        tsukuyomi_store::Dreaming::new(store.as_ref().clone()),
+        config.dreaming()?,
+    )
+    .map(|dreaming| tokio::spawn(crate::dreaming::sweep(dreaming, stopping.clone())));
     let mut running = JoinSet::new();
     for platform in platforms {
         let inbox: Arc<dyn Inbox> = Arc::clone(&hub) as Arc<dyn Inbox>;
         let wire = if platform.trusted() {
             let wire = Wire::trusted(inbox, platform.name());
             match &bus {
-                Some(bus) => wire.with_bus(Arc::clone(bus)),
-                None => wire,
+                Some(bus) => wire.with_bus(Arc::clone(bus)).with_tasks(Arc::clone(&task_tools)),
+                None => wire.with_tasks(Arc::clone(&task_tools)),
             }
         } else {
-            Wire::open(inbox, platform.name())
+            Wire::open(inbox, platform.name()).with_tasks(Arc::clone(&task_tools))
         };
         let stopping = stopping.clone();
         tracing::info!(platform = platform.name(), "plugged in");
@@ -285,6 +336,9 @@ pub async fn run(config: &Config) -> Result<()> {
     }
     if let Some(extracting) = extracting {
         let _ = extracting.await;
+    }
+    if let Some(dreaming) = dreaming {
+        let _ = dreaming.await;
     }
     while let Some(ended) = running.join_next().await {
         report(ended);
@@ -549,7 +603,10 @@ fn budget(config: &Config, prefix_tokens: u64) -> Result<Option<tsukuyomi_core::
 ///
 /// Measured once, at start, from what the process actually advertises; a prompt
 /// that cannot be rendered here falls back to estimating the tool definitions
-/// alone, and says so.
+/// alone, and says so. The standing rules are not in this measure — they are
+/// amended at runtime, so no start-up number can hold them; below the 32k
+/// window floor their own cap bounds them (see `rules`), and above it the
+/// floor is the assumption being relied on.
 fn prefix_tokens(prompt: &crate::prompt::Prompt, tools: &[ToolDef]) -> u64 {
     let mut bytes = 0u64;
     match prompt.system(None) {

@@ -29,16 +29,23 @@
 //!
 //! # What is the agent's, and what is not here
 //!
-//! The tools are the agent's own. Its calls stream as they are written — on Responses as
+//! The tools are the agent's own, and a Responses client may bring its own.
+//! The agent's calls stream as they are written — on Responses as
 //! `function_call` items named `tsukuyomi__<tool>` in the `tsukuyomi` namespace, so a client
 //! that matches calls against its own registry cannot mistake one for its own; Chat Completions
-//! has no place for a call the client must not run, and leaves them out, as pots does. A
-//! client's own tools (`tools`, `role: "tool"`, `function_call_output`) are refused by name:
-//! running them means pausing a turn on the client's answer, which the checkpoint rule does
-//! not allow yet. Conversations and sessions (`/v1/conversations`, `/v1/sessions`)
+//! has no place for a call the client must not run, and leaves them out, as pots does.
+//! A client's tools on Responses are advertised to the model under a
+//! `client__` prefix the client never sees, and answered by the client, never by the agent's
+//! host: when the model calls one, the turn stops at that call — checkpointed with it still
+//! open — and the response carries the `function_call` item under the client's own name. The
+//! client's next request answers it with a `function_call_output`, which resumes the
+//! checkpointed run and is read by the model as any tool's result. `DELETE /v1/responses/{id}`
+//! (and `POST /v1/responses/{id}/cancel`) on a response still in progress cancels its turn:
+//! the run stops at its next boundary and the row settles `cancelled` instead of deleting.
+//! Conversations and sessions (`/v1/conversations`, `/v1/sessions`)
 //! are durable handles (0018): create, read, items and delete, with Responses
-//! read/delete by id; `/v1/responses/compact` answers 501 until summary
-//! compaction lands.
+//! read/delete by id; `/v1/responses/compact` runs a real summary compaction
+//! for the named conversation (see [`compact`]).
 //!
 //! One turn per conversation: a second request for a conversation this listener is already
 //! answering is refused with 409 and `Retry-After`, not folded into the running turn. That
@@ -48,6 +55,7 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::convert::Infallible;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -63,6 +71,7 @@ use futures::stream;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
+use tsukuyomi_core::ToolDef;
 use tsukuyomi_store::Memories;
 
 use crate::channels::{Answer, Arrival, Watch};
@@ -85,6 +94,11 @@ const REMEMBERED_RESPONSES: usize = 1024;
 /// The namespace a call of the agent's own is shown under on the Responses wire.
 const OWN: &str = "tsukuyomi";
 
+/// The prefix a client's own tool is advertised to the model under: the
+/// model calls `client__<name>`, the wire shows `<name>`, and the two
+/// registries — the client's and the agent's — can never collide on a name.
+const CLIENT: &str = "client";
+
 /// What the routes share.
 struct Openai {
     wire: Wire,
@@ -98,6 +112,10 @@ struct Openai {
     /// a cache in front of the durable rows, used when there is a store
     /// behind it and the only record when there is not.
     responses: Mutex<VecDeque<(String, String)>>,
+    /// The cancel flag of each recent response, in process memory: set by
+    /// the cancel route, read by the writer settling that response, so a
+    /// cancelled turn settles `cancelled` and never `failed`.
+    cancels: Mutex<VecDeque<(String, Arc<AtomicBool>)>>,
     /// Where conversations and responses are kept across restarts.
     /// `None` (a checkout without a store) keeps them in memory only,
     /// exactly as this listener always has.
@@ -138,6 +156,7 @@ pub(crate) fn router_configured(
         keepalive,
         busy: Arc::default(),
         responses: Mutex::new(VecDeque::new()),
+        cancels: Mutex::new(VecDeque::new()),
         memories,
     });
     Router::new()
@@ -148,6 +167,7 @@ pub(crate) fn router_configured(
         .route("/v1/responses/compact", post(compact))
         .route("/v1/responses/{id}", get(one_response))
         .route("/v1/responses/{id}", axum::routing::delete(delete_response))
+        .route("/v1/responses/{id}/cancel", post(cancel_response))
         .route("/v1/conversations", post(create_conversation))
         .route("/v1/conversations/{id}", get(one_conversation))
         .route("/v1/conversations/{id}", axum::routing::delete(delete_conversation))
@@ -281,13 +301,23 @@ impl Openai {
         })
     }
 
-    /// Hand `text` to the conversation `key` and watch its turn.
-    async fn watch(&self, key: &str, text: String) -> Result<Watch, Refusal> {
+    /// Hand `text` to the conversation `key` and watch its turn, bringing
+    /// the sender's `offered` tools for the model to call and its
+    /// `tool_answers` for calls an earlier turn presented.
+    async fn watch(
+        &self,
+        key: &str,
+        text: String,
+        offered: Vec<ToolDef>,
+        tool_answers: Vec<(String, String)>,
+    ) -> Result<Watch, Refusal> {
         let arrival = Arrival {
             message_id: None,
             person: None,
             text,
             addressed: true,
+            offered,
+            tool_answers,
         };
         self.wire
             .watch(key, arrival)
@@ -307,6 +337,25 @@ impl Openai {
         if responses.len() > REMEMBERED_RESPONSES {
             responses.pop_front();
         }
+    }
+
+    /// Register `response`'s cancel flag, kept as long as responses are.
+    fn remember_cancel(&self, response: &str, flag: Arc<AtomicBool>) {
+        let mut cancels = self.cancels.lock().unwrap_or_else(|p| p.into_inner());
+        cancels.push_back((response.to_string(), flag));
+        if cancels.len() > REMEMBERED_RESPONSES {
+            cancels.pop_front();
+        }
+    }
+
+    /// The cancel flag of `response`, when this listener minted it.
+    fn cancel_flag(&self, response: &str) -> Option<Arc<AtomicBool>> {
+        let cancels = self.cancels.lock().unwrap_or_else(|p| p.into_inner());
+        cancels
+            .iter()
+            .rev()
+            .find(|(id, _)| id == response)
+            .map(|(_, flag)| Arc::clone(flag))
     }
 
     fn conversation_of(&self, response: &str) -> Option<String> {
@@ -419,6 +468,83 @@ fn refuse_tools(body: &Map<String, Value>) -> Result<(), Refusal> {
             "tools",
         )
         .code("client_tools_unsupported")),
+    }
+}
+
+/// A Responses client's own tools, as the model is offered them: validated
+/// function tools under the [`CLIENT`] prefix, beside the agent's own and
+/// answered by the client alone. `tool_choice: "none"` offers nothing, as
+/// the client asked. Anything that is not a plain function tool — a custom
+/// tool, a namespace — is refused by name rather than half-advertised.
+fn parse_client_tools(body: &Map<String, Value>) -> Result<Vec<ToolDef>, Refusal> {
+    if body.get("tool_choice").and_then(Value::as_str) == Some("none") {
+        return Ok(Vec::new());
+    }
+    let list = match body.get("tools") {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::Array(list)) => list,
+        Some(_) => {
+            return Err(Refusal::invalid(
+                "\"tools\" is a list of tool definitions",
+                "tools",
+            ));
+        }
+    };
+    let mut tools: Vec<ToolDef> = Vec::with_capacity(list.len());
+    for tool in list {
+        let kind = tool.get("type").and_then(Value::as_str);
+        let name = match kind {
+            None | Some("function") => tool.get("name").and_then(Value::as_str),
+            Some(other) => {
+                return Err(Refusal::invalid(
+                    format!(
+                        "a tool of type {other:?} is not supported: this endpoint \
+                         reads function tools"
+                    ),
+                    "tools",
+                )
+                .code("client_tools_unsupported"));
+            }
+        };
+        let Some(name) = name.filter(|name| !name.trim().is_empty()) else {
+            return Err(Refusal::invalid(
+                "every tool names itself with a non-empty \"name\"",
+                "tools",
+            ));
+        };
+        let parameters = match tool.get("parameters") {
+            None | Some(Value::Null) => json!({ "type": "object", "properties": {} }),
+            Some(parameters @ Value::Object(_)) => parameters.clone(),
+            Some(_) => {
+                return Err(Refusal::invalid(
+                    format!("tool {name:?} has a \"parameters\" that is not an object"),
+                    "tools",
+                ));
+            }
+        };
+        let tool = ToolDef::new(
+            format!("{CLIENT}__{name}"),
+            tool.get("description")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+            parameters,
+        );
+        if !tools.iter().any(|seen: &ToolDef| seen.name == tool.name) {
+            tools.push(tool);
+        }
+    }
+    Ok(tools)
+}
+
+/// The text of a `function_call_output`'s `output`: a string, the text of
+/// its parts, or — a client answering with structured JSON — that JSON as
+/// text, which is how the model would read it either way.
+fn tool_output_text(item: &Value) -> Result<String, Refusal> {
+    match item.get("output") {
+        None | Some(Value::Null) => Ok(String::new()),
+        Some(Value::String(text)) => Ok(text.clone()),
+        Some(Value::Array(_)) => content(item.get("output"), "input"),
+        Some(other) => Ok(other.to_string()),
     }
 }
 
@@ -668,7 +794,7 @@ async fn answer<W: Writer>(
     text: String,
     stream: bool,
 ) -> Result<Response, Refusal> {
-    answer_settled(state, writer, key, text, stream, None).await
+    answer_settled(state, writer, key, text, stream, None, Vec::new(), Vec::new()).await
 }
 
 /// [`answer`], settling a durable response row when the turn settles.
@@ -679,9 +805,11 @@ async fn answer_settled<W: Writer>(
     text: String,
     stream: bool,
     settle: Option<Settle>,
+    offered: Vec<ToolDef>,
+    tool_answers: Vec<(String, String)>,
 ) -> Result<Response, Refusal> {
     let busy = state.claim(key)?;
-    let watch = state.watch(key, text).await?;
+    let watch = state.watch(key, text, offered, tool_answers).await?;
     Ok(if stream {
         streamed(writer, watch, busy, state.keepalive, settle)
     } else {
@@ -970,13 +1098,24 @@ struct ResponsesRequest {
     previous: Option<String>,
     conversation: Option<String>,
     sent: usize,
+    /// The client's own tools, prefixed as the model is offered them.
+    tools: Vec<ToolDef>,
+    /// The tools as the client declared them, echoed on the response.
+    tools_wire: Value,
+    /// Results answering calls an earlier response presented, by call id.
+    answers: Vec<(String, String)>,
 }
 
 async fn parse_responses(
     state: &Openai,
     body: &Map<String, Value>,
 ) -> Result<ResponsesRequest, Refusal> {
-    refuse_tools(body)?;
+    let tools = parse_client_tools(body)?;
+    let tools_wire = body
+        .get("tools")
+        .cloned()
+        .unwrap_or_else(|| json!([]));
+    let mut answers: Vec<(String, String)> = Vec::new();
     let mut items: Vec<(String, String)> = Vec::new();
     match body.get("input") {
         Some(Value::String(text)) => items.push(("user".to_string(), text.clone())),
@@ -988,12 +1127,18 @@ async fn parse_responses(
                         items.push((role.to_string(), content(item.get("content"), "input")?));
                     }
                     Some("function_call_output") => {
-                        return Err(Refusal::invalid(
-                            "a function_call_output answers a client's tool call, and this \
-                             endpoint runs no client tools",
-                            "input",
-                        )
-                        .code("client_tools_unsupported"));
+                        let call_id = item
+                            .get("call_id")
+                            .and_then(Value::as_str)
+                            .filter(|id| !id.trim().is_empty())
+                            .ok_or_else(|| {
+                                Refusal::invalid(
+                                    "a function_call_output names the call it answers \
+                                     with \"call_id\"",
+                                    "input",
+                                )
+                            })?;
+                        answers.push((call_id.to_string(), tool_output_text(item)?));
                     }
                     // What a client replays of an earlier response — its reasoning, the
                     // agent's own calls — is already the conversation's.
@@ -1069,9 +1214,13 @@ async fn parse_responses(
         .filter(|(role, text)| role == "user" && !text.trim().is_empty())
         .map(|(_, text)| text.as_str())
         .collect();
-    if said.is_empty() {
+    // A turn that only answers earlier calls adds no user message and
+    // needs none: the checkpointed run it resumes is still carrying the
+    // conversation, and the answers are what it was waiting on.
+    if said.is_empty() && answers.is_empty() {
         return Err(Refusal::invalid(
-            "\"input\" adds nothing after the last assistant message: it needs a user message",
+            "\"input\" adds nothing after the last assistant message: it needs a user message \
+             or the results of the calls an earlier response presented",
             "input",
         ));
     }
@@ -1092,6 +1241,9 @@ async fn parse_responses(
         previous,
         conversation,
         sent,
+        tools,
+        tools_wire,
+        answers,
     })
 }
 
@@ -1102,6 +1254,13 @@ async fn responses(State(state): State<Arc<Openai>>, body: Bytes) -> Response {
         let request = parse_responses(&state, &body).await?;
         let id = format!("resp_{}", crate::id());
         state.remember(&id, &request.key);
+        // The cancel route flags this response through here; the writer
+        // reads it when the turn settles, so a cancelled turn settles
+        // `cancelled` rather than `failed`.
+        let cancelled = Arc::new(AtomicBool::new(false));
+        state.remember_cancel(&id, Arc::clone(&cancelled));
+        let client_tools: HashSet<String> =
+            request.tools.iter().map(|tool| tool.name.clone()).collect();
         let writer = ResponseWriter {
             id: id.clone(),
             model: state.model.clone(),
@@ -1116,6 +1275,9 @@ async fn responses(State(state): State<Arc<Openai>>, body: Bytes) -> Response {
             open: None,
             calls: Vec::new(),
             error: None,
+            client_tools,
+            tools_wire: request.tools_wire.clone(),
+            cancelled,
         };
         // Durable from the first frame: begun in_progress before the turn
         // runs, settled by `answer_settled` when it ends. A client that
@@ -1141,6 +1303,8 @@ async fn responses(State(state): State<Arc<Openai>>, body: Bytes) -> Response {
             request.text,
             request.stream,
             if request.store { settle } else { None },
+            request.tools,
+            request.answers,
         )
         .await
     };
@@ -1337,13 +1501,57 @@ async fn one_response(
     served.await.unwrap_or_else(IntoResponse::into_response)
 }
 
-/// `DELETE /v1/responses/{id}`.
+/// Cancel the response `id` if it is still in progress, answering its
+/// shape as `cancelled`.
+///
+/// The turn is flagged to stop at its next boundary and its writer settles
+/// the row `cancelled` when it does; a run left checkpointed and waiting
+/// (suspended on the client's tools) is cleared here, and because nobody
+/// is driving it, the row is settled here too. A response that already
+/// settled is answered through `settled` and left alone: cancelling what
+/// is over changes nothing.
+async fn cancel_in_flight(
+    state: &Openai,
+    id: &str,
+    row: &tsukuyomi_store::StoredResponse,
+) -> Result<Response, Refusal> {
+    if let Some(flag) = state.cancel_flag(id) {
+        flag.store(true, Ordering::SeqCst);
+    }
+    let live = state
+        .wire
+        .cancel(&row.conversation)
+        .await
+        .map_err(|error| Refusal::server(error.to_string()))?;
+    let mut shape = stored_shape(row);
+    shape["status"] = json!("cancelled");
+    if !live {
+        let store = state.memories.as_ref().ok_or_else(no_store)?;
+        store
+            .settle_response(id, "cancelled", row.output.clone())
+            .await
+            .map_err(|error| Refusal::server(error.to_string()))?;
+    }
+    Ok(axum::Json(shape).into_response())
+}
+
+/// `DELETE /v1/responses/{id}`: a response still in progress is cancelled
+/// and settled `cancelled` (see [`cancel_in_flight`]); one that settled is
+/// deleted, as before.
 async fn delete_response(
     State(state): State<Arc<Openai>>,
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> Response {
     let served = async {
         let store = state.memories.as_ref().ok_or_else(no_store)?;
+        let row = store
+            .response(&id)
+            .await
+            .map_err(|error| Refusal::server(error.to_string()))?
+            .ok_or_else(|| response_not_found(&id))?;
+        if row.status == "in_progress" {
+            return cancel_in_flight(&state, &id, &row).await;
+        }
         let was = store
             .delete_response(&id)
             .await
@@ -1359,19 +1567,218 @@ async fn delete_response(
     served.await.unwrap_or_else(IntoResponse::into_response)
 }
 
-/// `POST /v1/responses/compact`: not yet — summarising a conversation into
-/// a compaction item is summary compaction's slice, and pots 501s the same
-/// route for the same reason (no compaction entry point behind the session
-/// API). Saying so beats inventing a blob a client would feed back.
-async fn compact() -> Response {
-    Refusal {
-        status: StatusCode::NOT_IMPLEMENTED,
-        message: "compaction is not available from a session yet: it needs summary compaction behind the session API. Nothing was compacted.".to_string(),
-        kind: "invalid_request_error",
-        param: None,
-        code: Some("not_implemented"),
-    }
-    .into_response()
+/// `POST /v1/responses/{id}/cancel`: cancel the response if it is still in
+/// progress, answering it `cancelled`; one that settled is answered as it
+/// stands.
+async fn cancel_response(
+    State(state): State<Arc<Openai>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    let served = async {
+        let store = state.memories.as_ref().ok_or_else(no_store)?;
+        let row = store
+            .response(&id)
+            .await
+            .map_err(|error| Refusal::server(error.to_string()))?
+            .ok_or_else(|| response_not_found(&id))?;
+        if row.status == "in_progress" {
+            return cancel_in_flight(&state, &id, &row).await;
+        }
+        Ok::<Response, Refusal>(axum::Json(stored_shape(&row)).into_response())
+    };
+    served.await.unwrap_or_else(IntoResponse::into_response)
+}
+
+/// `POST /v1/responses/compact`: summarize the named conversation now and
+/// answer with the compaction as a response: a `compaction` output item
+/// carrying the summary text and the span it replaced, so a client can see
+/// what was folded away and continue with `previous_response_id` set to this
+/// response. The summary is recorded server-side (0022) and the next turn
+/// reads summary + recent entries; the transcript itself is untouched.
+///
+/// The conversation is named as a Responses request names it — `conversation`,
+/// else `previous_response_id`, else `prompt_cache_key` — and there is no
+/// stateless variant: a body carrying only `input` history is refused by
+/// name, because this endpoint compacts the server-side conversation, which
+/// a client replaying its own copy cannot rewrite. A conversation nothing
+/// was summarized from (everything fits in the kept tail) answers completed
+/// with an empty output, as pots' `/compact` reports `compacted: false`.
+async fn compact(State(state): State<Arc<Openai>>, body: Bytes) -> Response {
+    let served = async {
+        let body = object(&body)?;
+        state.check_model(&body)?;
+        refuse_tools(&body)?;
+        if matches!(body.get("input"), Some(Value::Array(items)) if !items.is_empty())
+            && body.get("conversation").is_none()
+            && body.get("previous_response_id").is_none()
+            && body.get("prompt_cache_key").is_none()
+        {
+            return Err(Refusal::invalid(
+                "compacting needs the conversation it belongs to: name it with \
+                 \"conversation\" or \"previous_response_id\". This endpoint compacts \
+                 the server-side conversation; a replayed \"input\" history is not adopted.",
+                "conversation",
+            ));
+        }
+        let conversation = match body.get("conversation") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(id)) => named(Some(id.as_str())),
+            Some(Value::Object(object)) => named(object.get("id").and_then(Value::as_str)),
+            Some(_) => {
+                return Err(Refusal::invalid(
+                    "\"conversation\" is a conversation id or {\"id\": ...}",
+                    "conversation",
+                ));
+            }
+        };
+        let previous = body
+            .get("previous_response_id")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        if conversation.is_some() && previous.is_some() {
+            return Err(Refusal::invalid(
+                "use either conversation or previous_response_id, not both",
+                "previous_response_id",
+            ));
+        }
+        let key = match (&conversation, &previous) {
+            (Some(id), _) => match state.wire_key_of(id).await {
+                Some(wire_key) => wire_key,
+                None => id.clone(),
+            },
+            (None, Some(previous)) => state
+                .conversation_of_durable(previous)
+                .await
+                .ok_or_else(|| Refusal {
+                    status: StatusCode::NOT_FOUND,
+                    message: format!("Previous response with id '{previous}' not found."),
+                    kind: "invalid_request_error",
+                    param: Some("previous_response_id"),
+                    code: Some("previous_response_not_found"),
+                })?,
+            (None, None) => named(body.get("prompt_cache_key").and_then(Value::as_str))
+                .ok_or_else(|| {
+                    Refusal::invalid(
+                        "nothing names the conversation to compact: give \"conversation\" \
+                         or \"previous_response_id\"",
+                        "conversation",
+                    )
+                })?,
+        };
+        // One compaction at a time for a conversation this listener is
+        // answering, as one turn at a time: the second caller is refused
+        // rather than folded into the first's summary.
+        let _busy = state.claim(&key)?;
+        let id = format!("resp_{}", crate::id());
+        state.remember(&id, &key);
+        // The wire names contexts under `openai:`; a created conversation's
+        // key already carries it, and the wire adds it again — so the bare
+        // name is what the wire is handed.
+        let bare = key.strip_prefix("openai:").unwrap_or(&key);
+        let store = body.get("store").and_then(Value::as_bool).unwrap_or(true);
+        if store {
+            state
+                .begin(
+                    &id,
+                    &key,
+                    conversation
+                        .as_ref()
+                        .filter(|id| id.starts_with("conv_"))
+                        .map(String::as_str),
+                    previous.as_deref(),
+                )
+                .await;
+        }
+        let compacted = match state.wire.compact(bare).await.map_err(|error| match error {
+            crate::channels::CompactError::Busy(message) => Refusal {
+                status: StatusCode::CONFLICT,
+                message,
+                kind: "invalid_request_error",
+                param: None,
+                code: Some("conversation_busy"),
+            },
+            crate::channels::CompactError::Failed(message) => Refusal {
+                status: StatusCode::BAD_GATEWAY,
+                message: format!(
+                    "the conversation was not compacted: {message}. Nothing was folded away."
+                ),
+                kind: "server_error",
+                param: None,
+                code: Some("compaction_failed"),
+            },
+        }) {
+            Ok(compacted) => compacted,
+            Err(refusal) => {
+                if store
+                    && let Some(memories) = &state.memories
+                    && let Err(error) = memories
+                        .settle_response(&id, "failed", json!([]))
+                        .await
+                {
+                    tracing::warn!(%error, response = id, "a failed compact response could not be settled in the store");
+                }
+                return Err(refusal);
+            }
+        };
+        let output: Vec<Value> = compacted
+            .summary
+            .iter()
+            .map(|summary| {
+                json!({
+                    "id": format!("cmp_{}", crate::id()),
+                    "type": "compaction",
+                    "status": "completed",
+                    "summary": summary.text,
+                    "from": summary.from,
+                    "through": summary.through,
+                    "tokens_before": summary.before,
+                    "tokens_after": summary.after,
+                })
+            })
+            .collect();
+        let mut shape = json!({
+            "id": id,
+            "object": "response",
+            "created_at": now(),
+            "status": "completed",
+            "error": null,
+            "incomplete_details": null,
+            "instructions": null,
+            "max_output_tokens": null,
+            "model": state.model,
+            "output": output,
+            "parallel_tool_calls": true,
+            "previous_response_id": previous,
+            "reasoning": { "effort": null, "summary": null },
+            "store": store,
+            "temperature": 1,
+            "text": { "format": { "type": "text" } },
+            "tool_choice": "auto",
+            "tools": [],
+            "top_p": 1,
+            "truncation": "disabled",
+            "usage": {
+                "input_tokens": compacted.usage.input_tokens.unwrap_or_default(),
+                "output_tokens": compacted.usage.output_tokens.unwrap_or_default(),
+                "total_tokens": compacted.usage.total_tokens.unwrap_or_default(),
+            },
+            "user": null,
+            "metadata": {},
+        });
+        if let Some(id) = &conversation {
+            shape["conversation"] = json!({ "id": id });
+        }
+        if store
+            && let Some(memories) = &state.memories
+            && let Err(error) = memories
+                .settle_response(&id, "completed", shape["output"].clone())
+                .await
+        {
+            tracing::warn!(%error, response = id, "a compact response could not be settled in the store");
+        }
+        Ok::<Response, Refusal>(axum::Json(shape).into_response())
+    };
+    served.await.unwrap_or_else(IntoResponse::into_response)
 }
 
 /// The output item being written now.
@@ -1398,6 +1805,13 @@ struct ResponseWriter {
     /// The agent's calls being written: `(model call, part)` and their item's index.
     calls: Vec<((usize, usize), usize)>,
     error: Option<Value>,
+    /// The client's own tools as the model calls them (`client__<name>`):
+    /// shown on this wire under the client's bare name, with no namespace.
+    client_tools: HashSet<String>,
+    /// The tools as the client declared them, echoed in every shape.
+    tools_wire: Value,
+    /// Set by the cancel route while this response runs.
+    cancelled: Arc<AtomicBool>,
 }
 
 impl ResponseWriter {
@@ -1433,7 +1847,7 @@ impl ResponseWriter {
             "temperature": 1,
             "text": { "format": { "type": "text" } },
             "tool_choice": "auto",
-            "tools": [],
+            "tools": self.tools_wire,
             "top_p": 1,
             "truncation": "disabled",
             "usage": null,
@@ -1600,6 +2014,23 @@ impl ResponseWriter {
         frames
     }
 
+    /// Whether `name` — as the model calls it — is one of the client's own.
+    fn is_client(&self, name: &str) -> bool {
+        self.client_tools.contains(name)
+    }
+
+    /// A call's name as this wire shows it: the client's own under its bare
+    /// name, the agent's under its namespace.
+    fn shown_name(&self, name: &str) -> String {
+        if self.is_client(name) {
+            name.strip_prefix(&format!("{CLIENT}__"))
+                .unwrap_or(name)
+                .to_string()
+        } else {
+            format!("{OWN}__{name}")
+        }
+    }
+
     /// The item a call of the agent's is written into, opened if this is its first fragment.
     fn call_item(&mut self, key: (usize, usize), name: &str, frames: &mut Vec<Frame>) -> usize {
         if let Some((_, index)) = self.calls.iter().find(|(seen, _)| *seen == key) {
@@ -1607,15 +2038,18 @@ impl ResponseWriter {
         }
         frames.extend(self.close());
         let index = self.output.len();
-        let item = json!({
+        let shown = self.shown_name(name);
+        let mut item = json!({
             "id": Self::item_id("fc"),
             "type": "function_call",
             "status": "in_progress",
             "call_id": "",
-            "name": format!("{OWN}__{name}"),
-            "namespace": OWN,
+            "name": shown,
             "arguments": "",
         });
+        if !self.is_client(name) {
+            item["namespace"] = json!(OWN);
+        }
         self.output.push(item.clone());
         self.calls.push((key, index));
         frames.push(self.event(
@@ -1678,9 +2112,10 @@ impl Writer for ResponseWriter {
                 let mut frames = Vec::new();
                 let index = self.call_item((call, part), &name, &mut frames);
                 self.calls.retain(|(seen, _)| *seen != (call, part));
+                let shown = self.shown_name(&name);
                 let item = &mut self.output[index];
                 item["call_id"] = json!(call_id.unwrap_or_default());
-                item["name"] = json!(format!("{OWN}__{name}"));
+                item["name"] = json!(shown);
                 item["arguments"] = json!(arguments);
                 item["status"] = json!("completed");
                 let item = item.clone();
@@ -1715,10 +2150,24 @@ impl Writer for ResponseWriter {
                 frames.push(self.event("response.completed", json!({ "response": shape })));
             }
             Err(reason) => {
-                self.status = "failed";
-                self.error = Some(json!({ "code": "server_error", "message": reason }));
-                let shape = self.shape();
-                frames.push(self.event("response.failed", json!({ "response": shape })));
+                if self.cancelled.load(Ordering::SeqCst) {
+                    // Cancelled from outside: the turn settled at its
+                    // boundary without finishing, which this wire reads as
+                    // `cancelled`, not as a failure.
+                    self.status = "cancelled";
+                    let shape = self.shape();
+                    frames.push(
+                        self.event("response.canceled", json!({ "response": shape })),
+                    );
+                } else {
+                    self.status = "failed";
+                    self.error =
+                        Some(json!({ "code": "server_error", "message": reason }));
+                    let shape = self.shape();
+                    frames.push(
+                        self.event("response.failed", json!({ "response": shape })),
+                    );
+                }
             }
         }
         frames
@@ -1818,6 +2267,104 @@ mod tests {
                             "tools": [{ "type": "function", "function": { "name": "x" } }] });
         let refused = parse_chat(&body(tools), &HeaderMap::new()).unwrap_err();
         assert_eq!(refused.code, Some("client_tools_unsupported"));
+    }
+
+    #[test]
+    fn a_clients_tools_are_offered_under_the_client_prefix() {
+        let offered = parse_client_tools(&body(json!({
+            "tools": [{ "type": "function", "name": "lookup", "description": "look it up",
+                        "parameters": { "type": "object", "properties": { "q": { "type": "string" } } } }],
+        })))
+        .expect("a plain function tool");
+        assert_eq!(offered.len(), 1);
+        assert_eq!(offered[0].name, "client__lookup");
+        assert_eq!(offered[0].description, "look it up");
+
+        let none = parse_client_tools(&body(json!({
+            "tool_choice": "none",
+            "tools": [{ "type": "function", "name": "lookup" }],
+        })))
+        .expect("tool_choice none still parses");
+        assert!(none.is_empty(), "a client that chose none is offered nothing");
+
+        let custom = parse_client_tools(&body(json!({
+            "tools": [{ "type": "custom", "name": "lookup" }],
+        })));
+        assert!(custom.is_err(), "a non-function tool is refused by name");
+    }
+
+    fn sample_writer(client_tools: HashSet<String>, cancelled: Arc<AtomicBool>) -> ResponseWriter {
+        ResponseWriter {
+            id: "resp_test".to_string(),
+            model: "test".to_string(),
+            created: 0,
+            previous: None,
+            conversation: None,
+            store: true,
+            sent: 4,
+            sequence: 0,
+            status: "in_progress",
+            output: Vec::new(),
+            open: None,
+            calls: Vec::new(),
+            error: None,
+            client_tools,
+            tools_wire: json!([{ "type": "function", "name": "lookup" }]),
+            cancelled,
+        }
+    }
+
+    fn called(writer: &mut ResponseWriter, name: &str, call_id: &str) {
+        let frames = writer.event(TurnEvent::Chunk {
+            artifact: ArtifactKind::ToolCall {
+                call: 1,
+                part: 0,
+                name: name.to_string(),
+            },
+            text: "{\"q\": 1}".to_string(),
+            append: false,
+            last: true,
+            call_id: Some(call_id.to_string()),
+        });
+        assert!(!frames.is_empty(), "the call is written to the wire");
+    }
+
+    #[test]
+    fn a_clients_call_is_shown_under_its_own_name_and_an_own_call_under_ours() {
+        // The round-trip shape a client runs its tool from: its bare name,
+        // the call id it answers by, and no namespace to mistake for ours.
+        let mut client = sample_writer(
+            HashSet::from(["client__lookup".to_string()]),
+            Arc::new(AtomicBool::new(false)),
+        );
+        called(&mut client, "client__lookup", "call_1");
+        let body = client.body().expect("a response shape");
+        let item = &body["output"][0];
+        assert_eq!(item["type"], "function_call");
+        assert_eq!(item["name"], "lookup");
+        assert_eq!(item["call_id"], "call_1");
+        assert!(item.get("namespace").is_none(), "not the agent's call: {item}");
+        assert_eq!(body["tools"][0]["name"], "lookup", "tools echo as declared");
+
+        let mut own = sample_writer(HashSet::new(), Arc::new(AtomicBool::new(false)));
+        called(&mut own, "say", "call_2");
+        let body = own.body().expect("a response shape");
+        let item = &body["output"][0];
+        assert_eq!(item["name"], "tsukuyomi__say");
+        assert_eq!(item["namespace"], "tsukuyomi");
+    }
+
+    #[test]
+    fn a_cancelled_turn_settles_cancelled_not_failed() {
+        let mut writer = sample_writer(HashSet::new(), Arc::new(AtomicBool::new(true)));
+        let frames = writer.end(Err("the turn failed".to_string()));
+        assert!(
+            frames.iter().any(|frame| frame.event == Some("response.canceled")),
+            "the stream says cancelled: {:?}",
+            frames.iter().map(|frame| frame.data.clone()).collect::<Vec<_>>()
+        );
+        let body = writer.body().expect("cancelled is a shape, not an error");
+        assert_eq!(body["status"], "cancelled");
     }
 
     #[test]

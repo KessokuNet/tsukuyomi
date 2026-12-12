@@ -26,6 +26,8 @@
 //! * [`discord`] — a twilight gateway shard; a channel is a context, and the bot answers what
 //!   is addressed to it: a DM or a mention.
 //! * [`a2a`] — the HTTP endpoint: the SDK's JSON-RPC and REST bindings and the agent card.
+//! * [`a2a_client`] — the outbound half: calling another agent's endpoint as a peer, and
+//!   the `a2a` tool that hands the model that reach.
 //! * [`openai`] — OpenAI's `/v1` on that same endpoint: models, Chat Completions and Responses,
 //!   streamed as the model writes.
 //!
@@ -43,6 +45,7 @@
 //! react to it without being told how.
 
 pub mod a2a;
+pub mod a2a_client;
 pub mod delta;
 pub mod discord;
 pub mod openai;

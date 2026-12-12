@@ -1,0 +1,172 @@
+//! Artifacts on a SurrealDB bucket, against an in-memory engine: the schema as
+//! shipped (`schema::sync`), the store's put/get/list/delete over it.
+//!
+//! One test, because the behaviours it pins are one rule with four faces: an
+//! artifact is its content (the same bytes are one artifact, first writer stays),
+//! its bytes are written before its record and hash to its id when read back, its
+//! listing is rows only, and deleting it removes record and bytes together. The
+//! database is embedded (`connect("memory")`), discarded when the test ends.
+
+use tsukuyomi::schema;
+use tsukuyomi_store::{Artifacts, Put};
+
+#[tokio::test]
+async fn bytes_go_first_and_the_same_bytes_are_one_artifact() {
+    let db = surrealdb::engine::any::connect("memory")
+        .await
+        .expect("an in-memory database");
+    db.use_ns("tsukuyomi").use_db("kaguya")
+        .await
+        .expect("selecting the test database");
+    schema::bootstrap(&db, "kaguya")
+        .await
+        .expect("a database");
+    schema::sync(&db).await.expect("applying the schema");
+    // The schema's bucket builds on a server's global bucket, which an embedded
+    // engine is not: same bucket name, memory backend, so the store below runs
+    // against the bucket the schema defines, over bytes that need no server.
+    db.query("DEFINE BUCKET OVERWRITE artifacts BACKEND \"memory\";")
+        .await
+        .and_then(|response| response.check())
+        .expect("the test bucket");
+    let artifacts = Artifacts::new(db.clone());
+
+    // sha256("x"), minted by hand here so the id below is checked, not echoed.
+    let kept = artifacts
+        .put(Put {
+            bytes: b"x",
+            name: Some("notes.txt"),
+            content_type: None,
+            about: Some("standup notes"),
+            source: Some("discord:#general/m1"),
+            by: Some("discord:@you"),
+        })
+        .await
+        .expect("kept");
+    assert!(kept.created, "the first put creates");
+    assert_eq!(
+        kept.artifact.id.clone().expect("an id").to_string(),
+        "artifact:2d711642b726b044"
+    );
+    assert_eq!(kept.artifact.size, 1);
+    assert_eq!(
+        kept.artifact.content_type.as_deref(),
+        Some("text/plain"),
+        "inferred from the name when the put does not say"
+    );
+    assert_eq!(
+        kept.artifact.text.as_deref(),
+        Some("x"),
+        "a text artifact's text is what fulltext and the embedding sweep read"
+    );
+
+    // The same bytes again: one artifact, and the first writer's record stands.
+    let again = artifacts
+        .put(Put {
+            bytes: b"x",
+            name: Some("other.txt"),
+            about: Some("changed"),
+            ..Default::default()
+        })
+        .await
+        .expect("kept again");
+    assert!(!again.created, "the second put creates nothing");
+    assert_eq!(again.artifact.id, kept.artifact.id);
+    assert_eq!(again.artifact.name.as_deref(), Some("notes.txt"));
+    assert_eq!(again.artifact.about.as_deref(), Some("standup notes"));
+
+    let got = artifacts
+        .get("2d711642b726b044")
+        .await
+        .expect("readable")
+        .expect("there");
+    assert_eq!(got.bytes, b"x");
+    assert!(
+        artifacts
+            .get("0000000000000000")
+            .await
+            .expect("readable")
+            .is_none(),
+        "a well-formed id with no artifact behind it"
+    );
+    assert!(
+        artifacts.get("nope").await.is_err(),
+        "an id that is not one is refused, not read as missing"
+    );
+
+    // The record is the index: filtered by `about`, no bytes fetched.
+    let listed = artifacts
+        .list(Some("STANDUP"), None, 20)
+        .await
+        .expect("listed");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, kept.artifact.id);
+    assert!(
+        artifacts
+            .list(Some("absent"), None, 20)
+            .await
+            .expect("listed")
+            .is_empty()
+    );
+
+    // Opaque bytes: kept and read back byte for byte, with no text on the row.
+    let blob = artifacts
+        .put(Put {
+            bytes: &[0, 159, 255, 10],
+            name: Some("blob.bin"),
+            ..Default::default()
+        })
+        .await
+        .expect("kept");
+    assert!(blob.created);
+    assert_eq!(blob.artifact.text, None);
+    assert_eq!(
+        blob.artifact.content_type.as_deref(),
+        Some("application/octet-stream")
+    );
+    let blob_id = blob.artifact.id.clone().expect("an id").to_string();
+    let blob_got = artifacts
+        .get(&blob_id)
+        .await
+        .expect("readable")
+        .expect("there");
+    assert_eq!(blob_got.bytes, [0, 159, 255, 10]);
+
+    // Bytes that no longer hash to the record's digest are refused, not served
+    // under its id.
+    db.query(
+        "file::put(type::file('artifacts', '/2d/2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881'), 'tampered');",
+    )
+    .await
+    .and_then(|response| response.check())
+    .expect("tampering");
+    assert!(
+        artifacts.get("2d711642b726b044").await.is_err(),
+        "the id is a function of the bytes; other bytes under it are corruption"
+    );
+
+    // Delete removes the record and the bytes; twice is "was not there".
+    let removed = artifacts
+        .delete("2d711642b726b044")
+        .await
+        .expect("removed")
+        .expect("it was there");
+    assert_eq!(
+        removed.sha256,
+        "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881"
+    );
+    assert!(
+        artifacts
+            .get("2d711642b726b044")
+            .await
+            .expect("readable")
+            .is_none()
+    );
+    assert!(
+        artifacts
+            .delete("2d711642b726b044")
+            .await
+            .expect("removed again")
+            .is_none()
+    );
+}

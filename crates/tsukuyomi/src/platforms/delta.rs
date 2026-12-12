@@ -41,14 +41,14 @@
 //! * one `mount` task per thread, beside its `watch`;
 //! * if the mount child exits while the platform runs, it is rejoined after a
 //!  backoff
-//!   (1s, 2s, 4s, … capped at 60s), and every failure is logged by thread —
+//!  (1s, 2s, 4s, … capped at 60s), and every failure is logged by thread —
 //!   never silent, never a guess about the files;
 //! * ending the mount is a deliberate shutdown only: the platform stops the
 //!  watch, then
-//!   ends the mount connection so uploads can confirm. A crash of this process
+//!  ends the mount connection so uploads can confirm. A crash of this process
 //!   also ends it (children are `kill_on_drop`), and a lost connection is a
 //!  rejoin,
-//!   not a release — the checkouts stay put either way.
+//!  not a release — the checkouts stay put either way.
 //!
 //! Health is read, not inferred from the child: `delta thread status` carries
 //! `worktrees.items[].checkouts[]` (state, directory, active), and the mount
@@ -402,11 +402,11 @@ impl DeltaThread {
             }
             // A lost connection is a rejoin, not a release: log what the
             // checkouts look like now, then wait out the backoff.
-            if let Ok(checkouts) = self.checkouts().await {
-                if last_checkouts.as_ref() != Some(&checkouts) {
-                    tracing::warn!(thread = %self.thread, owner = %owner, checkouts = ?checkouts, "Delta checkouts changed while the mount was down");
-                    last_checkouts = Some(checkouts);
-                }
+            if let Ok(checkouts) = self.checkouts().await
+                && last_checkouts.as_ref() != Some(&checkouts)
+            {
+                tracing::warn!(thread = %self.thread, owner = %owner, checkouts = ?checkouts, "Delta checkouts changed while the mount was down");
+                last_checkouts = Some(checkouts);
             }
             tokio::select! {
                 () = stopped(&mut stop) => return Ok(()),

@@ -137,6 +137,16 @@ pub struct Arrival {
     /// anything on a wire that is talking to the bot. A message it only overheard is not, and
     /// waits on the judge.
     pub addressed: bool,
+    /// Tools the sender brings for the model to call itself, answered by the
+    /// sender: advertised to this turn's run beside the agent's own, and
+    /// never executed by the agent's host. Empty on every wire that brings
+    /// no tools of its own.
+    pub offered: Vec<tsukuyomi_core::ToolDef>,
+    /// Results for tool calls a suspended run is waiting on, as
+    /// `(call id, output text)`: answered into that run by call id when its
+    /// turn resumes, as any executed tool's result is read. Empty unless
+    /// the sender is answering calls earlier turns of its own presented.
+    pub tool_answers: Vec<(String, String)>,
 }
 
 impl Arrival {
@@ -147,6 +157,8 @@ impl Arrival {
             person: None,
             text: text.into(),
             addressed: true,
+            offered: Vec::new(),
+            tool_answers: Vec::new(),
         }
     }
 
@@ -258,6 +270,46 @@ pub trait Turns: Send + Sync + 'static {
         watchers: &Watchers,
         steer: &Steer,
     ) -> impl Future<Output = Result<String, TurnError>> + Send;
+
+    /// Compact `context`'s conversation now, between turns: summarize the span
+    /// before the kept tail and record it, so the next turn reads summary +
+    /// recent entries. The manual trigger beside the automatic one a turn
+    /// applies before it starts.
+    ///
+    /// The default refuses: a `Turns` that cannot compact says so, and the
+    /// caller reports the refusal rather than a compaction that never ran.
+    fn compact(
+        &self,
+        context: &ContextId,
+    ) -> impl Future<Output = Result<tsukuyomi_core::Compacted, CompactError>> + Send {
+        let _ = context;
+        std::future::ready(Err(CompactError::Failed(
+            "this agent cannot compact conversations".to_string(),
+        )))
+    }
+
+    /// Cancel `context`: the turn in flight, when there is one, stops at its
+    /// next boundary and settles rather than leaving its run for the next
+    /// arrival to resume; with no turn running, a checkpointed run left
+    /// waiting is cleared. Answers whether anything was cancelled. The
+    /// default cancels nothing, for turns that cannot be stopped.
+    fn cancel(&self, context: &ContextId) -> impl Future<Output = bool> + Send {
+        let _ = context;
+        std::future::ready(false)
+    }
+}
+
+/// A manual compaction that did not happen, and which kind of refusal it was:
+/// a turn in flight (the caller may retry when it ends) or a failure (the
+/// summarizer or the store said no, and the old context stands untouched).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum CompactError {
+    /// A turn is in flight for the conversation, so compacting across it is refused.
+    #[error("compaction refused: {0}")]
+    Busy(String),
+    /// The compaction was attempted and failed, or this agent cannot compact.
+    #[error("compaction failed: {0}")]
+    Failed(String),
 }
 
 /// The door into the contexts, as a wire sees it: hand an arrival over and be owed its answer.
@@ -282,6 +334,25 @@ pub trait Inbox: Send + Sync + 'static {
         context: ContextId,
         message_id: &str,
     ) -> Result<oneshot::Receiver<Reply>, Error>;
+
+    /// [`Hub::compact`]. The default refuses, for the doors that only ever
+    /// carry arrivals and have no agent behind them worth asking.
+    async fn compact(
+        &self,
+        context: ContextId,
+    ) -> Result<tsukuyomi_core::Compacted, CompactError> {
+        let _ = context;
+        Err(CompactError::Failed(
+            "this door cannot compact conversations".to_string(),
+        ))
+    }
+
+    /// [`Hub::cancel`]. The default cancels nothing, for doors with no turn
+    /// of their own to stop.
+    async fn cancel(&self, context: ContextId) -> bool {
+        let _ = context;
+        false
+    }
 }
 
 #[async_trait]
@@ -304,6 +375,17 @@ impl<T: Turns> Inbox for Hub<T> {
         message_id: &str,
     ) -> Result<oneshot::Receiver<Reply>, Error> {
         Hub::follow(self, context, message_id).await
+    }
+
+    async fn compact(
+        &self,
+        context: ContextId,
+    ) -> Result<tsukuyomi_core::Compacted, CompactError> {
+        Hub::compact(self, &context).await
+    }
+
+    async fn cancel(&self, context: ContextId) -> bool {
+        Hub::cancel(self, &context).await
     }
 }
 
@@ -328,6 +410,12 @@ pub struct Hub<T: Turns> {
     closed: AtomicBool,
 }
 
+/// Waiters following an id by the hand-over another door carries.
+type Following = HashMap<String, Vec<oneshot::Sender<Reply>>>;
+
+/// The last [`REMEMBERED`] answers of a context, by message id.
+type Answered = VecDeque<(String, Arc<Answer>)>;
+
 /// One context's task and the queue that feeds it.
 struct Running {
     arrivals: mpsc::Sender<Pending>,
@@ -335,12 +423,16 @@ struct Running {
     /// Waiters following an id whose arrival another hand-over will carry
     /// (the bus consumer): registered here, resolved by the context task
     /// alongside the turn's own waiters. See [`Hub::follow`].
-    followers: Arc<Mutex<HashMap<String, Vec<oneshot::Sender<Reply>>>>>,
+    followers: Arc<Mutex<Following>>,
     /// The last [`REMEMBERED`] answered ids, shared with `follow` so a
     /// repeat send of an already-answered id resolves at once instead of
     /// waiting for a hand-over that (on the bus path) a settled row will
     /// never make again.
-    answered: Arc<Mutex<VecDeque<(String, Arc<Answer>)>>>,
+    answered: Arc<Mutex<Answered>>,
+    /// The steer of the turn running now, when one is: what [`Hub::cancel`]
+    /// flags, so the running turn stops at its next boundary. `None`
+    /// between turns, when there is nothing live to flag.
+    steer: Arc<Mutex<Option<Arc<Steer>>>>,
 }
 
 /// An arrival in a context's queue, and whoever is waiting for its answer or watching its turn.
@@ -371,6 +463,40 @@ impl<T: Turns> Hub<T> {
     pub fn with_debounce(mut self, debounce: Debounce) -> Self {
         self.debounce = Some(debounce);
         self
+    }
+
+    /// Compact `context`'s conversation between turns, through the same
+    /// agent that runs its turns: the run store refuses while a turn is in
+    /// flight, so this never folds a span a running turn is reading.
+    pub async fn compact(
+        &self,
+        context: &ContextId,
+    ) -> Result<tsukuyomi_core::Compacted, CompactError> {
+        self.turns.compact(context).await
+    }
+
+    /// Cancel `context`'s turn: flag the running turn's steer, when one is
+    /// running, so it stops at its next boundary; otherwise ask the turns
+    /// to clear a run left checkpointed and waiting. Answers whether a
+    /// live turn was flagged — when it was not, whatever was settled was
+    /// settled by the turns themselves, and the caller settles its own
+    /// record of the cancelled turn.
+    pub async fn cancel(&self, context: &ContextId) -> bool {
+        let steer = {
+            let contexts = self.contexts();
+            contexts.get(context).and_then(|running| {
+                running
+                    .steer
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone()
+            })
+        };
+        if let Some(steer) = steer {
+            steer.cancel();
+            return true;
+        }
+        self.turns.cancel(context).await
     }
 
     /// How many contexts have a task now.
@@ -478,12 +604,10 @@ impl<T: Turns> Hub<T> {
                 )
             }
         };
-        // Lock order, everywhere: followers, then answered. Serve's
-        // publish+drain takes followers first and answered second (it
-        // clones the cache while holding neither? — see serve: it takes
-        // answered_cache alone to write, then followers to drain; follow
-        // takes followers then answered. To keep ONE order, serve below
-        // also takes followers-then-answered for its publish+drain.)
+        // The one lock order, followers then answered, held by both
+        // follow (here) and serve's publish+drain: cache-check and
+        // registration are atomic against publish and drain, so no
+        // interleaving strands a waiter.
         let mut waiting = followers
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -588,6 +712,7 @@ impl<T: Turns> Hub<T> {
         let (arrivals, queue) = mpsc::channel(self.capacity);
         let followers = Arc::new(Mutex::new(HashMap::new()));
         let answered = Arc::new(Mutex::new(VecDeque::new()));
+        let steer_slot = Arc::new(Mutex::new(None));
         let task = tokio::spawn(serve(
             self.turns.clone(),
             context.clone(),
@@ -595,6 +720,7 @@ impl<T: Turns> Hub<T> {
             self.debounce,
             Arc::clone(&followers),
             Arc::clone(&answered),
+            Arc::clone(&steer_slot),
         ));
         contexts.insert(
             context.clone(),
@@ -603,6 +729,7 @@ impl<T: Turns> Hub<T> {
                 task,
                 followers,
                 answered,
+                steer: steer_slot,
             },
         );
         Ok(arrivals)
@@ -662,6 +789,9 @@ pub struct Steer(Mutex<Steering>);
 struct Steering {
     waiting: Vec<Pending>,
     taken: Vec<Pending>,
+    /// The turn was cancelled from outside: the running turn reads it at
+    /// its next boundary and settles rather than driving on.
+    cancelled: AtomicBool,
 }
 
 impl Steer {
@@ -685,16 +815,26 @@ impl Steer {
         arrivals
     }
 
+    /// Cancel the turn reading this steer, when it reads it next.
+    pub fn cancel(&self) {
+        self.lock().cancelled.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether the turn reading this steer was cancelled from outside.
+    pub fn is_cancelled(&self) -> bool {
+        self.lock().cancelled.load(Ordering::SeqCst)
+    }
+
     fn push(&self, pending: Pending) {
         self.lock().waiting.push(pending);
     }
 
-    fn into_parts(self) -> (Vec<Pending>, Vec<Pending>) {
-        let steering = self
-            .0
-            .into_inner()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        (steering.taken, steering.waiting)
+    fn into_parts(&self) -> (Vec<Pending>, Vec<Pending>) {
+        let mut steering = self.lock();
+        (
+            std::mem::take(&mut steering.taken),
+            std::mem::take(&mut steering.waiting),
+        )
     }
 
     fn lock(&self) -> MutexGuard<'_, Steering> {
@@ -710,8 +850,9 @@ async fn serve<T: Turns>(
     context: ContextId,
     mut queue: mpsc::Receiver<Pending>,
     debounce: Option<Debounce>,
-    followers: Arc<Mutex<HashMap<String, Vec<oneshot::Sender<Reply>>>>>,
-    answered_cache: Arc<Mutex<VecDeque<(String, Arc<Answer>)>>>,
+    followers: Arc<Mutex<Following>>,
+    answered_cache: Arc<Mutex<Answered>>,
+    steer_slot: Arc<Mutex<Option<Arc<Steer>>>>,
 ) {
     // The answered cache is shared with `Hub::follow` (see Running):
     // follow checks it at registration, this task maintains it.
@@ -805,7 +946,16 @@ async fn serve<T: Turns>(
         }
 
         // While the turn runs, what arrives is offered to it rather than left in the queue.
-        let steer = Steer::default();
+        // The slot names this turn's steer for `Hub::cancel` while it runs,
+        // and is cleared the moment it settles, so a cancel between turns
+        // never flags a steer nobody is reading.
+        let steer = Arc::new(Steer::default());
+        {
+            let mut slot = steer_slot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *slot = Some(Arc::clone(&steer));
+        }
         let turn = {
             let running = turns.turn(&context, &arrivals, &watchers, &steer);
             tokio::pin!(running);
@@ -819,6 +969,12 @@ async fn serve<T: Turns>(
                 }
             }
         };
+        {
+            let mut slot = steer_slot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *slot = None;
+        }
         // The fragments end before the answer is sent, so a watcher that drains them and then
         // awaits its reply never waits on a stream nobody will close.
         drop(watchers);
