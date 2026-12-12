@@ -68,13 +68,21 @@ impl Memories {
         if arrivals.is_empty() {
             return Ok(());
         }
+        // One `at` per row, strictly increasing by batch position: rows
+        // held in a single statement would otherwise share one
+        // `time::now()` instant, and both the read order and the prune's
+        // keep-newest below would tie-break arbitrarily on id. A keyed
+        // row's id says nothing about when it arrived; this does.
+        let base = chrono::Utc::now();
         let rows: Vec<Value> = arrivals
             .iter()
-            .map(|arrival| {
+            .enumerate()
+            .map(|(seq, arrival)| {
                 // Option fields are omitted, not nulled: over the HTTP /sql
                 // wire a JSON null is NULL, not SurrealQL's NONE, and an
                 // `option<string>` field refuses it. CONTENT replaces the
                 // row, so omitting is writing NONE.
+                let at = base + chrono::TimeDelta::milliseconds(seq as i64);
                 let mut row = serde_json::json!({
                     "key": arrival
                         .key
@@ -83,6 +91,7 @@ impl Memories {
                     "context": conversation,
                     "text": arrival.text,
                     "addressed": arrival.addressed,
+                    "at": at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
                 });
                 if let Some(message_id) = &arrival.message_id {
                     row["message_id"] = Value::String(message_id.clone());
@@ -98,7 +107,7 @@ impl Memories {
             "FOR $r IN {rows} {{ \
                UPSERT type::record('arrival', $r.key) CONTENT {{ \
                  context: $r.context, message_id: $r.message_id, person: $r.person, \
-                 text: $r.text, addressed: $r.addressed, at: time::now() \
+                 text: $r.text, addressed: $r.addressed, at: <datetime> $r.at \
                }}; \
              }}; \
              DELETE arrival WHERE context = $c AND id NOT IN \

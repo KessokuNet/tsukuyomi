@@ -78,8 +78,24 @@ pub async fn run(config: &Config) -> Result<()> {
     // the tools are there to make that true.
     let prompt = config.prompt()?.with_memory(true);
     let spec = RunSpec::default();
-    let actions = Arc::new(Actions::new(&platforms, tools(config).await?));
     let memories = Memories::new(store.as_ref().clone(), MEMORY_WAIT);
+    // Sends interrupted by a previous process settle as failed-interrupted
+    // at startup: named in the outbox, never resent on a guess.
+    match memories.settle_interrupted().await {
+        Ok(0) => {}
+        Ok(settled) => {
+            tracing::info!(settled, "interrupted sends were settled at startup");
+        }
+        Err(error) => {
+            tracing::warn!(%error, "interrupted sends could not be settled at startup");
+        }
+    }
+    let sending = crate::platforms::Sending::new(Some(memories.clone()));
+    let actions = Arc::new(Actions::with_sending(
+        &platforms,
+        tools(config).await?,
+        sending.clone(),
+    ));
     let schedule = tsukuyomi_store::Schedule::new(store.as_ref().clone());
     let written = Arc::new(tokio::sync::Notify::new());
     let embedder = embedder(config)?;
@@ -163,7 +179,7 @@ pub async fn run(config: &Config) -> Result<()> {
     let clock = Arc::new(Scheduler::new(
         schedule,
         Arc::clone(&hub) as Arc<dyn Inbox>,
-        Arc::new(Poster::new(&platforms)),
+        Arc::new(Poster::with_sending(&platforms, sending)),
         effective,
         trigger.clone(),
     ));

@@ -372,9 +372,21 @@ impl Turns for Agent {
         // back ahead of the cache, deduped by platform id. Their keys are
         // released only once this turn's save has succeeded (below).
         let mut held_keys: Vec<serde_json::Value> = Vec::new();
-        if let Some(store) = &self.verdicts
-            && let Ok(rows) = store.held_arrivals(context.as_str()).await
-        {
+        // A durable read that fails — a malformed row names itself in the
+        // store's error — leaves the rows standing; this turn proceeds on
+        // the in-memory hold alone, and the failure is in the log by name
+        // rather than silently cache-only forever.
+        let stored_rows = match &self.verdicts {
+            Some(store) => match store.held_arrivals(context.as_str()).await {
+                Ok(rows) => Some(rows),
+                Err(error) => {
+                    tracing::warn!(%context, %error, "held arrivals could not be read; this turn reads the in-memory hold only");
+                    None
+                }
+            },
+            None => None,
+        };
+        if let Some(rows) = stored_rows {
             let known: std::collections::HashSet<&str> = held
                 .iter()
                 .filter_map(|arrival| arrival.message_id.as_deref())

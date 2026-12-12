@@ -57,7 +57,66 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 use tsukuyomi_core::{ToolDef, ToolHost};
 
+use tsukuyomi_store::Memories;
+
 use crate::wire::{FROM, Wire};
+
+/// One send, as the outbox keeps it: the row is written before the platform
+/// is called and settled by its answer (0017).
+///
+/// Both send paths go through here — the `send` tool (`Actions`) and a
+/// wake's answer (`Poster`) — so the record-before-send rule lives in one
+/// place. A store that will not record degrades loudly: the send still
+/// happens (a message is never lost for the database's sake), and the
+/// missing row is one warning, not a silent gap.
+#[derive(Clone)]
+pub struct Sending {
+    memories: Option<Memories>,
+}
+
+impl Sending {
+    /// A sender over `memories`, or over nothing when there is no store to
+    /// record into (tests, a checkout without one).
+    pub fn new(memories: Option<Memories>) -> Self {
+        Self { memories }
+    }
+
+    /// Say `text` at `to` on `platform`, recording the attempt first.
+    ///
+    /// Answers with the new message's address, as `Platform::send` does.
+    pub async fn send(
+        &self,
+        platform: &Arc<dyn Platform>,
+        place: &str,
+        to: &str,
+        text: &str,
+    ) -> Result<String, Error> {
+        let recorded = match &self.memories {
+            Some(memories) => match memories
+                .record_send(place, platform.name(), to, text)
+                .await
+            {
+                Ok(id) => Some(id),
+                Err(error) => {
+                    tracing::warn!(%error, place, "a send was not recorded before it was made");
+                    None
+                }
+            },
+            None => None,
+        };
+        let outcome = platform.send(to, text).await;
+        if let (Some(memories), Some(id)) = (&self.memories, &recorded) {
+            let settled = match &outcome {
+                Ok(sent) => memories.mark_sent(id, sent).await,
+                Err(error) => memories.mark_failed(id, &error.to_string()).await,
+            };
+            if let Err(error) = settled {
+                tracing::warn!(%error, place, "a send's end was not kept");
+            }
+        }
+        outcome
+    }
+}
 
 /// Why a platform stopped, when it was not asked to.
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -126,17 +185,29 @@ const CALL_OUTPUT_CHARS: usize = 16_000;
 pub struct Actions {
     platforms: BTreeMap<String, Arc<dyn Platform>>,
     tools: Arc<dyn ToolHost>,
+    /// How sends are recorded before they are made (see [`Sending`]).
+    sending: Sending,
 }
 
 impl Actions {
     /// The channel actions over `platforms`, beside every tool `tools` serves.
     pub fn new(platforms: &[Arc<dyn Platform>], tools: Arc<dyn ToolHost>) -> Self {
+        Self::with_sending(platforms, tools, Sending::new(None))
+    }
+
+    /// The same, recording every send through `sending` first.
+    pub fn with_sending(
+        platforms: &[Arc<dyn Platform>],
+        tools: Arc<dyn ToolHost>,
+        sending: Sending,
+    ) -> Self {
         Self {
             platforms: platforms
                 .iter()
                 .map(|platform| (platform.name().to_string(), Arc::clone(platform)))
                 .collect(),
             tools,
+            sending,
         }
     }
 
@@ -248,9 +319,14 @@ impl ToolHost for Actions {
         let failed = |error: Error| refused(error.to_string());
         match name {
             "send" => {
-                let (platform, to) = self.addressed(string(arguments, "to")?)?;
+                let address = string(arguments, "to")?;
+                let (platform, to) = self.addressed(address)?;
                 let text = string(arguments, "text")?;
-                let sent = platform.send(to, text).await.map_err(failed)?;
+                let sent = self
+                    .sending
+                    .send(platform, address, to, text)
+                    .await
+                    .map_err(failed)?;
                 Ok(Value::String(format!("sent: {}:{sent}", platform.name())))
             }
             "react" => {

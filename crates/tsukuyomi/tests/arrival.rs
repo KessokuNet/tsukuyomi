@@ -98,8 +98,8 @@ async fn a_declined_arrival_survives_a_new_handle_and_releases() {
     );
 }
 
-/// The cap prunes oldest first, across statements: hold three with keep=2,
-/// the earliest is gone and the newest two stand.
+/// The cap prunes oldest first within one statement: hold three with
+/// keep=2, the earliest is gone and the newest two stand, in order.
 #[tokio::test]
 async fn holding_past_the_cap_prunes_the_oldest() {
     let Some(store) = live("arrival_prune").await else {
@@ -113,21 +113,22 @@ async fn holding_past_the_cap_prunes_the_oldest() {
             false,
         )
     };
+    // All three in one statement, one after another: the prune must keep
+    // the newest two by arrival order, never an id tie-break. Each row's
+    // `at` is strictly increasing by batch position, so no sleep is
+    // needed to separate them.
     store
-        .hold_arrivals(CTX, &[one("m1", "first")], 2)
-        .await
-        .expect("held");
-    // A beat so the next hold's `at` is strictly later — the prune orders
-    // by `at` first, id only as the tie-break.
-    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
-    store
-        .hold_arrivals(CTX, &[one("m2", "second"), one("m3", "third")], 2)
+        .hold_arrivals(
+            CTX,
+            &[one("m1", "first"), one("m2", "second"), one("m3", "third")],
+            2,
+        )
         .await
         .expect("held past the cap");
     let rows = store.held_arrivals(CTX).await.expect("read back");
     let texts: Vec<&str> = rows.iter().map(|row| row.text.as_str()).collect();
     assert_eq!(texts.len(), 2, "the cap holds: {texts:?}");
-    assert!(texts.contains(&"second") && texts.contains(&"third"), "{texts:?}");
+    assert_eq!(texts, ["second", "third"], "oldest first, newest kept: {texts:?}");
     assert!(!texts.contains(&"first"), "the oldest was pruned: {texts:?}");
 }
 

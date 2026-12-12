@@ -82,16 +82,28 @@ const LATE: TimeDelta = TimeDelta::seconds(60);
 /// what makes a reminder a reminder rather than a sentence written to nobody.
 pub struct Poster {
     platforms: BTreeMap<String, Arc<dyn Platform>>,
+    /// How sends are recorded before they are made (see
+    /// `crate::platforms::Sending`).
+    sending: crate::platforms::Sending,
 }
 
 impl Poster {
     /// The platforms a wake may speak on.
     pub fn new(platforms: &[Arc<dyn Platform>]) -> Self {
+        Self::with_sending(platforms, crate::platforms::Sending::new(None))
+    }
+
+    /// The same, recording every post through `sending` first.
+    pub fn with_sending(
+        platforms: &[Arc<dyn Platform>],
+        sending: crate::platforms::Sending,
+    ) -> Self {
         Self {
             platforms: platforms
                 .iter()
                 .map(|platform| (platform.name().to_string(), Arc::clone(platform)))
                 .collect(),
+            sending,
         }
     }
 
@@ -111,8 +123,8 @@ impl Poster {
     pub async fn post(&self, place: &str, text: &str) -> Result<String, String> {
         let (name, to) = self.route(place)?;
         let platform = &self.platforms[name];
-        platform
-            .send(to, text)
+        self.sending
+            .send(platform, place, to, text)
             .await
             .map_err(|error| format!("`{name}` could not say it at `{to}`: {error}"))
     }
