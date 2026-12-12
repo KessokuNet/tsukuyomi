@@ -37,6 +37,18 @@ url = "nats://127.0.0.1:4222"
 # env = "PROVIDER_BIFROST_TOKEN"    # or: file = "/run/secrets/bifrost.token"
 #
 # [profiles.coder]
+# structured_output = true          # this endpoint keeps a native JSON-schema constraint
+#                                   # (rig's response_format): a request carrying an
+#                                   # output_schema — the memory extractor's, say — is
+#                                   # constrained by the provider and composes with tools.
+#                                   # Unset is off (the text is read, the schema is a nudge).
+#                                   # Language profiles only.
+# kind = "language"                 # language (holds a conversation; the default for chat and
+#                                   # dummy wires) or decisions (answers yes/no questions with
+#                                   # probabilities: a judge over a typesafe_system_one or
+#                                   # openai_decisions provider). Unset derives it from the
+#                                   # provider's api_type; a kind that contradicts the wire
+#                                   # is refused when the profile resolves.
 # provider = "bifrost"
 # model = "foo/bar"
 # context_window = 200000           # what the model holds; a profile without it is not

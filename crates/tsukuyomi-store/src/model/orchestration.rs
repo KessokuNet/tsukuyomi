@@ -125,6 +125,9 @@ pub struct Routine {
     pub name: String,
     pub every_ms: Option<i64>,
     pub cron: Option<String>,
+    /// The IANA zone a cron routine fires by wall clock in (0015); `None`
+    /// is this machine's zone, resolved when the next firing is computed.
+    pub tz: Option<String>,
     /// The wake text, for a routine that wakes the agent.
     pub note: Option<String>,
     /// Where it wakes: the conversation key (an address such as `discord:#123`).

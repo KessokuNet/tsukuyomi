@@ -37,8 +37,9 @@ use tsukuyomi_toolhost::{Hello, SocketToolHost};
 
 use crate::agent::Agent;
 use crate::channels::{Debounce, Hub, Inbox};
-use crate::clock::{Poster, Scheduler};
-use crate::config::{ApiType, Config, ExtractSetting, JudgeSetting};
+use crate::clock::{Backend, Poster, Scheduler};
+use crate::config::{ApiType, Config, ExtractSetting, JudgeSetting, SchedulerBackend};
+use crate::scheduler::NatsTrigger;
 use crate::embed::{Embed, Embedder, sweep};
 use crate::extract::Extractor;
 use crate::judge::Judge;
@@ -86,7 +87,42 @@ pub async fn run(config: &Config) -> Result<()> {
     if let Some(embedder) = &embedder {
         tools = tools.with_embedder(Arc::clone(embedder), Arc::clone(&written));
     }
-    let tools = Arc::new(WakeTools::new(schedule.clone(), Arc::new(tools)));
+    // Who computes cron fires. `nats` is the default; a bus that will not
+    // connect (or is older than 2.14 for zoned cron) degrades to db_poll
+    // with the reason in the log — cron timing must not stop the bot
+    // starting, and the rows still say what was intended.
+    let backend = config.scheduler_backend()?;
+    let trigger: Option<Arc<NatsTrigger>> = match backend {
+        SchedulerBackend::Nats => {
+            let url = config.bus_url();
+            match NatsTrigger::connect(&url).await {
+                Ok(trigger) => Some(Arc::new(trigger)),
+                Err(error) => {
+                    tracing::warn!(%error, url, "the bus cannot schedule cron: falling back to db_poll");
+                    None
+                }
+            }
+        }
+        SchedulerBackend::DbPoll => None,
+    };
+    // Effective, not just configured: `nats` that could not connect is
+    // db_poll in fact, and the tick must agree with the trigger it has.
+    let effective = if trigger.is_some() {
+        Backend::Nats
+    } else {
+        Backend::DbPoll
+    };
+    tracing::info!(
+        configured = backend.name(),
+        effective = %effective.name(),
+        "cron routines are timed by the scheduler backend"
+    );
+    let wake_tools = WakeTools::new(schedule.clone(), Arc::new(tools));
+    let wake_tools = match &trigger {
+        Some(trigger) => wake_tools.with_trigger(trigger.clone() as Arc<dyn crate::scheduler::CronTrigger>),
+        None => wake_tools,
+    };
+    let tools = Arc::new(wake_tools);
     // Measured before either is moved into the agent: the prompt it will render
     // and the definitions it will advertise, which is what every request pays for
     // before the conversation starts.
@@ -98,6 +134,16 @@ pub async fn run(config: &Config) -> Result<()> {
         .with_prompt(prompt);
     if let Some(budget) = budget(config, prefix)? {
         agent = agent.with_budget(budget);
+    }
+    if let Some(resolved) = config.profile()? {
+        if resolved.structured_output {
+            tracing::info!(
+                profile = resolved.profile,
+                model = resolved.model,
+                "the profile keeps a native structured-output constraint"
+            );
+        }
+        agent = agent.with_structured_output(resolved.structured_output);
     }
     if let Some(judge) = judge(config, &model)? {
         agent = agent.with_judge(judge).with_verdicts(memories.clone());
@@ -114,14 +160,25 @@ pub async fn run(config: &Config) -> Result<()> {
     let hub = Arc::new(Hub::new(agent).with_debounce(Debounce::CHAT));
 
     let (stop, stopping) = tokio::sync::watch::channel(false);
-    let clock = tokio::spawn(
-        Scheduler::new(
-            schedule,
-            Arc::clone(&hub) as Arc<dyn Inbox>,
-            Arc::new(Poster::new(&platforms)),
-        )
-        .run(stopping.clone()),
-    );
+    let clock = Arc::new(Scheduler::new(
+        schedule,
+        Arc::clone(&hub) as Arc<dyn Inbox>,
+        Arc::new(Poster::new(&platforms)),
+        effective,
+        trigger.clone(),
+    ));
+    let ticking = tokio::spawn({
+        let clock = Arc::clone(&clock);
+        let stopping = stopping.clone();
+        async move { clock.run(stopping).await }
+    });
+    // The fire consumer runs beside the tick, so a bus outage costs cron
+    // fires only. `None` under db_poll: `run_fires` returns at once.
+    let firing = tokio::spawn({
+        let clock = Arc::clone(&clock);
+        let stopping = stopping.clone();
+        async move { clock.run_fires(stopping).await }
+    });
     let sweeping =
         embedder.map(|embedder| tokio::spawn(sweep(memories, embedder, written, stopping.clone())));
     // The extraction pass reads the transcript on its own clock, not on the turn's.
@@ -172,7 +229,8 @@ pub async fn run(config: &Config) -> Result<()> {
         report(ended);
     }
     hub.shutdown().await;
-    let _ = clock.await;
+    let _ = ticking.await;
+    let _ = firing.await;
     Ok(())
 }
 
@@ -280,6 +338,13 @@ fn model(config: &Config) -> Result<Arc<dyn tsukuyomi_core::Model>> {
         tracing::info!("no [profiles] configured: answering with the offline dummy model");
         return Ok(Arc::new(OfflineModel));
     };
+    if resolved.kind == crate::config::ProfileKind::Decisions {
+        bail!(
+            "profile `{}` is kind `decisions`: it answers a judge's questions and cannot \
+             hold a conversation; name a `language` profile as the bot's model",
+            resolved.profile
+        );
+    }
     match resolved.api_type {
         ApiType::Dummy => {
             tracing::info!(
@@ -310,11 +375,11 @@ fn judge(config: &Config, main: &Arc<dyn tsukuyomi_core::Model>) -> Result<Optio
         JudgeSetting::Profile { profile, threshold } => {
             let token = config.provider_token(profile.provider)?;
             let name = format!("{}/{}", profile.profile, profile.model);
-            match profile.api_type {
-                ApiType::TypesafeSystemOne => {
+            match (profile.kind, profile.api_type) {
+                (_, ApiType::TypesafeSystemOne) => {
                     Judge::system_one(token, profile.model, profile.endpoint, name, threshold)
                 }
-                ApiType::OpenaiDecisions => {
+                (_, ApiType::OpenaiDecisions) => {
                     Judge::decisions(token, profile.model, profile.endpoint, name, threshold)
                 }
                 _ => Judge::new(Arc::new(Provider::new(&profile, token)?), name, threshold),

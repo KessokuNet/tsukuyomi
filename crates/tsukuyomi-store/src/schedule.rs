@@ -47,6 +47,31 @@ pub struct Routine {
     pub failing: bool,
     /// Its cron expression, when it uses one.
     pub cron: Option<String>,
+    /// The IANA zone its cron fires by wall clock in (0015); `None` is this
+    /// machine's zone, resolved when the next firing is computed.
+    pub tz: Option<String>,
+}
+
+/// How a routine repeats, as [`Schedule::set_routine`] takes it: either an
+/// interval or a cron expression in a zone, never both, plus where it wakes
+/// and what it says.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RoutineSchedule {
+    /// The routine's name; unique. Setting a name again replaces it.
+    pub name: String,
+    /// Where it wakes, as a conversation key. `None` wakes nobody yet.
+    pub place: Option<String>,
+    /// Its interval in milliseconds, when it repeats by one.
+    pub every_ms: Option<i64>,
+    /// Its cron expression, when it repeats by one.
+    pub cron: Option<String>,
+    /// The IANA zone its cron fires by wall clock in; `None` is this
+    /// machine's zone.
+    pub tz: Option<String>,
+    /// What the wake says.
+    pub note: Option<String>,
+    /// When it fires next. `None` stops it until set again.
+    pub next_at: Option<DateTime<Utc>>,
 }
 
 /// What arming a timer found: a new one, or the one this request id already named.
@@ -342,7 +367,8 @@ impl Schedule {
     /// The same for a routine: its wake, its run row and its next time, of one piece.
     ///
     /// Written together for the same reason a timer is, and so a wake can always be traced to
-    /// the routine that made it. `next_at` NONE stops it (a cron this build cannot compute).
+    /// the routine that made it. `next_at` NONE stops it (a cron whose time
+    /// never comes).
     pub async fn fire_routine(
         &self,
         routine: &str,
@@ -483,31 +509,26 @@ impl Schedule {
         Ok(answer.as_array().map_or(0, Vec::len))
     }
 
-    /// Add or replace a routine by name.
-    pub async fn set_routine(
-        &self,
-        name: &str,
-        place: Option<&str>,
-        every_ms: Option<i64>,
-        cron: Option<&str>,
-        note: Option<&str>,
-        next_at: Option<DateTime<Utc>>,
-    ) -> Result<String> {
-        if every_ms.is_some() && cron.is_some() {
+    /// Add or replace a routine by name, from the schedule it repeats by.
+    pub async fn set_routine(&self, schedule: &RoutineSchedule) -> Result<String> {
+        if schedule.every_ms.is_some() && schedule.cron.is_some() {
             return Err(Error::Store(
                 "a routine repeats by interval or by cron, not both".into(),
             ));
         }
-        let existing = self.routine_named(name).await?;
+        let existing = self.routine_named(&schedule.name).await?;
         let set = format!(
-            "SET name = {name}, place = {place}, every_ms = {every}, cron = {cron}, \
+            "SET name = {name}, place = {place}, every_ms = {every}, cron = {cron}, tz = {tz}, \
              note = {note}, next_at = {next_at}",
-            name = json!(name),
-            place = optional(place),
-            every = optional(every_ms),
-            cron = optional(cron),
-            note = optional(note),
-            next_at = next_at.map_or_else(|| "NONE".to_string(), instant),
+            name = json!(schedule.name),
+            place = optional(schedule.place.as_deref()),
+            every = optional(schedule.every_ms),
+            cron = optional(schedule.cron.as_deref()),
+            tz = optional(schedule.tz.as_deref()),
+            note = optional(schedule.note.as_deref()),
+            next_at = schedule
+                .next_at
+                .map_or_else(|| "NONE".to_string(), instant),
         );
         let answer = match existing {
             Some(id) => {
@@ -556,12 +577,28 @@ impl Schedule {
         Ok(answer.as_array().is_some_and(|rows| !rows.is_empty()))
     }
 
+    /// One routine by its `routine:<ulid>` id, as a cron fire names it.
+    pub async fn routine_by_id(&self, id: &str) -> Result<Option<Routine>> {
+        let answer = self
+            .store
+            .execute(&format!(
+                "SELECT <string> id AS id, name, place, note, every_ms, next_at, cron, tz, failing \
+                 FROM routine WHERE id = {} LIMIT 1;",
+                record_in("routine", id)?
+            ))
+            .await?;
+        Ok(answer
+            .as_array()
+            .and_then(|rows| rows.first())
+            .and_then(routine))
+    }
+
     /// Every routine, by name.
     pub async fn routines(&self) -> Result<Vec<Routine>> {
         let answer = self
             .store
             .execute(
-                "SELECT <string> id AS id, name, place, note, every_ms, next_at, cron, failing \
+                "SELECT <string> id AS id, name, place, note, every_ms, next_at, cron, tz, failing \
                  FROM routine ORDER BY name;",
             )
             .await?;
@@ -598,7 +635,7 @@ impl Schedule {
         let answer = self
             .store
             .execute(&format!(
-                "SELECT <string> id AS id, name, place, note, every_ms, next_at, cron, failing \
+                "SELECT <string> id AS id, name, place, note, every_ms, next_at, cron, tz, failing \
                  FROM routine WHERE next_at != NONE AND next_at <= {now} \
                  ORDER BY next_at LIMIT {limit};",
                 now = instant(now)
@@ -716,6 +753,7 @@ fn routine(row: &Value) -> Option<Routine> {
             .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
             .map(|at| at.with_timezone(&Utc)),
         cron: row.get("cron").and_then(Value::as_str).map(str::to_string),
+        tz: row.get("tz").and_then(Value::as_str).map(str::to_string),
         failing: row.get("failing").and_then(Value::as_bool).unwrap_or(false),
     })
 }

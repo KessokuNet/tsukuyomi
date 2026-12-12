@@ -15,7 +15,9 @@ use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::{Value, json};
 use tsukuyomi_core::{Error, Result, ToolDef, ToolHost};
-use tsukuyomi_store::schedule::Schedule;
+use tsukuyomi_store::schedule::{RoutineSchedule, Schedule};
+
+use crate::scheduler::CronTrigger;
 
 /// How far ahead a timer may be armed: a year. Past that a delay is almost certainly a bug
 /// (a unit mix-up), and the row would outlive the reason for it.
@@ -27,12 +29,27 @@ const SHORTEST_MS: i64 = 1_000;
 pub struct WakeTools {
     schedule: Schedule,
     tools: Arc<dyn ToolHost>,
+    /// Where cron schedules are mirrored when the backend is `nats`; the
+    /// clock reconciles any publish this misses.
+    trigger: Option<Arc<dyn CronTrigger>>,
 }
 
 impl WakeTools {
     /// The timetable tools over `schedule`, beside `tools`.
     pub fn new(schedule: Schedule, tools: Arc<dyn ToolHost>) -> Self {
-        Self { schedule, tools }
+        Self {
+            schedule,
+            tools,
+            trigger: None,
+        }
+    }
+
+    /// The same tools, mirroring cron routines into `trigger` as they are
+    /// armed and removed. A mirror that fails is logged: the row is the
+    /// intent and the clock's reconcile republishes it.
+    pub fn with_trigger(mut self, trigger: Arc<dyn CronTrigger>) -> Self {
+        self.trigger = Some(trigger);
+        self
     }
 
     /// The names this host answers itself.
@@ -68,7 +85,7 @@ impl WakeTools {
                 "routine",
                 "Add, list or remove a routine: a wake that comes back on its own. action is \
                  add, list or remove. add takes name (letters, digits, - and _), place (the \
-                 conversation it wakes, as an address), every (90s, 30m, 2h, 1d) and note (what \
+                 conversation it wakes, as an address), every (90s, 30m, 2h, 1d) or cron (a five-field expression \"0 9 * * 1-5\", with an optional tz naming an IANA zone such as Asia/Tokyo; without one it fires in this machine's zone) and note (what \
                  it says). remove takes name. Listing answers every routine with its next time.",
                 object(
                     json!({
@@ -77,6 +94,7 @@ impl WakeTools {
                         "place": { "type": "string" },
                         "every": { "type": "string" },
                         "cron": { "type": "string" },
+                        "tz": { "type": "string" },
                         "note": { "type": "string" }
                     }),
                     &["action"],
@@ -183,7 +201,22 @@ impl WakeTools {
             }
             "remove" => {
                 let name = text(arguments, "name")?;
+                // Read before deleting: the trigger stops by id, and a gone
+                // row cannot say which holder was its mirror.
+                let id = self
+                    .schedule
+                    .routines()
+                    .await?
+                    .into_iter()
+                    .find(|routine| routine.name == name)
+                    .map(|routine| routine.id);
                 let was = self.schedule.remove_routine(name).await?;
+                if was
+                    && let (Some(trigger), Some(id)) = (&self.trigger, id)
+                    && let Err(error) = trigger.disarm(&id).await
+                {
+                    tracing::warn!(%error, routine = %name, "a routine was removed but its schedule was not stopped");
+                }
                 Ok(Value::String(if was {
                     format!("Removed routine {name}.")
                 } else {
@@ -200,37 +233,101 @@ impl WakeTools {
                         "a routine's name is letters, digits, - and _".to_string(),
                     ));
                 }
-                if arguments.get("cron").is_some() {
-                    return Err(Error::Tool(
-                        "cron routines are not built yet; give every (90s, 30m, 2h, 1d)"
-                            .to_string(),
-                    ));
-                }
                 let place = text(arguments, "place")?;
-                let every = asked(text(arguments, "every")?)?;
-                if every.num_milliseconds() < SHORTEST_MS {
-                    return Err(Error::Tool(format!(
-                        "a routine repeats no faster than {}s",
-                        SHORTEST_MS / 1000
-                    )));
-                }
                 let note = text(arguments, "note")?;
-                let next = Utc::now() + every;
-                let routine = self
-                    .schedule
-                    .set_routine(
-                        name,
-                        Some(place),
-                        Some(every.num_milliseconds()),
-                        None,
-                        Some(note),
-                        Some(next),
-                    )
-                    .await?;
+                let now = Utc::now();
+                let (every_ms, cron, tz, when, how) =
+                    match (arguments.get("every"), arguments.get("cron")) {
+                        (Some(_), Some(_)) => {
+                            return Err(Error::Tool(
+                                "a routine repeats by every or by cron, not both"
+                                    .to_string(),
+                            ));
+                        }
+                        (None, None) => {
+                            return Err(Error::Tool(
+                                "a routine needs every (90s, 30m, 2h, 1d) or a cron expression"
+                                    .to_string(),
+                            ));
+                        }
+                        (Some(_), None) => {
+                            let every = asked(text(arguments, "every")?)?;
+                            if every.num_milliseconds() < SHORTEST_MS {
+                                return Err(Error::Tool(format!(
+                                    "a routine repeats no faster than {}s",
+                                    SHORTEST_MS / 1000
+                                )));
+                            }
+                            let next = now + every;
+                            (
+                                Some(every.num_milliseconds()),
+                                None,
+                                None,
+                                next,
+                                format!("every {}", text(arguments, "every")?),
+                            )
+                        }
+                        (None, Some(_)) => {
+                            let expression = text(arguments, "cron")?;
+                            let parsed = crate::cron::Cron::parse(expression)
+                                .map_err(Error::Tool)?;
+                            let tz = arguments
+                                .get("tz")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|zone| !zone.is_empty());
+                            if let Some(zone) = tz
+                                && let Some(problem) = crate::cron::zone_problem(zone)
+                            {
+                                return Err(Error::Tool(problem));
+                            }
+                            let next = parsed
+                                .next_after(now, tz)
+                                .ok_or_else(|| {
+                                    Error::Tool(format!(
+                                        "cron `{expression}`: its time never comes"
+                                    ))
+                                })?;
+                            (
+                                None,
+                                Some(expression),
+                                tz.map(str::to_string),
+                                next,
+                                match tz {
+                                    Some(zone) => format!("cron \"{expression}\" in {zone}"),
+                                    None => format!("cron \"{expression}\""),
+                                },
+                            )
+                        }
+                    };
+                let schedule = RoutineSchedule {
+                    name: name.to_string(),
+                    place: Some(place.to_string()),
+                    every_ms,
+                    cron: cron.map(str::to_string),
+                    tz,
+                    note: Some(note.to_string()),
+                    next_at: Some(when),
+                };
+                let routine = self.schedule.set_routine(&schedule).await?;
+                if let Some(trigger) = &self.trigger
+                    && schedule.cron.is_some()
+                {
+                    // The row just written, re-read by id so the mirror
+                    // carries exactly what the store holds, next_at included.
+                    match self.schedule.routine_by_id(&routine).await {
+                        Ok(Some(row)) => {
+                            if let Err(error) = trigger.arm(&row).await {
+                                tracing::warn!(%error, routine = %name, "a new cron routine's schedule was not published; the clock will retry");
+                            }
+                        }
+                        Ok(None) => tracing::warn!(routine = %name, "a new cron routine could not be re-read to mirror it"),
+                        Err(error) => tracing::warn!(%error, routine = %name, "a new cron routine could not be re-read to mirror it"),
+                    }
+                }
                 Ok(Value::String(format!(
-                    "Set {routine} ({name}): every {}, next {}.",
-                    text(arguments, "every")?,
-                    next.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                    "Set {routine} ({name}): {how}, next {}.",
+                    when.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
                 )))
             }
             other => Err(Error::Tool(format!(

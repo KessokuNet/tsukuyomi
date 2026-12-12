@@ -66,6 +66,10 @@ pub struct Agent {
     /// How much room the model has, when the profile says. `None` sends the conversation as
     /// it stands.
     budget: Option<ContextBudget>,
+    /// Whether the model keeps a native JSON-schema constraint, when its
+    /// profile says so (`structured_output = true`). Passed to the loop as
+    /// a capability; a request that carries no schema is unaffected.
+    structured_output: bool,
     /// What the host serves, asked once: a run advertises the catalogue it started with.
     tools: Vec<ToolDef>,
     /// Who decides an overheard batch. `None`: every message wakes the bot, which decides
@@ -97,6 +101,7 @@ impl Agent {
             spec,
             prompt: None,
             budget: None,
+            structured_output: false,
             tools,
             judge: None,
             verdicts: None,
@@ -286,6 +291,13 @@ impl Agent {
         self
     }
 
+    /// The same bot on a model whose endpoint keeps a native JSON-schema
+    /// constraint, when its profile says so.
+    pub fn with_structured_output(mut self, structured_output: bool) -> Self {
+        self.structured_output = structured_output;
+        self
+    }
+
     /// What the batch says, as one message: a line per arrival, headed by its address and
     /// its sender when it has them.
     ///
@@ -355,7 +367,12 @@ impl Turns for Agent {
                 additional_props: HashMap::new(),
             });
         }
-        let config = RunConfig::new(spec).with_tools(&self.tools)?;
+        let config = RunConfig::new(spec)
+            .with_tools(&self.tools)?
+            .with_capabilities(
+                rig_core::completion::ProviderCapabilities::new()
+                    .with_native_output_tool_composition(self.structured_output),
+            );
         let config = match self.budget {
             Some(budget) => config.with_budget(budget),
             None => config,

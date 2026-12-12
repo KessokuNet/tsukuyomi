@@ -12,7 +12,7 @@
 //! silence — which is the same distinction the gate makes, kept where the wake is.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
@@ -21,7 +21,34 @@ use tsukuyomi_core::Error;
 use tsukuyomi_store::schedule::{Outcome, Pending, Routine, Schedule};
 
 use crate::channels::{Arrival, ContextId, Inbox};
+use crate::cron::Cron;
 use crate::platforms::{Platform, Stop, stopped};
+use crate::scheduler::{CronTrigger, NatsTrigger};
+
+/// Which engine computes cron fires; see `crate::scheduler`.
+///
+/// `DbPoll` is the clock as it always was. `Nats` adds a JetStream fire
+/// consumer beside the tick and turns cron *due* rows off: under `Nats` a
+/// cron routine's `next_at` is a mirror of the server's schedule, never a
+/// trigger, so the tick must not fire it a second time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Backend {
+    /// The clock polls cron routines and computes next fires itself.
+    DbPoll,
+    /// NATS MessageScheduler fires cron routines; the clock consumes.
+    #[default]
+    Nats,
+}
+
+impl Backend {
+    /// The name config and logs write.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Backend::DbPoll => "db_poll",
+            Backend::Nats => "nats",
+        }
+    }
+}
 
 /// How often the clock looks. A timer is late by at most this, which is under what anyone
 /// asking for a reminder can tell, and one query per second is nothing beside a turn.
@@ -31,6 +58,15 @@ const TICK: Duration = Duration::from_secs(1);
 const BATCH: usize = 32;
 /// The least a routine may repeat by: a zero or negative interval would spin.
 const SHORTEST: i64 = 1_000;
+/// How often the tick reconciles cron holders into the schedules stream.
+///
+/// Once at startup, then at most this often: often enough that a holder a
+/// tool failed to publish converges within a minute, rare enough that the
+/// stream is not churned and a snapshot cannot race a disarm within the
+/// same second. Startup is a reconcile too, so the first tick after start
+/// does not need one.
+const RECONCILE_EVERY: TimeDelta = TimeDelta::seconds(60);
+
 /// How late a firing may be and still be made up.
 ///
 /// A process that was down for an hour has not missed an hour of work it should now do in a
@@ -87,17 +123,55 @@ pub struct Scheduler {
     schedule: Schedule,
     inbox: Arc<dyn Inbox>,
     poster: Arc<Poster>,
+    /// Who computes cron fires, and the NATS trigger when that is NATS.
+    backend: Backend,
+    trigger: Option<Arc<NatsTrigger>>,
+    /// When holders were last reconciled into the stream; `None` has not
+    /// reconciled yet. In-process only: a restart reconciles at startup
+    /// regardless, so nothing is lost by forgetting it.
+    reconciled: Mutex<Option<DateTime<Utc>>>,
 }
 
 impl Scheduler {
     /// A clock over `schedule`, delivering wakes to `inbox` and posting answers through
-    /// `poster`.
-    pub fn new(schedule: Schedule, inbox: Arc<dyn Inbox>, poster: Arc<Poster>) -> Self {
+    /// `poster`, firing cron by `backend`.
+    pub fn new(
+        schedule: Schedule,
+        inbox: Arc<dyn Inbox>,
+        poster: Arc<Poster>,
+        backend: Backend,
+        trigger: Option<Arc<NatsTrigger>>,
+    ) -> Self {
         Self {
             schedule,
             inbox,
             poster,
+            backend,
+            trigger,
+            reconciled: Mutex::new(None),
         }
+    }
+
+    /// Whether holders should be republished at `now`: never yet, or at
+    /// least [`RECONCILE_EVERY`] since the last pass. Taking the slot here
+    /// means two ticks racing cannot both reconcile.
+    fn due_to_reconcile(&self, now: DateTime<Utc>) -> bool {
+        let mut last = self
+            .reconciled
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if last.is_some_and(|at| now - at < RECONCILE_EVERY) {
+            return false;
+        }
+        *last = Some(now);
+        true
+    }
+
+    /// The trigger the tools mirror cron routines into, when there is one.
+    pub fn cron_trigger(&self) -> Option<Arc<dyn CronTrigger>> {
+        self.trigger
+            .as_ref()
+            .map(|trigger| trigger.clone() as Arc<dyn CronTrigger>)
     }
 
     /// Run until `stop` turns true.
@@ -105,13 +179,20 @@ impl Scheduler {
     /// A failure is logged and the next tick tries again: a database that is briefly away must
     /// not stop the clock, and a tick that keeps failing says so every second rather than
     /// silently.
-    pub async fn run(self, mut stop: Stop) {
+    pub async fn run(self: Arc<Self>, mut stop: Stop) {
         // Wakes a previous process was running when it died go back in the queue. One process
         // owns a bot, so nothing else can be running them.
         match self.schedule.requeue().await {
             Ok(0) => {}
             Ok(requeued) => tracing::info!(requeued, "wakes a stopped process left were requeued"),
             Err(error) => tracing::warn!(%error, "the wake queue could not be replayed"),
+        }
+        // Holders converge once at start; after that the tick reconciles at
+        // most once a minute (see `tick`), never per-second — a per-tick
+        // republish would churn the stream and could resurrect a holder
+        // whose disarm raced the snapshot it read.
+        if self.backend == Backend::Nats {
+            self.reconcile().await;
         }
         let mut ticker = interval(TICK);
         ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -127,12 +208,185 @@ impl Scheduler {
         }
     }
 
+    /// Run the NATS fire consumer until `stop` turns true: each fire becomes
+    /// a wake row (or a settled miss), then the usual dispatch.
+    ///
+    /// Separate from [`run`](Self::run) so the db tick and the bus consumer
+    /// fail independently: a bus that is down costs cron fires, never the
+    /// timers and interval routines the tick still owns.
+    pub async fn run_fires(self: Arc<Self>, mut stop: Stop) {
+        let Some(trigger) = &self.trigger else {
+            return;
+        };
+        let consumer = match trigger.fires().await {
+            Ok(consumer) => consumer,
+            Err(error) => {
+                tracing::warn!(%error, "the cron fire consumer could not be made");
+                return;
+            }
+        };
+        loop {
+            tokio::select! {
+                _ = stopped(&mut stop) => break,
+                fetched = consumer.fetch().max_messages(8).expires(Duration::from_secs(30)).messages() => {
+                    match fetched {
+                        Ok(mut messages) => {
+                            use futures::StreamExt;
+                            while let Some(message) = messages.next().await {
+                                match message {
+                                    Ok(message) => self.on_fire(message).await,
+                                    Err(error) => tracing::warn!(%error, "a cron fire could not be read"),
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, "fetching cron fires failed");
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// One NATS fire: mirror its next time, then wake or settle.
+    ///
+    /// The fire's scheduled instant is the routine row's mirrored `next_at`
+    /// (the server stamps the *following* fire in `Nats-Schedule-Next`; this
+    /// fire was due at what the mirror already held). Older than
+    /// [`crate::scheduler::STALE_AFTER`] by the time it is read, the firing
+    /// was missed while down: advance the mirror, make no wake — the pots
+    /// rule, enforced here because the server fires recovered schedules
+    /// immediately. The message is acked either way: its content is now
+    /// rows, and a redelivery would wake twice.
+    async fn on_fire(&self, message: nats::jetstream::Message) {
+        let header = |name: &str| {
+            message
+                .headers
+                .as_ref()
+                .and_then(|headers| headers.get(name))
+                .map(|value| value.as_str().to_string())
+        };
+        let id = header("X-Routine-Id");
+        let next_at = header("Nats-Schedule-Next")
+            .and_then(|value| DateTime::parse_from_rfc3339(&value).ok())
+            .map(|at| at.with_timezone(&Utc));
+        let now = Utc::now();
+        let settled = async {
+            let Some(id) = id.as_deref() else {
+                tracing::warn!(subject = %message.subject, "a cron fire named no routine");
+                return;
+            };
+            let Some(routine) = self.schedule.routine_by_id(id).await.ok().flatten() else {
+                tracing::warn!(routine = id, "a cron fire's routine is gone");
+                return;
+            };
+            // The fire was due at what the mirror held before it arrived;
+            // that instant — never a guess — is what staleness is judged by.
+            let scheduled = match routine.next_at {
+                Some(at) => at,
+                None => {
+                    // No mirror at all: nothing to judge staleness by, so
+                    // this fire settles rather than waking on a guess.
+                    tracing::warn!(routine = %routine.name, "a cron fire arrived with no mirrored next time; it settles");
+                    return;
+                }
+            };
+            // Mirror what the server says comes next. A missing or
+            // unparseable header leaves the mirror as it stands — writing
+            // NONE would clear it and make every later fire read as fresh,
+            // which is the staleness rule silently off.
+            let mirrored = match next_at {
+                Some(next) => {
+                    if let Err(error) =
+                        self.schedule.advance_routine(&routine.id, Some(next)).await
+                    {
+                        tracing::warn!(%error, routine = %routine.name, "a fire's next time was not kept");
+                    }
+                    Some(next)
+                }
+                None => {
+                    tracing::warn!(
+                        routine = %routine.name,
+                        "a cron fire carried no readable Nats-Schedule-Next; its next time mirror is unchanged"
+                    );
+                    routine.next_at
+                }
+            };
+            if !crate::scheduler::fresh(scheduled, now) {
+                tracing::info!(
+                    routine = %routine.name,
+                    late_seconds = (now - scheduled).num_seconds(),
+                    "a cron fire arrived after its minute and was settled, not woken on"
+                );
+                return;
+            }
+            let (Some(place), Some(note)) = (&routine.place, &routine.note) else {
+                tracing::warn!(routine = %routine.name, "a cron routine has no place or note to wake with");
+                return;
+            };
+            if self.schedule.routine_busy(&routine.id).await.unwrap_or(false) {
+                tracing::info!(routine = %routine.name, "a cron routine's last firing has not finished; this fire settles");
+                return;
+            }
+            // The wake, its run row and the cleared failing flag, of one
+            // piece — the same write the db tick makes. `fire_routine`
+            // writes `next_at` too, with the mirrored value (or the old
+            // mirror when the header was unreadable), never NONE from a
+            // missing header.
+            if let Err(error) = self
+                .schedule
+                .fire_routine(&routine.id, place, note, mirrored)
+                .await
+            {
+                tracing::warn!(%error, routine = %routine.name, "a cron fire made no wake");
+                let _ = self.schedule.routine_failed(&routine.id, None).await;
+            }
+        };
+        settled.await;
+        if let Err(error) = message.ack().await {
+            tracing::warn!(%error, "a cron fire could not be acked");
+        }
+    }
+
+    /// Republish every cron routine's holder, so a bus that was down (or a
+    /// stream that was recreated) converges back to the rows: the server
+    /// rollups each subject, so republishing is idempotent.
+    async fn reconcile(&self) {
+        let Some(trigger) = &self.trigger else {
+            return;
+        };
+        // Stamp first: the pass that just ran is the last one, whoever
+        // asked (`run` at startup, `tick` on its minute).
+        *self
+            .reconciled
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Utc::now());
+        let routines = match self.schedule.routines().await {
+            Ok(routines) => routines,
+            Err(error) => {
+                tracing::warn!(%error, "cron routines could not be read for reconcile");
+                return;
+            }
+        };
+        for routine in routines.iter().filter(|routine| routine.cron.is_some()) {
+            if let Err(error) = trigger.arm(routine).await {
+                tracing::warn!(%error, routine = %routine.name, "a cron routine's holder was not published");
+            }
+        }
+    }
+
     /// One look, for a caller that wants to see what it does.
     pub async fn once(&self) -> Result<(), Error> {
         self.tick().await
     }
 
     /// One look: what is due, then what is waiting.
+    ///
+    /// Under the `nats` backend the tick still owns timers, interval
+    /// routines and dispatch, and reconciles cron holders; it does not fire
+    /// cron routines itself — their `next_at` is a mirror, and firing from
+    /// it would double every wake the server sends.
     async fn tick(&self) -> Result<(), Error> {
         let now = Utc::now();
         for timer in self.schedule.due_timers(now, BATCH).await? {
@@ -145,7 +399,20 @@ impl Scheduler {
             }
         }
         for routine in self.schedule.due_routines(now, BATCH).await? {
-            self.fire_routine(&routine, now).await;
+            match self.backend {
+                Backend::DbPoll => self.fire_routine(&routine, now).await,
+                Backend::Nats if routine.cron.is_none() => {
+                    self.fire_routine(&routine, now).await
+                }
+                Backend::Nats => {}
+            }
+        }
+        // Reconcile at most once a minute, not per tick: republishing every
+        // holder every second churns the stream, and a snapshot read just
+        // before a disarm would resurrect the holder it was stopping.
+        // Arm-time failures are covered by the next minute's pass.
+        if self.backend == Backend::Nats && self.due_to_reconcile(now) {
+            self.reconcile().await;
         }
         for wake in self.schedule.pending(BATCH).await? {
             self.dispatch(wake).await;
@@ -155,18 +422,7 @@ impl Scheduler {
 
     /// One routine firing: its wake, its run row, and its next time.
     async fn fire_routine(&self, routine: &Routine, now: DateTime<Utc>) {
-        let next = match (&routine.cron, routine.every_ms) {
-            (Some(cron), _) => {
-                tracing::warn!(
-                    routine = %routine.name,
-                    %cron,
-                    "cron routines are not built: this one fires no more"
-                );
-                None
-            }
-            (None, Some(every)) => next_after(routine.next_at.unwrap_or(now), every, now),
-            (None, None) => None,
-        };
+        let next = routine_next(routine, now);
         // A firing that came due while nobody was listening is settled, not made up.
         let due = routine.next_at.unwrap_or(now);
         if !should_fire(due, now) {
@@ -316,6 +572,47 @@ fn should_fire(due: DateTime<Utc>, now: DateTime<Utc>) -> bool {
     now - due <= LATE
 }
 
+/// A routine's next firing after this one, by whichever rule it repeats by.
+///
+/// A cron routine's next time is computed from its expression in its stored
+/// zone (`None` is this machine's, resolved now so a zone change shows at
+/// the next firing), strictly after `now` — the firing being settled is at
+/// or before `now`, so the next one is the first wall-clock time still to
+/// come. An expression that no longer parses, a zone name that no longer
+/// resolves, or a time that never comes settles the routine to `None`
+/// (stopped) with one warning, rather than firing in UTC by mistake.
+fn routine_next(routine: &Routine, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    if let Some(expression) = &routine.cron {
+        return match Cron::parse(expression) {
+            Ok(cron) => match cron.next_after(now, routine.tz.as_deref()) {
+                Some(next) => Some(next),
+                None => {
+                    tracing::warn!(
+                        routine = %routine.name,
+                        %expression,
+                        tz = ?routine.tz,
+                        "this cron routine's time never comes; it fires no more"
+                    );
+                    None
+                }
+            },
+            Err(problem) => {
+                tracing::warn!(
+                    routine = %routine.name,
+                    %expression,
+                    %problem,
+                    "this cron routine no longer parses; it fires no more"
+                );
+                None
+            }
+        };
+    }
+    match routine.every_ms {
+        Some(every) => next_after(routine.next_at.unwrap_or(now), every, now),
+        None => None,
+    }
+}
+
 /// The first firing after `now`, stepping `every_ms` from `at`.
 ///
 /// Stepping from the scheduled time rather than from `now` keeps a routine on its grid when a
@@ -357,6 +654,54 @@ mod tests {
         assert_eq!(
             next_after(at("2026-12-11T11:50:00Z"), 60_000, now),
             Some(at("2026-12-11T12:01:00Z"))
+        );
+    }
+
+    fn routine(cron: Option<&str>, tz: Option<&str>, every_ms: Option<i64>) -> Routine {
+        Routine {
+            id: "routine:test".to_string(),
+            name: "test".to_string(),
+            place: Some("discord:#123".to_string()),
+            note: Some("wake".to_string()),
+            every_ms,
+            next_at: Some(at("2026-12-11T09:00:00Z")),
+            failing: false,
+            cron: cron.map(str::to_string),
+            tz: tz.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn a_cron_routines_next_firing_is_by_its_wall_clock() {
+        let now = at("2026-12-11T09:00:00Z");
+        // Weekdays at nine, in Tokyo: Friday 2026-12-11 09:00Z is already
+        // 18:00 there, so the next firing is Monday 09:00 JST = 00:00Z.
+        assert_eq!(
+            routine_next(&routine(Some("0 9 * * 1-5"), Some("Asia/Tokyo"), None), now),
+            Some(at("2026-12-14T00:00:00Z"))
+        );
+        // The same expression in UTC at 09:00Z sharp: strictly after, so
+        // Monday 09:00Z.
+        assert_eq!(
+            routine_next(&routine(Some("0 9 * * 1-5"), Some("UTC"), None), now),
+            Some(at("2026-12-14T09:00:00Z"))
+        );
+    }
+
+    #[test]
+    fn a_cron_routine_that_never_comes_or_no_longer_parses_stops() {
+        let now = at("2026-12-11T09:00:00Z");
+        assert_eq!(
+            routine_next(&routine(Some("0 0 31 2 *"), Some("UTC"), None), now),
+            None
+        );
+        assert_eq!(
+            routine_next(&routine(Some("not a cron"), Some("UTC"), None), now),
+            None
+        );
+        assert_eq!(
+            routine_next(&routine(Some("0 9 * * *"), Some("Mars/Olympus"), None), now),
+            None
         );
     }
 
