@@ -1,0 +1,8 @@
+# cargo-nextest profile for this workspace. Suite parallelism is capped
+# below the machine's core count (8) while live-service suites still exist:
+# each test process hammers the one SurrealDB/NATS, and schema-sync setup
+# contends. Raise test-threads as suites move to in-memory/mocked I/O.
+# fail-fast off: a gate should name every failing suite, not stop at the first.
+[profile.default]
+test-threads = 4
+fail-fast = false

@@ -97,6 +97,23 @@ url = "nats://127.0.0.1:4222"
 # auto_recall = true
 # extract = "off"                   # or "main", or a [profiles.<name>]
 
+# --- dreaming -----------------------------------------------------------------
+#
+# The sweep that prunes the bot's own bookkeeping by age, hourly by default
+# (TSUKUYOMI_DREAMING_EVERY wins over `every`). A window is a duration such
+# as `7d`, or `off` to keep a kind forever; the environment wins the same way
+# (TSUKUYOMI_DREAMING_TRACES, _ROUTINE_RUNS, _STEP_PAYLOADS). Defaults are
+# pots' windows: traces and routine runs seven days, step payloads thirty.
+# Pruned: finished traces with their spans, routine firings no longer running,
+# and the raw payloads of old steps (the step rows stand). Never pruned: the
+# transcript, memory, or a live vector — see crates/tsukuyomi-store/src/dreaming.rs.
+#
+# [dreaming]
+# traces = "7d"                     # or "off"
+# routine_runs = "7d"               # or "off"
+# step_payloads = "30d"             # or "off"
+# every = "1h"
+
 # --- recall by meaning -------------------------------------------------------------
 #
 # An OpenAI-compatible `/embeddings` model (TEI, llama.cpp, vLLM, Ollama, a hosted one) on one
@@ -121,6 +138,15 @@ url = "nats://127.0.0.1:4222"
 # listen = "127.0.0.1:7420"
 # url = "https://tsukuyomi.example"   # what the card advertises; default http://<listen>
 # env = "TSUKUYOMI_A2A_TOKEN"          # or: file = "/run/secrets/a2a.token"
+#
+# Calling another agent (A2A out): one entry per peer the `a2a` tool may hand a message
+# to. Its card is read from `url`, its token names its place the same way (neither names
+# none, and it is called without one), and `timeout` bounds one request (default 30s).
+#
+# [a2a.peers.kikuri]
+# url = "http://100.95.2.77:8790/"
+# env = "KIKURI_A2A_TOKEN"             # or: file = "/run/secrets/kikuri.token"
+# timeout = "30s"
 
 # --- Discord ------------------------------------------------------------------------
 #

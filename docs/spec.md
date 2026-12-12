@@ -301,11 +301,12 @@ filled as work ends. They are not all immutable rows. Runs, children, timers and
 have mutable lifecycle state. Replacing a fact marks the old memory's `superseded_by`, rather
 than quietly changing its text; embeddings are replaceable index material.
 
-The DDL does not enforce global append-only behaviour, and there is no retention or
-compaction implementation that makes that promise today. In particular, the older loop
-store rewrites a message array and `storage.md` records that compaction has no event of its
-own. An auditable compaction/archive policy is still needed before a production transcript
-can be called append-only without qualification. Large `step.raw_*` payloads may eventually
+The DDL does not enforce global append-only behaviour, and there is no retention
+implementation that makes that promise today. Summary compaction does not change it: it is
+a projection (`summary` rows, 0022) over a transcript that stays whole and in order, so
+nothing is renumbered and every folded span is explained by its row. An auditable
+archive/retention policy is still needed before a production transcript can be called
+append-only without qualification. Large `step.raw_*` payloads may eventually
 be pruned by an explicit retention job; a schema comment is not such a job.
 
 ### The migration and store transition
@@ -444,7 +445,8 @@ an arrival in a conversation under `openai:`, chosen as pots chooses it: for Cha
 the `x-tsukuyomi-conversation` (or `x-pots-conversation`) header, a `conversation` field,
 `prompt_cache_key`, else a hash of `user` and the first user message; for Responses
 `conversation`, `previous_response_id` (durable: `openai_response` rows, 0018), else
-`prompt_cache_key`, else a conversation of its own. Conversations (`/v1/conversations`, and `/v1/sessions` as the same handlers) are durable handles (`openai_conversation`, 0018): create, read, items and delete; a prompt is a Responses turn in that conversation, and `/v1/responses/compact` answers 501 until summary compaction lands. Retain the earlier draft's session API as
+`prompt_cache_key`, else a conversation of its own. Conversations (`/v1/conversations`, and `/v1/sessions` as the same handlers) are durable handles (`openai_conversation`, 0018): create, read, items and delete; a prompt is a Responses turn in that conversation, and `/v1/responses/compact` runs a summary compaction for the named
+conversation, answering the folded span as a `compaction` output item. Retain the earlier draft's session API as
 the target for what is not here: `POST /v1/sessions/<id>/prompt`,
 `GET /v1/sessions/<id>/stream` and `POST /v1/sessions/<id>/tool_result`. A client's
 own tools are refused by name (`client_tools_unsupported`). “Compatible” must not silently mean every OpenAI

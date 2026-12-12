@@ -1,9 +1,9 @@
 # Compaction
 
 How a conversation that outgrows its context window keeps going, what the three available
-mechanisms each cost, and how this repository gets one. Status: **soft compaction is built**
-(`crates/tsukuyomi-core/src/compact.rs`, with `context_window` on a profile); summary and
-provider compaction are not, and the section on what is missing says in what order they come.
+mechanisms each cost, and how this repository gets one. Status: **soft and summary compaction
+are built** (`crates/tsukuyomi-core/src/compact.rs`, with `context_window` on a profile);
+provider compaction is not, and the section on what is missing says what is left.
 `docs/spec.md` ("Append-only is a policy") and `docs/storage.md` ("Not modelled yet") both name
 this as the gap that has to close before the transcript can be called append-only without
 qualification.
@@ -194,6 +194,38 @@ from.
 **does not suggest calling the tool again**: some tools can be re-run and some cannot — a `send`
 would send twice — and this module has no business knowing which is which. The agent has the
 tools and can judge.
+### Summary compaction (built)
+
+When the soft pass still leaves the projected context over the budget's limit, the driver
+asks the configured model — the same `Model` the turn itself uses, never a stand-in — to
+summarize the span before a kept tail, records the summary, and seeds the turn from summary
++ tail. The pieces, all in `compact.rs` beside `soft`:
+
+* **`plan`**: the cut walks back from the newest message over a kept tail of about
+  `keep_recent_tokens` (20,000 by default, Pi's number). A cut never lands on a message
+  holding a tool result. The span starts at the previous summary's `through`, so a second
+  summary re-summarizes what survived the first instead of dropping it between runs.
+* **`serialize`**: the span as labelled lines (`[User]:`, `[Assistant]:`,
+  `[Assistant tool calls]: name args`, `[Tool result name]: body cut to 2,000 characters
+  with the cut stated`), reasoning dropped. Lines are dropped oldest-first until the
+  request fits the window, and the request says so — pots' fitted-transcript rule.
+* **The shape** (`SUMMARY_SHAPE`): Goal, Constraints & Preferences, Progress, Key
+  Decisions with reasons, Next Steps, Critical Context — a handoff, not a synopsis.
+* **`projected`**: summary message + kept tail. The transcript is never rewritten;
+  `Driver::drive` appends the finished turn to the whole history as before.
+* **The record** (`0022_summary.surql`): one `summary` row per compaction — conversation,
+  `from_seq`/`through_seq`, text, tokens before/after. `TypedRunStore` loads the newest
+  row with the transcript and records a new one in a guarded transaction (latest row
+  unchanged, entries still there, no run in flight); the file store keeps it in the
+  conversation file. A summary call that fails or answers empty leaves the old context
+  standing: the turn runs on it, and `Outcome::summary_error` says why.
+* **The manual trigger**: `Driver::compact`, reached from `POST /v1/responses/compact`
+  through the hub (`Hub::compact` → the agent → the driver). It refuses while a turn is
+  in flight, folds nothing when everything fits in the kept tail, and answers a
+  Responses-shaped body whose output carries the `compaction` item. Resumed runs are
+  never compacted, exactly as with soft: the history a run started with stands until
+  the next turn.
+
 * **A failed result is never trimmed.** It is short, and it is usually the reason the model
 changed course.
 * **A result shorter than its own marker is left alone**, because replacing it would cost bytes
@@ -223,7 +255,8 @@ a detail of the first pass: the estimate is what decides, and it can be wrong in
 
 ## What is not built, and why
 
-* **Summary compaction.** The next stage. It needs the threshold above, not another one.
+* **A mid-run summary.** Between turns only (see the rig limit below); Pi's
+  after-tools check needs a loop this driver does not own.
 * **Overflow recovery.** Pi retries once after a provider says "prompt too long". Worth having
 even with a good estimate, because the estimate and the provider's count disagree at the edges.
 * **Provider-native compaction.** Anthropic's `compact_20260112` and `clear_tool_uses` would do
@@ -271,9 +304,8 @@ the rule, not because they are built.
 
 ## The decisions this still needs
 
-1. **Where the summary is recorded** before the `entry` table is written: nowhere (projection
-only, and the summary is re-derived each start), or a new row now. Re-deriving is cheaper and
-honest; a row is what `docs/storage.md` asks for, but it presupposes `entry`.
+1. **Where the summary is recorded** — settled by the summary pass: a `summary` row (0022).
+The `entry` table is written by the typed store today, so the row presupposed nothing.
 2. **Whether provider-native compaction is worth having at all** here, given it is
 Anthropic-only and costs a cache-prefix miss.
 

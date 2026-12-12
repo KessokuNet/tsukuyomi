@@ -62,3 +62,14 @@
    which one it was.
 7. Never commit tokens, keys or a database credential. The configuration names
    where a secret is (`env` or `file`), never what it is.
+8. No obvious tests. Test only critical behavior — a rule whose breakage would
+   silently corrupt state, lose a message, or misfire a routine. Do not write a
+   test per component or branch for coverage, and do not write live suites that
+   wait on real timers, sleeps, or external services; timing tests are ignored
+   by default. A test that restates the code it reads is churn: delete it. The
+   one exception is a regression test for an actual bug — name the bug it pins.
+
+
+## Workflow (Delta)
+
+In Delta, work by spawning a subagent with a forked worktree from the current one: implement the change there and merge it back to the parent thread. Merging is cheap — converge and reconcile at the merge, and let that convergence step be the gate. A gate running on the parent tree should not block feature work in a fork.

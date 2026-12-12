@@ -517,8 +517,10 @@ Schemaful is a bet that the code's shapes are worth enforcing. What it costs, ho
   was called. "What existed" versus "what was called" is not answerable yet.
 * **Prompts as records.** The preamble is inside `step.raw_request`, not a versioned
   `prompt` row.
-* **Compaction.** A summarised conversation currently looks like entries disappearing and
-  `seq` renumbering; there is no `compaction` row saying it happened.
+* **Compaction rows.** Summarised spans are recorded (`summary`, 0022: the span, the text,
+  tokens before/after); the entries stay, whole and in order, and only the projection the
+  next turn reads changes. What is still not modelled is retention/archive: payloads
+  expiring by policy, rather than being folded out of context.
 * **Outbound delivery.** Nothing records an answer on its way out. A queue cannot stand in for
   it either: a platform send is a side effect that has to be retried, deduped and reconciled
   after a crash, which wants a row (`send_id`, state, attempts, platform reference, the error)

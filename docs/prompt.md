@@ -103,6 +103,7 @@ never point at a mechanism the bot does not have.
 | `platform` | the namespace of the conversation's context id: `discord`, `a2a`, … |
 | `here` | the conversation's context id, which is also its address: `discord:#123`. Without it the bot cannot tell that a `send` to this channel and its answer land in the same place, and says the same thing twice |
 | `skills` | the `<available_skills>` catalog for this platform, found again for every turn |
+| `rules` | the standing-rules block composed from the store's `rule` rows (0026) for this turn, last in the preamble; absent when there are none or the store did not answer |
 
 The built-in template (`prompt.md.tera`), about 100 words before the skill list:
 
@@ -153,6 +154,25 @@ goes last in the prompt, where a change invalidates the least of the cache.
 **A run keeps its prompt.** The prompt is built for every turn but used only
 when a new run starts; a run resumed from its checkpoint keeps the one it was
 saved with.
+
+**Standing rules are data, not prompt text.** The built-in template above is
+all the code says; behavior the bot must always follow lives in `rule` rows
+(0026, one rule per row), amended with `memory_sql` and read again for every
+turn, so an amendment is the next turn's with no redeploy. The composed block
+sits last in the preamble, after the skills: still inside the cached prefix,
+and as late in it as a standing instruction can sit, so an amended rule
+invalidates only the block itself. For a given set of rows the bytes are fixed
+(oldest first, trimmed, nothing that moves), so the prefix is byte-stable
+until the rows change. A bot folder's own template may place `{{ rules }}`
+where it likes; one that never mentions it still gets the block appended, so a
+rule cannot be templated away.
+
+The prompt design assumes a window of at least 32k tokens. Below that floor
+the block is capped at a quarter of the conversation's allowance and the
+oldest rules are dropped first (the block says how many went); the newest rule
+is kept whole even alone over the cap. With no window known, nothing is
+truncated. A store that cannot answer within 2.5s costs the turn its rules,
+not its answer.
 
 **Memory**, when the bot has its tools (`with_memory`; the bot always does, since
 it always has its database): recall before you guess, keep facts with
