@@ -1,0 +1,144 @@
+//! Declined arrivals held as rows, against the live store: held by one
+//! handle, read back by another (the restart), released by the turn that
+//! consumed them. Prints `arrival: SKIPPED` without `SURREALDB_AUTH`; a
+//! skip is not a pass.
+
+use tsukuyomi::schema;
+use tsukuyomi_store::typed;
+use tsukuyomi_store::{Held, Memories, SurrealConfig, SurrealRunStore};
+
+const NAMESPACE: &str = "tsukuyomi_typetest";
+const CTX: &str = "discord:#arrival";
+
+fn address() -> Option<SurrealConfig> {
+    tsukuyomi::env::load().expect("the .env, when there is one, is readable");
+    let secret = std::env::var("SURREALDB_AUTH")
+        .or_else(|_| std::env::var("SURREAL_AUTH"))
+        .ok()?;
+    let mut config = tsukuyomi::config::Config::load()
+        .expect("the configuration file, when there is one")
+        .store()
+        .expect("a store configuration");
+    config.namespace = NAMESPACE.to_string();
+    config.auth = tsukuyomi_store::Auth::from_secret(&secret);
+    Some(config)
+}
+
+async fn live(database: &str) -> Option<Memories> {
+    let Some(mut config) = address() else {
+        println!("arrival: SKIPPED — no SURREALDB_AUTH/SURREAL_AUTH in the environment");
+        return None;
+    };
+    config.database = database.to_string();
+    println!("arrival: {} on {NAMESPACE}/{database}", config.url);
+    let db = typed::connect(&config).await.expect("a connection");
+    db.query(format!("REMOVE DATABASE IF EXISTS {database};"))
+        .await
+        .and_then(|response| response.check())
+        .expect("removing the scratch database");
+    schema::bootstrap(&db, database).await.expect("a database");
+    schema::sync(&db).await.expect("applying the schema");
+    Some(Memories::new(
+        SurrealRunStore::new(config),
+        std::time::Duration::from_secs(10),
+    ))
+}
+
+#[tokio::test]
+async fn a_declined_arrival_survives_a_new_handle_and_releases() {
+    let Some(before) = live("arrival_hold").await else {
+        return;
+    };
+    let held = vec![
+        Held::new(
+            Some("message-1".to_string()),
+            Some("discord:@42".to_string()),
+            "is the deploy done?".to_string(),
+            false,
+        ),
+        Held::new(None, None, "no platform id here".to_string(), false),
+    ];
+    before
+        .hold_arrivals(CTX, &held, 50)
+        .await
+        .expect("held");
+    // A redelivery upserts the durable pair, never duplicates it.
+    before
+        .hold_arrivals(CTX, &held[..1], 50)
+        .await
+        .expect("re-held");
+
+    // A fresh handle is a restarted process: it finds both, oldest first.
+    let restart = live_handle(&before).await;
+    let rows = restart
+        .held_arrivals(CTX)
+        .await
+        .expect("held arrivals read back");
+    assert_eq!(rows.len(), 2, "two rows, no duplicate: {rows:?}");
+    // Both rows were held in one statement at one instant, so their order
+    // tie-breaks on id; what matters is both are found, correctly dressed.
+    let named = rows
+        .iter()
+        .find(|row| row.text == "is the deploy done?")
+        .expect("the named arrival");
+    assert_eq!(named.message_id.as_deref(), Some("message-1"));
+    assert_eq!(named.person.as_deref(), Some("discord:@42"));
+    assert!(rows.iter().any(|row| row.text == "no platform id here"));
+
+    // The turn that read them releases them; nothing stands.
+    let keys: Vec<serde_json::Value> = rows
+        .iter()
+        .filter_map(|row| row.key.clone())
+        .collect();
+    assert_eq!(keys.len(), 2, "every row names its key: {rows:?}");
+    restart.release_arrivals(&keys).await.expect("released");
+    assert!(
+        restart.held_arrivals(CTX).await.expect("read").is_empty(),
+        "released rows are gone"
+    );
+}
+
+/// The cap prunes oldest first, across statements: hold three with keep=2,
+/// the earliest is gone and the newest two stand.
+#[tokio::test]
+async fn holding_past_the_cap_prunes_the_oldest() {
+    let Some(store) = live("arrival_prune").await else {
+        return;
+    };
+    let one = |id: &str, text: &str| {
+        Held::new(
+            Some(id.to_string()),
+            None,
+            text.to_string(),
+            false,
+        )
+    };
+    store
+        .hold_arrivals(CTX, &[one("m1", "first")], 2)
+        .await
+        .expect("held");
+    // A beat so the next hold's `at` is strictly later — the prune orders
+    // by `at` first, id only as the tie-break.
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    store
+        .hold_arrivals(CTX, &[one("m2", "second"), one("m3", "third")], 2)
+        .await
+        .expect("held past the cap");
+    let rows = store.held_arrivals(CTX).await.expect("read back");
+    let texts: Vec<&str> = rows.iter().map(|row| row.text.as_str()).collect();
+    assert_eq!(texts.len(), 2, "the cap holds: {texts:?}");
+    assert!(texts.contains(&"second") && texts.contains(&"third"), "{texts:?}");
+    assert!(!texts.contains(&"first"), "the oldest was pruned: {texts:?}");
+}
+
+/// The same store behind a new handle: same config, new connection-less
+/// wrapper — the restart the hold exists for.
+async fn live_handle(before: &Memories) -> Memories {
+    let _ = before;
+    let mut config = address().expect("the store");
+    config.database = "arrival_hold".to_string();
+    Memories::new(
+        SurrealRunStore::new(config),
+        std::time::Duration::from_secs(10),
+    )
+}

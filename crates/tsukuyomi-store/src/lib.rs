@@ -39,6 +39,7 @@ pub mod runs;
 pub mod transaction;
 pub mod transcript;
 pub mod typed;
+pub mod arrival;
 pub mod verdict;
 
 use std::fmt;
@@ -50,6 +51,7 @@ use tsukuyomi_core::{Checkpoint, Error, Result, RunStore, Stored, TurnState};
 
 pub use embedding::{DIMENSIONS, Pending};
 pub use memory::{Hit, Kept, Memories};
+pub use arrival::Held;
 pub use pots::Kept as KeptEdges;
 pub use schedule::Schedule;
 pub use sweep::Sweep;
