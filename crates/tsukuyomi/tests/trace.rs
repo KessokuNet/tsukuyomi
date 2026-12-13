@@ -22,7 +22,8 @@ use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
 use futures::StreamExt;
 use serde_json::{Value, json};
-use tsukuyomi::platforms::trace::{TraceSource, router_with};
+use tsukuyomi::platforms::trace::{TraceSource, router_with_watchers};
+use tsukuyomi::tracing::TraceWatchers;
 use tsukuyomi_store::model::SpanStatus;
 use tsukuyomi_store::{TracedEpisode, TracedSpan};
 
@@ -52,25 +53,27 @@ impl TraceSource for Fake {
 }
 
 fn episode(name: &str, status: SpanStatus, at: DateTime<Utc>) -> TracedEpisode {
-    let span = |suffix: &str, span_name: &str, parent: Option<&str>, end: Option<DateTime<Utc>>| TracedSpan {
-        id: format!("span:span{suffix}"),
-        span_id: format!("aaaaaaaaaaaaaaaa{suffix}"),
-        trace_id: "trace0123456789abcdef0123456789ab".to_string(),
-        trace: "trace:tr1".to_string(),
-        parent: parent.map(|p| format!("span:{p}")),
-        name: span_name.to_string(),
-        status,
-        error: None,
-        attributes: if span_name == "model.call" {
-            serde_json::Map::from_iter([(
-                "model.reply".to_string(),
-                serde_json::json!("hello trace"),
-            )])
-        } else {
-            serde_json::Map::new()
-        },
-        start_at: at,
-        end_at: end,
+    let span = |suffix: &str, span_name: &str, parent: Option<&str>, end: Option<DateTime<Utc>>| {
+        TracedSpan {
+            id: format!("span:span{suffix}"),
+            span_id: format!("aaaaaaaaaaaaaaaa{suffix}"),
+            trace_id: "trace0123456789abcdef0123456789ab".to_string(),
+            trace: "trace:tr1".to_string(),
+            parent: parent.map(|p| format!("span:{p}")),
+            name: span_name.to_string(),
+            status,
+            error: None,
+            attributes: if span_name == "model.call" {
+                serde_json::Map::from_iter([(
+                    "model.reply".to_string(),
+                    serde_json::json!("hello trace"),
+                )])
+            } else {
+                serde_json::Map::new()
+            },
+            start_at: at,
+            end_at: end,
+        }
     };
     TracedEpisode {
         id: "trace:tr1".to_string(),
@@ -96,17 +99,33 @@ fn episode(name: &str, status: SpanStatus, at: DateTime<Utc>) -> TracedEpisode {
 struct Served {
     base: String,
     source: Arc<Fake>,
+    /// The live watchers, when this server was wired with them.
+    watchers: Option<Arc<TraceWatchers>>,
     _scratch: tempfile::TempDir,
 }
 
 async fn serve(token: Option<&str>) -> Served {
+    serve_inner(token, None).await
+}
+
+/// A server whose `/trace` tail is the live push (watchers), not polling.
+async fn serve_live() -> Served {
+    serve_inner(None, Some(Arc::new(TraceWatchers::new()))).await
+}
+
+async fn serve_inner(token: Option<&str>, watchers: Option<Arc<TraceWatchers>>) -> Served {
     let scratch = tempfile::tempdir().expect("a scratch directory");
     let source = Arc::new(Fake::default());
     let socket = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("a loopback port");
     let base = format!("http://{}", socket.local_addr().expect("its address"));
-    let mut routes = router_with(source.clone(), Duration::from_secs(15), Duration::from_millis(50));
+    let mut routes = router_with_watchers(
+        source.clone(),
+        watchers.clone(),
+        Duration::from_secs(15),
+        Duration::from_millis(50),
+    );
     if let Some(token) = token {
         async fn bearer(
             state: axum::extract::State<Arc<str>>,
@@ -134,6 +153,7 @@ async fn serve(token: Option<&str>) -> Served {
     Served {
         base,
         source,
+        watchers,
         _scratch: scratch,
     }
 }
@@ -208,7 +228,10 @@ async fn a_replay_streams_episodes_in_openai_shape() {
     let response = get(&served, "/trace", None).await;
     assert_eq!(response.status(), 200);
     assert_eq!(
-        response.headers().get("content-type").and_then(|v| v.to_str().ok()),
+        response
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
         Some("text/event-stream")
     );
     let got = frames(response, 6).await;
@@ -333,7 +356,10 @@ async fn the_cbor_sequence_renders_the_same_events_as_sse() {
     let response = get(&served, "/trace?format=cbor-seq", None).await;
     assert_eq!(response.status(), 200);
     assert_eq!(
-        response.headers().get("content-type").and_then(|v| v.to_str().ok()),
+        response
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
         Some("application/cbor-seq")
     );
     let got = cbor_items(response, 6).await;
@@ -374,4 +400,287 @@ async fn without_the_token_there_is_no_trace() {
     assert_eq!(refused.status(), 401);
     let allowed = get(&served, "/trace", Some("sekrit")).await;
     assert_eq!(allowed.status(), 200);
+}
+/// One verbose episode as the writer now produces them: an intake with
+/// arrival/judge/batch spans carrying attributes.
+fn verbose_episode(at: DateTime<Utc>) -> TracedEpisode {
+    let span = |suffix: &str, span_name: &str, parent: Option<&str>, attrs: Vec<(&str, &str)>| {
+        let mut attributes = serde_json::Map::new();
+        for (key, value) in attrs {
+            attributes.insert(
+                key.to_string(),
+                serde_json::Value::String(value.to_string()),
+            );
+        }
+        TracedSpan {
+            id: format!("span:span{suffix}"),
+            span_id: format!("bbbbbbbbbbbbbbbb{suffix}"),
+            trace_id: "tracefedcba9876543210fedcba98765432".to_string(),
+            trace: "trace:tr2".to_string(),
+            parent: parent.map(|p| format!("span:{p}")),
+            name: span_name.to_string(),
+            status: SpanStatus::Ok,
+            error: None,
+            attributes,
+            start_at: at,
+            end_at: Some(at + TimeDelta::milliseconds(5)),
+        }
+    };
+    TracedEpisode {
+        id: "trace:tr2".to_string(),
+        trace_id: "tracefedcba9876543210fedcba98765432".to_string(),
+        name: "intake".to_string(),
+        conversation: Some("discord:#trace".to_string()),
+        status: SpanStatus::Ok,
+        attributes: serde_json::Map::new(),
+        started_at: at,
+        ended_at: Some(at + TimeDelta::milliseconds(40)),
+        spans: vec![
+            span("", "intake", None, vec![]),
+            span(
+                "2",
+                "arrival",
+                Some(""),
+                vec![
+                    ("arrival.message_id", "1844"),
+                    ("arrival.person", "discord:@2545"),
+                    ("arrival.text", "did anyone see the deploy channel?"),
+                    ("arrival.outcome", "accepted"),
+                ],
+            ),
+            span(
+                "3",
+                "judge",
+                Some(""),
+                vec![
+                    ("judge.decision", "declined"),
+                    ("judge.related_milli", "120"),
+                ],
+            ),
+            span("4", "batch", Some(""), vec![("batch.events", "3")]),
+        ],
+    }
+}
+
+#[tokio::test]
+async fn verbose_span_kinds_render_their_attributes_whole() {
+    let served = serve(None).await;
+    let at = Utc::now() - TimeDelta::minutes(5);
+    served
+        .source
+        .episodes
+        .lock()
+        .unwrap()
+        .push(verbose_episode(at));
+    let response = get(&served, "/trace", None).await;
+    assert_eq!(response.status(), 200);
+    // trace.created + 4 span pairs + trace.finished.
+    let got = frames(response, 10).await;
+    assert_eq!(got.len(), 10, "{got:?}");
+    let names: Vec<Value> = got
+        .iter()
+        .filter(|f| f.event == "span.started")
+        .map(|f| f.data["span"]["name"].clone())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            json!("intake"),
+            json!("arrival"),
+            json!("judge"),
+            json!("batch")
+        ]
+    );
+    // Attributes ride the finished frame whole, as stored.
+    let arrival = got
+        .iter()
+        .find(|f| f.event == "span.finished" && f.data["span"]["name"] == json!("arrival"));
+    let arrival = arrival.expect("the arrival span finished");
+    assert_eq!(
+        arrival.data["span"]["attributes"]["arrival.text"],
+        json!("did anyone see the deploy channel?")
+    );
+    assert_eq!(
+        arrival.data["span"]["attributes"]["arrival.outcome"],
+        json!("accepted")
+    );
+    let judge = got
+        .iter()
+        .find(|f| f.event == "span.finished" && f.data["span"]["name"] == json!("judge"));
+    let judge = judge.expect("the judge span finished");
+    assert_eq!(
+        judge.data["span"]["attributes"]["judge.decision"],
+        json!("declined")
+    );
+}
+
+#[tokio::test]
+async fn the_live_tail_pushes_frames_and_never_repeats_the_replay() {
+    let served = serve_live().await;
+    let watchers = served.watchers.clone().expect("live server has watchers");
+    let at = Utc::now() - TimeDelta::minutes(5);
+    served
+        .source
+        .episodes
+        .lock()
+        .unwrap()
+        .push(episode("turn", SpanStatus::Ok, at));
+    let response = get(&served, "/trace", None).await;
+    assert_eq!(response.status(), 200);
+    // Registration happened before the replay (in the handler), so these
+    // pushes are buffered behind it, deterministically.
+    // A duplicate of the replayed episode's trace.created: dropped.
+    watchers.fanout(
+        "trace.created",
+        json!({
+            "trace_id": "trace0123456789abcdef0123456789ab",
+            "trace": {"id": "trace:tr1", "name": "turn"},
+        }),
+    );
+    // A new episode's frames, pushed live, deltas included.
+    watchers.fanout(
+        "trace.created",
+        json!({
+            "trace_id": "tracenew00000000000000000000000001",
+            "trace": {"id": "trace:new", "name": "intake"},
+        }),
+    );
+    watchers.fanout(
+        "model.delta",
+        json!({
+            "trace_id": "tracenew00000000000000000000000001",
+            "span_id": "cccccccccccccccc",
+            "delta": {"kind": "text", "text": "hello "},
+        }),
+    );
+    watchers.fanout(
+        "trace.finished",
+        json!({
+            "trace_id": "tracenew00000000000000000000000001",
+            "trace": {"id": "trace:new", "name": "intake"},
+        }),
+    );
+    // 6 replay frames + created + delta + finished; the duplicate is not among them.
+    let got = frames(response, 9).await;
+    assert_eq!(got.len(), 9, "{got:?}");
+    assert_eq!(got[6].event, "trace.created");
+    assert_eq!(
+        got[6].data["trace_id"],
+        json!("tracenew00000000000000000000000001")
+    );
+    assert_eq!(got[7].event, "model.delta");
+    assert_eq!(got[7].data["delta"]["text"], json!("hello "));
+    assert_eq!(got[8].event, "trace.finished");
+    for (i, frame) in got.iter().enumerate() {
+        assert_eq!(frame.data["sequence_number"], json!(i), "sequenced");
+    }
+}
+
+/// The layer itself, scoped (no global install): spans and events
+/// emitted under the trace target persist and fan out, deltas live
+/// only, in writer order. The store is in-memory SurrealDB with the
+/// real schema applied — no live service.
+// The embedded engine's schema sync recurses deeper than a test thread's
+// default stack; run the body on a thread with room for it (as in
+// `tests/artifacts.rs`).
+#[test]
+fn the_layer_persists_and_pushes_what_macros_emit() {
+    std::thread::Builder::new()
+        .stack_size(64 << 20)
+        .spawn(|| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("a runtime");
+            runtime.block_on(the_layer_persists_and_pushes_what_macros_emit_async());
+        })
+        .expect("spawn the test thread")
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+}
+
+async fn the_layer_persists_and_pushes_what_macros_emit_async() {
+    // Writer failures log at warn under `tsukuyomi::layer`; outside the
+    // scoped subscriber below that needs a global default to land on.
+    let _ = tracing_subscriber::fmt::try_init();
+    let db = surrealdb::engine::any::connect("memory")
+        .await
+        .expect("an in-memory store");
+    db.use_ns("tsukuyomi")
+        .await
+        .expect("a namespace to make the database in");
+    db.use_db("trace_layer").await.expect("the trace database");
+    tsukuyomi::schema::bootstrap(&db, "trace_layer")
+        .await
+        .expect("the namespace/database are made");
+    // Embedded engine: memory bucket backend (see sync_memory_bucket).
+    tsukuyomi::schema::sync_memory_bucket(&db)
+        .await
+        .expect("the schema is applied");
+    let traces = tsukuyomi_store::Traces::new(db);
+    let watchers = Arc::new(TraceWatchers::new());
+    let (_id, mut rx) = watchers.register();
+    let layer = tsukuyomi::tracing::TraceLayer::new(traces, watchers.clone());
+    let subscriber = {
+        use tracing_subscriber::prelude::*;
+        tracing_subscriber::registry().with(layer)
+    };
+    // Synchronous emission inside the scoped subscriber: spans are
+    // created, entered and dropped within the closure, which is the
+    // scope `with_default` actually covers.
+    tracing::subscriber::with_default(subscriber, || {
+        let span = tracing::debug_span!(
+            target: "tsukuyomi::trace",
+            "turn",
+            trace.episode = true,
+            trace.conversation = "discord:#layer"
+        );
+        span.in_scope(|| {
+            tracing::event!(name: "model.delta", target: "tsukuyomi::trace", tracing::Level::DEBUG, trace.live_only = true, delta.kind = "reasoning", delta.text = "thinking");
+            tracing::event!(name: "turn.settled", target: "tsukuyomi::trace", tracing::Level::DEBUG, turn.outcome = "done", turn.answer = "hi", error = "");
+        });
+        span.record("turn.outcome", "done");
+        drop(span);
+    });
+    let mut got = Vec::new();
+    let collect = async {
+        while got.len() < 7 {
+            let frame = rx.recv().await.expect("the layer pushes frames");
+            got.push(frame);
+        }
+    };
+    // On timeout, fall through with whatever arrived: the kinds
+    // assertion below names the stall point instead of a bare Elapsed.
+    let _ = tokio::time::timeout(Duration::from_secs(20), collect).await;
+    let kinds: Vec<&str> = got.iter().map(|f| f.kind.as_str()).collect();
+    // The delta fans out synchronously from the event callback, ahead
+    // of the writer-persisted frames behind it — it is self-identifying
+    // (span/episode names ride it) precisely so a fold needs no lookup
+    // and no ordering against its span's start. Everything else is
+    // writer order: created, root started, settled span, root closed,
+    // trace finished.
+    assert_eq!(
+        kinds,
+        [
+            "model.delta",
+            "trace.created",
+            "span.started",
+            "span.started",
+            "span.finished",
+            "span.finished",
+            "trace.finished"
+        ],
+        "{got:?}"
+    );
+    assert_eq!(got[0].body["delta"]["text"], json!("thinking"));
+    assert_eq!(got[0].body["span_name"], json!("turn"));
+    assert_eq!(got[0].body["episode_name"], json!("turn"));
+    // The settled event became a span under the turn, its answer whole.
+    assert_eq!(got[2].body["span"]["name"], json!("turn"));
+    assert_eq!(got[3].body["span"]["name"], json!("turn.settled"));
+    assert_eq!(
+        got[4].body["span"]["attributes"]["turn.answer"],
+        json!("hi")
+    );
+    watchers.unregister(_id);
 }

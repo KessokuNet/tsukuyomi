@@ -128,14 +128,18 @@ mod arc_str {
 
     use serde::Deserialize as _;
 
-    pub fn serialize<S: serde::Serializer>(value: &Arc<str>, serializer: S) -> Result<S::Ok, S::Error> {
+    pub fn serialize<S: serde::Serializer>(
+        value: &Arc<str>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(value)
     }
 
-    pub fn deserialize<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Arc<str>, D::Error> {
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Arc<str>, D::Error> {
         String::deserialize(deserializer).map(Arc::from)
     }
-
 }
 
 /// Who a message is between: the A2A `role`, mirrored with owned types so the
@@ -216,11 +220,7 @@ impl Part {
     }
 
     /// A piece that is a file held inline, named and typed as the producer knows it.
-    pub fn file_bytes(
-        name: Option<String>,
-        mime_type: Option<String>,
-        bytes: Vec<u8>,
-    ) -> Self {
+    pub fn file_bytes(name: Option<String>, mime_type: Option<String>, bytes: Vec<u8>) -> Self {
         Self {
             content: PartContent::File(FilePart {
                 name,
@@ -335,7 +335,10 @@ impl Message {
     /// component, or anything on a wire that is talking to the bot. A message
     /// it only overheard is not, and waits on the judge.
     pub fn addressed(&self) -> bool {
-        self.metadata.get(ADDRESSED_METADATA_KEY).and_then(serde_json::Value::as_bool) != Some(false)
+        self.metadata
+            .get(ADDRESSED_METADATA_KEY)
+            .and_then(serde_json::Value::as_bool)
+            != Some(false)
     }
 
     /// What the turn is told, verbatim: the parts in order, one per line —
@@ -615,10 +618,7 @@ pub trait Inbox: Send + Sync + 'static {
 
     /// [`Hub::compact`]. The default refuses, for the doors that only ever
     /// carry arrivals and have no agent behind them worth asking.
-    async fn compact(
-        &self,
-        context: ContextId,
-    ) -> Result<tsukuyomi_core::Compacted, CompactError> {
+    async fn compact(&self, context: ContextId) -> Result<tsukuyomi_core::Compacted, CompactError> {
         let _ = context;
         Err(CompactError::Failed(
             "this door cannot compact conversations".to_string(),
@@ -655,10 +655,7 @@ impl<T: Turns> Inbox for Hub<T> {
         Hub::follow(self, context, message_id).await
     }
 
-    async fn compact(
-        &self,
-        context: ContextId,
-    ) -> Result<tsukuyomi_core::Compacted, CompactError> {
+    async fn compact(&self, context: ContextId) -> Result<tsukuyomi_core::Compacted, CompactError> {
         Hub::compact(self, &context).await
     }
 
@@ -784,9 +781,12 @@ impl<T: Turns> Hub<T> {
         };
         if let Some(steer) = steer {
             steer.cancel();
+            tracing::event!(name: "cancel", target: crate::tracing::TRACE_TARGET, tracing::Level::DEBUG, trace.episode_name = "intake", trace.conversation = context.as_str(), cancel.flagged_running = true, cancel.cleared_waiting = false);
             return true;
         }
-        self.turns.cancel(context).await
+        let cleared = self.turns.cancel(context).await;
+        tracing::event!(name: "cancel", target: crate::tracing::TRACE_TARGET, tracing::Level::DEBUG, trace.episode_name = "intake", trace.conversation = context.as_str(), cancel.flagged_running = false, cancel.cleared_waiting = cleared);
+        cleared
     }
 
     /// How many contexts have a task now.
@@ -1145,6 +1145,40 @@ impl Steer {
 /// place's own surface posts from the reply. A post that cannot be made
 /// is the poster's to log and drop; this drain only ever awaits it off
 /// the turn's path.
+/// One arrival as an `arrival` span under its batch's intake span:
+/// who and what it was (its text whole, like every content attribute),
+/// whether it was addressed to the bot or overheard, and how the
+/// batch took it. The caller drops the span at once — it is a
+/// finished occurrence, recorded whole before the drop.
+fn arrival_span(
+    parent: &tracing::Span,
+    message: &Message,
+    via: &str,
+    outcome: &str,
+) -> tracing::Span {
+    let span =
+        tracing::debug_span!(target: crate::tracing::TRACE_TARGET, parent: parent, "arrival");
+    if let Some(id) = &message.message_id {
+        span.record("arrival.message_id", id.as_str());
+    }
+    if let Some(person) = message.person() {
+        span.record("arrival.person", person);
+    }
+    span.record(
+        "arrival.role",
+        match message.role {
+            Role::User => "user",
+            Role::Agent => "agent",
+        },
+    );
+    span.record("arrival.addressed", message.addressed());
+    span.record("arrival.parts", message.parts.len() as i64);
+    span.record("arrival.via", via);
+    span.record("arrival.outcome", outcome);
+    span.record("arrival.text", &message.text());
+    span
+}
+
 async fn drain_progress(
     mut fragments: mpsc::UnboundedReceiver<Fragment>,
     poster: Arc<dyn ProgressPoster>,
@@ -1191,6 +1225,18 @@ async fn serve<T: Turns>(
         while let Ok(next) = queue.try_recv() {
             batch.push(next);
         }
+        // The batch's intake episode opens before the debounce wait, so
+        // the wait is inside it: arrivals, the batch span (immediate or
+        // debounced, and how long it waited), then steer and settle.
+        let debounced = debounce.is_some() && !batch.iter().any(|p| p.message.addressed());
+        let intake_started = tokio::time::Instant::now();
+        let intake_span = tracing::debug_span!(
+            target: crate::tracing::TRACE_TARGET,
+            "intake",
+            trace.episode = true,
+            trace.conversation = context.as_str(),
+            intake.pending = batch.len() as i64
+        );
         if let Some(debounce) = debounce {
             let started = tokio::time::Instant::now();
             let latest = started + debounce.most;
@@ -1204,6 +1250,7 @@ async fn serve<T: Turns>(
             }
         }
 
+        let pending_count = batch.len();
         let mut arrivals = Vec::with_capacity(batch.len());
         let mut waiters = Vec::new();
         let mut watchers = Watchers::none();
@@ -1214,6 +1261,14 @@ async fn serve<T: Turns>(
             watcher,
         } in batch
         {
+            // The arrival as received, before dedupe takes it: the same
+            // checks the branches below make, named as the span's outcome.
+            let outcome = match message.message_id.as_deref() {
+                Some(id) if answered.iter().any(|(seen, _)| seen == id) => "already_answered",
+                Some(id) if ids.iter().any(|seen| seen == id) => "duplicate",
+                _ => "accepted",
+            };
+            drop(arrival_span(&intake_span, &message, "queue", outcome));
             if let Some(id) = message.message_id.as_deref() {
                 // Already answered: the same answer again, and no turn — so nothing to watch,
                 // and the watcher's stream ends empty when it is dropped here.
@@ -1258,7 +1313,29 @@ async fn serve<T: Turns>(
                 }
             }
         }
+        {
+            let batch_span = tracing::debug_span!(target: crate::tracing::TRACE_TARGET, parent: &intake_span, "batch");
+            batch_span.record("batch.events", arrivals.len() as i64);
+            batch_span.record("batch.pending", pending_count as i64);
+            batch_span.record(
+                "batch.addressed",
+                arrivals.iter().filter(|a| a.addressed()).count() as i64,
+            );
+            batch_span.record("batch.waiters", waiters.len() as i64);
+            if debounced {
+                batch_span.record("batch.mode", "debounce");
+                batch_span.record(
+                    "batch.debounce_ms",
+                    intake_started.elapsed().as_millis() as i64,
+                );
+            } else {
+                batch_span.record("batch.mode", "immediate");
+            }
+            drop(batch_span);
+        }
         if arrivals.is_empty() {
+            intake_span.record("intake.outcome", "no_turn");
+            drop(intake_span);
             if open {
                 continue;
             }
@@ -1319,6 +1396,26 @@ async fn serve<T: Turns>(
         drop(watchers);
         let (taken, left) = steer.into_parts();
         carried = left;
+        // What arrived while the turn ran and joined it: its arrivals
+        // (recorded now, as the turn took them) and the one steer span
+        // naming the injection.
+        if !taken.is_empty() {
+            for pending in &taken {
+                drop(arrival_span(
+                    &intake_span,
+                    &pending.message,
+                    "steer",
+                    "accepted",
+                ));
+            }
+            let steer_span = tracing::debug_span!(target: crate::tracing::TRACE_TARGET, parent: &intake_span, "steer");
+            steer_span.record("steer.events", taken.len() as i64);
+            steer_span.record(
+                "steer.addressed",
+                taken.iter().filter(|p| p.message.addressed()).count() as i64,
+            );
+            drop(steer_span);
+        }
         for Pending { message, reply, .. } in taken {
             if let Some(id) = &message.message_id {
                 let mut waiting = followers
@@ -1384,6 +1481,18 @@ async fn serve<T: Turns>(
                     let _ = slot.send(reply.clone());
                 }
             }
+        }
+        {
+            let outcome = match &reply {
+                Ok(_) => "answered",
+                Err(_) => "failed",
+            };
+            intake_span.record("intake.outcome", outcome);
+            intake_span.record("intake.ms", intake_started.elapsed().as_millis() as i64);
+            if matches!(reply, Err(_)) {
+                intake_span.record("error", "the turn failed; the context is still open");
+            }
+            drop(intake_span);
         }
         if !open && carried.is_empty() {
             break;
@@ -1867,8 +1976,20 @@ mod tests {
             let fragments = [
                 (1, Delta::Text("looking ".into())),
                 (1, Delta::Text("up".into())),
-                (1, Delta::ToolCall { part: 0, name: "lookup".into() }),
-                (1, Delta::Arguments { part: 0, json: "{\"q\":1}".into() }),
+                (
+                    1,
+                    Delta::ToolCall {
+                        part: 0,
+                        name: "lookup".into(),
+                    },
+                ),
+                (
+                    1,
+                    Delta::Arguments {
+                        part: 0,
+                        json: "{\"q\":1}".into(),
+                    },
+                ),
                 (
                     1,
                     Delta::ToolCalled {
@@ -1944,11 +2065,19 @@ mod tests {
         );
 
         // Elsewhere the same turn says no progress at all.
-        let elsewhere = hub.ask("a2a:caller", Message::say("look it up")).await.unwrap();
-        assert_eq!(answered(elsewhere).await.expect("the turn").text, "the answer");
+        let elsewhere = hub
+            .ask("a2a:caller", Message::say("look it up"))
+            .await
+            .unwrap();
+        assert_eq!(
+            answered(elsewhere).await.expect("the turn").text,
+            "the answer"
+        );
         hub.shutdown().await;
         assert_eq!(
-            said.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).len(),
+            said.lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .len(),
             1,
             "a place the poster does not want hears nothing"
         );

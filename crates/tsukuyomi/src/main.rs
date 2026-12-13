@@ -115,27 +115,36 @@ enum Command {
 #[tokio::main]
 async fn main() -> stable_eyre::Result<()> {
     stable_eyre::install()?;
-    log();
+    // No subscriber installation here: `run` scopes fmt + the trace
+    // layer over its whole future (see `bot::run`); the commands below
+    // install fmt alone, via `log()` in their arms.
     // Before the parse: `clap` reads some arguments from the environment, and the store reads
     // its own later, so one read here covers both.
     tsukuyomi::env::load().context("the .env beside the checkout cannot be read")?;
     let config = tsukuyomi::config::Config::load().context("the configuration")?;
     match Arguments::parse().command {
-        Command::Migrate { dry_run } => tsukuyomi::schema::run(dry_run, &config).await,
+        Command::Migrate { dry_run } => {
+            log();
+            tsukuyomi::schema::run(dry_run, &config).await
+        }
         Command::Run => tsukuyomi::bot::run(&config).await,
         Command::OfflineHalf { dir } => {
+            log();
             tsukuyomi::offline::half(&dir).await?;
             Ok(())
         }
         Command::OfflineFinish { dir } => {
+            log();
             tsukuyomi::offline::finish(&dir).await?;
             Ok(())
         }
         Command::OfflineMid { dir } => {
+            log();
             tsukuyomi::offline::mid(&dir).await?;
             Ok(())
         }
         Command::OfflineFinishTwo { dir } => {
+            log();
             tsukuyomi::offline::finish_two(&dir).await?;
             Ok(())
         }

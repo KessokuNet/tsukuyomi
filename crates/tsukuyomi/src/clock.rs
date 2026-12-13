@@ -21,6 +21,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::time::{MissedTickBehavior, interval};
+use tracing::Instrument;
 use tsukuyomi_core::Error;
 use tsukuyomi_store::schedule::{Outcome, Pending, Routine, Schedule};
 
@@ -28,6 +29,20 @@ use crate::channels::{ContextId, Inbox, Message, Part, parts_text};
 use crate::cron::Cron;
 use crate::platforms::{Platform, Stop, stopped};
 use crate::scheduler::{CronTrigger, NatsTrigger};
+
+/// A routine firing as a trace occurrence: the routine's facts plus
+/// the outcome this firing ended in, as one `routine.*` event under a
+/// one-shot `routine` episode (the layer makes the episode). Extra
+/// fields (a late count, a started task/child id, an `error`) ride at
+/// the call site.
+macro_rules! routine_event {
+    ($routine:expr, $span:literal, $outcome:expr) => {
+        tracing::event!(name: $span, target: crate::tracing::TRACE_TARGET, tracing::Level::DEBUG, trace.episode_name = "routine", trace.conversation = $routine.place.as_deref().unwrap_or_default(), routine.id = $routine.id.as_str(), routine.name = $routine.name.as_str(), routine.kind = $routine.kind_of(), routine.outcome = $outcome, error = "")
+    };
+    ($routine:expr, $span:literal, $outcome:expr, $($extra:tt)*) => {
+        tracing::event!(name: $span, target: crate::tracing::TRACE_TARGET, tracing::Level::DEBUG, trace.episode_name = "routine", trace.conversation = $routine.place.as_deref().unwrap_or_default(), routine.id = $routine.id.as_str(), routine.name = $routine.name.as_str(), routine.kind = $routine.kind_of(), routine.outcome = $outcome, $($extra)*)
+    };
+}
 
 /// Which engine computes cron fires; see `crate::scheduler`.
 ///
@@ -358,15 +373,11 @@ impl Scheduler {
     /// Drive the tick paths' due-time decisions from `now_fn` instead of
     /// the wall clock (tests; see the field). Production never calls this,
     /// so an unwired clock reads `Utc::now` exactly as before.
-    pub fn with_now(
-        mut self,
-        now_fn: impl Fn() -> DateTime<Utc> + Send + Sync + 'static,
-    ) -> Self {
+    pub fn with_now(mut self, now_fn: impl Fn() -> DateTime<Utc> + Send + Sync + 'static) -> Self {
         self.now_fn = Arc::new(now_fn);
         self
     }
 
-    /// The instant the tick and fire paths judge due-ness by.
     fn now(&self) -> DateTime<Utc> {
         (self.now_fn)()
     }
@@ -446,7 +457,9 @@ impl Scheduler {
         // row left `running` would keep its routine busy for ever.
         match self.schedule.settle_running_runs().await {
             Ok(0) => {}
-            Ok(settled) => tracing::info!(settled, "command runs a stopped process left were settled"),
+            Ok(settled) => {
+                tracing::info!(settled, "command runs a stopped process left were settled")
+            }
             Err(error) => tracing::warn!(%error, "running command runs could not be settled"),
         }
         // Holders converge once at start; after that the tick reconciles at
@@ -560,8 +573,7 @@ impl Scheduler {
             // which is the staleness rule silently off.
             let mirrored = match next_at {
                 Some(next) => {
-                    if let Err(error) =
-                        self.schedule.advance_routine(&routine.id, Some(next)).await
+                    if let Err(error) = self.schedule.advance_routine(&routine.id, Some(next)).await
                     {
                         tracing::warn!(%error, routine = %routine.name, "a fire's next time was not kept");
                     }
@@ -583,6 +595,7 @@ impl Scheduler {
                     routine = %routine.name,
                     "a cron fire arrived for a held routine; it settles"
                 );
+                routine_event!(routine, "routine.fire", "cron_held");
                 return;
             }
             if !crate::scheduler::fresh(scheduled, now) {
@@ -591,10 +604,22 @@ impl Scheduler {
                     late_seconds = (now - scheduled).num_seconds(),
                     "a cron fire arrived after its minute and was settled, not woken on"
                 );
+                routine_event!(
+                    routine,
+                    "routine.fire",
+                    "cron_stale",
+                    routine.late_seconds = (now - scheduled).num_seconds()
+                );
                 return;
             }
-            if self.schedule.routine_busy(&routine.id).await.unwrap_or(false) {
+            if self
+                .schedule
+                .routine_busy(&routine.id)
+                .await
+                .unwrap_or(false)
+            {
                 tracing::info!(routine = %routine.name, "a cron routine's last firing has not finished; this fire settles");
+                routine_event!(routine, "routine.fire", "cron_busy");
                 return;
             }
             // A command or child cron routine fires its payload on the
@@ -626,6 +651,12 @@ impl Scheduler {
                 .await
             {
                 tracing::warn!(%error, routine = %routine.name, "a cron fire made no wake");
+                routine_event!(
+                    routine,
+                    "routine.fire",
+                    "cron_failed",
+                    error = error.to_string().as_str()
+                );
                 let _ = self.schedule.routine_failed(&routine.id, None).await;
             } else {
                 tracing::debug!(
@@ -635,6 +666,7 @@ impl Scheduler {
                     next = ?mirrored,
                     "a cron fire made its wake"
                 );
+                routine_event!(routine, "routine.fire", "cron_woke");
             }
         };
         settled.await;
@@ -689,12 +721,18 @@ impl Scheduler {
         let timers = self.schedule.due_timers(now, BATCH).await?;
         let timers_len = timers.len();
         for timer in timers {
-            if let Err(error) = self
+            match self
                 .schedule
                 .fire(&timer.id, &timer.place, &timer.text)
                 .await
             {
-                tracing::warn!(%error, timer = %timer.id, "a timer came due and did not fire");
+                Ok(_) => {
+                    tracing::event!(name: "timer.fired", target: crate::tracing::TRACE_TARGET, tracing::Level::DEBUG, trace.episode_name = "timer", trace.conversation = timer.place.as_str(), timer.id = timer.id.as_str(), timer.place = timer.place.as_str(), timer.outcome = "fired", error = "");
+                }
+                Err(error) => {
+                    tracing::warn!(%error, timer = %timer.id, "a timer came due and did not fire");
+                    tracing::event!(name: "timer.fired", target: crate::tracing::TRACE_TARGET, tracing::Level::DEBUG, trace.episode_name = "timer", trace.conversation = timer.place.as_str(), timer.id = timer.id.as_str(), timer.place = timer.place.as_str(), timer.outcome = "failed", error = error.to_string().as_str());
+                }
             }
         }
         let routines = self.schedule.due_routines(now, BATCH).await?;
@@ -707,9 +745,7 @@ impl Scheduler {
         for routine in routines {
             match self.backend {
                 Backend::DbPoll => self.fire_routine(&routine, now).await,
-                Backend::Nats if routine.cron.is_none() => {
-                    self.fire_routine(&routine, now).await
-                }
+                Backend::Nats if routine.cron.is_none() => self.fire_routine(&routine, now).await,
                 Backend::Nats => {}
             }
         }
@@ -746,6 +782,7 @@ impl Scheduler {
                 next = ?next,
                 "a held routine's firing settles without firing"
             );
+            routine_event!(routine, "routine.fire", "held");
             self.advance(routine, next).await;
             return;
         }
@@ -766,6 +803,12 @@ impl Scheduler {
                 late_seconds = (now - due).num_seconds(),
                 "a routine's missed firing settles"
             );
+            routine_event!(
+                routine,
+                "routine.fire",
+                "missed",
+                routine.late_seconds = (now - due).num_seconds()
+            );
             self.advance(routine, next).await;
             return;
         }
@@ -782,6 +825,7 @@ impl Scheduler {
                     next = ?next,
                     "a busy routine's firing is skipped"
                 );
+                routine_event!(routine, "routine.fire", "busy");
                 self.advance(routine, next).await;
                 return;
             }
@@ -831,6 +875,7 @@ impl Scheduler {
                             next = ?next,
                             "a note routine firing made its wake"
                         );
+                        routine_event!(routine, "routine.fire", "woke");
                     }
                     Err(error) => {
                         // One complaint per failure streak: the flag is what makes the second
@@ -840,6 +885,12 @@ impl Scheduler {
                         } else {
                             tracing::warn!(%error, routine = %routine.name, "a routine came due and made no wake");
                         }
+                        routine_event!(
+                            routine,
+                            "routine.fire",
+                            "failed",
+                            error = error.to_string().as_str()
+                        );
                         if let Err(error) = self.schedule.routine_failed(&routine.id, None).await {
                             tracing::warn!(%error, routine = %routine.name, "a routine's failure was not kept");
                         }
@@ -864,6 +915,14 @@ impl Scheduler {
                 }
                 // A routine that cannot fire is failing, not idle: the flag is what makes the
                 // next attempt quiet instead of a warning every tick.
+                routine_event!(
+                    routine,
+                    "routine.fire",
+                    "no_place_or_note",
+                    error = "a routine needs a place and a note to wake anyone"
+                        .to_string()
+                        .as_str()
+                );
                 if let Err(error) = self.schedule.routine_failed(&routine.id, None).await {
                     tracing::warn!(%error, routine = %routine.name, "a routine's failure was not kept");
                 }
@@ -917,6 +976,12 @@ impl Scheduler {
             {
                 Ok(task) => {
                     tracing::info!(routine = %routine.name, task = task.id, "a routine firing started a task");
+                    routine_event!(
+                        routine,
+                        "routine.task",
+                        "task_started",
+                        task.id = task.id.as_str()
+                    );
                     self.advance(routine, next).await;
                     if let Err(error) = self.schedule.routine_started(&routine.id, &task.id).await {
                         tracing::warn!(%error, routine = %routine.name, "a routine's start was not kept");
@@ -924,6 +989,12 @@ impl Scheduler {
                 }
                 Err(error) => {
                     tracing::warn!(%error, routine = %routine.name, "a routine firing could not start its task");
+                    routine_event!(
+                        routine,
+                        "routine.task",
+                        "task_failed",
+                        error = error.to_string().as_str()
+                    );
                     if let Err(error) = self.schedule.routine_failed(&routine.id, None).await {
                         tracing::warn!(%error, routine = %routine.name, "a routine's failure was not kept");
                     }
@@ -940,6 +1011,7 @@ impl Scheduler {
                 has_place = routine.place.is_some(),
                 "a child firing has no brief; it settles without starting a child"
             );
+            routine_event!(routine, "routine.child", "no_brief");
             self.advance(routine, next).await;
             return;
         };
@@ -958,6 +1030,12 @@ impl Scheduler {
                     "a brief routine failing again has no child starter wired"
                 );
             }
+            routine_event!(
+                routine,
+                "routine.child",
+                "no_starter",
+                error = "no child starter is wired".to_string().as_str()
+            );
             if let Err(error) = self.schedule.routine_failed(&routine.id, None).await {
                 tracing::warn!(%error, routine = %routine.name, "a routine's failure was not kept");
             }
@@ -995,6 +1073,12 @@ impl Scheduler {
         match starter.start(&routine.name, brief).await {
             Ok(ChildStarted::Started(child)) => {
                 tracing::info!(routine = %routine.name, child = %child, "a routine firing started a child session");
+                routine_event!(
+                    routine,
+                    "routine.child",
+                    "child_started",
+                    child.id = child.as_str()
+                );
                 self.advance(routine, next).await;
                 if let Err(error) = self.schedule.routine_started(&routine.id, &child).await {
                     tracing::warn!(%error, routine = %routine.name, "a routine's start was not kept");
@@ -1002,10 +1086,22 @@ impl Scheduler {
             }
             Ok(ChildStarted::Working(child)) => {
                 tracing::info!(routine = %routine.name, child = %child, "a routine was skipped: its last child still works");
+                routine_event!(
+                    routine,
+                    "routine.child",
+                    "child_skipped_working",
+                    child.id = child.as_str()
+                );
                 self.advance(routine, next).await;
             }
             Err(error) => {
                 tracing::warn!(%error, routine = %routine.name, "a routine firing could not start its child");
+                routine_event!(
+                    routine,
+                    "routine.child",
+                    "child_failed",
+                    error = error.to_string().as_str()
+                );
                 if let Err(error) = self.schedule.routine_failed(&routine.id, None).await {
                     tracing::warn!(%error, routine = %routine.name, "a routine's failure was not kept");
                 }
@@ -1030,6 +1126,7 @@ impl Scheduler {
                 kind = %routine.kind_of(),
                 "a command firing has no command; it settles without running"
             );
+            routine_event!(routine, "command.fire", "no_command");
             return;
         };
         // A place is where the output wake goes; it is not what the
@@ -1045,6 +1142,12 @@ impl Scheduler {
                 } else {
                     tracing::warn!(%error, routine = %routine.name, "a routine came due and its run row was not made");
                 }
+                routine_event!(
+                    routine,
+                    "command.fire",
+                    "run_row_failed",
+                    error = error.to_string().as_str()
+                );
                 if let Err(error) = self.schedule.routine_failed(&routine.id, None).await {
                     tracing::warn!(%error, routine = %routine.name, "a routine's failure was not kept");
                 }
@@ -1071,6 +1174,23 @@ impl Scheduler {
         let commands = Arc::clone(&self.commands);
         let signal = commands.register(&run);
         let run_id = run.clone();
+        // One `command` episode per run: started here, finished by the
+        // spawned runner (instrumented with this span) with how the
+        // command ended; the span dropping closes the episode.
+        let command_span = tracing::debug_span!(
+            target: crate::tracing::TRACE_TARGET,
+            "command",
+            trace.episode = true,
+            trace.conversation = place.as_deref().unwrap_or_default(),
+            routine.id = routine.id.as_str(),
+            routine.name = routine.name.as_str(),
+            routine.kind = routine.kind_of(),
+            command.run = run.as_str(),
+            command.timeout_ms = routine.timeout_ms,
+            command.has_place = place.is_some()
+        );
+        tracing::event!(name: "command.started", target: crate::tracing::TRACE_TARGET, parent: &command_span, tracing::Level::DEBUG, routine.outcome = "started", command.run = run.as_str(), command.timeout_ms = routine.timeout_ms, command.has_place = place.is_some(), error = "");
+        let command_record = command_span.clone();
         tokio::spawn(async move {
             let ended = run_command(&command, &name, timeout_ms, signal).await;
             let result = ended.result;
@@ -1109,6 +1229,13 @@ impl Scheduler {
                     tracing::warn!(routine = %name, result, "a routine's command failed");
                 }
             }
+            {
+                if failed {
+                    command_record.record("error", result);
+                }
+                let exit_code = ended.exit_code.map(i64::from).unwrap_or(-1);
+                tracing::event!(name: "command.finished", target: crate::tracing::TRACE_TARGET, tracing::Level::DEBUG, command.run = run_id.as_str(), command.result = result, command.exit_code = exit_code, command.failed = failed, command.wake_present = wake.is_some(), command.output_len = ended.output.len() as i64, error = if failed { result } else { "" });
+            }
             if let Err(error) = schedule
                 .command_finished(
                     &run,
@@ -1124,7 +1251,7 @@ impl Scheduler {
                 tracing::warn!(%error, routine = %name, "a command run's end was not kept");
             }
             commands.finish(&run_id);
-        });
+        }.instrument(command_span));
     }
 
     /// Move a routine on without a wake, saying so if the write fails.
@@ -1160,6 +1287,19 @@ impl Scheduler {
             transition = "pending->running",
             "a pending wake was handed off"
         );
+        // One `wake` episode per dispatch: fired here, posted and
+        // settled by the spawned task below (instrumented with this
+        // span); the span dropping closes the episode.
+        let wake_span = tracing::debug_span!(
+            target: crate::tracing::TRACE_TARGET,
+            "wake",
+            trace.episode = true,
+            trace.conversation = wake.place.as_str(),
+            wake.id = wake.id.as_str(),
+            wake.place = wake.place.as_str()
+        );
+        tracing::event!(name: "wake.fire", target: crate::tracing::TRACE_TARGET, parent: &wake_span, tracing::Level::DEBUG, wake.id = wake.id.as_str(), wake.place = wake.place.as_str(), wake.transition = "pending->running", error = "");
+        let wake_record = wake_span.clone();
         let schedule = self.schedule.clone();
         let inbox = Arc::clone(&self.inbox);
         let poster = Arc::clone(&self.poster);
@@ -1170,6 +1310,9 @@ impl Scheduler {
                 Ok(reply) => reply,
                 Err(error) => {
                     tracing::warn!(%error, place = %wake.place, "a wake found no open context");
+                    let why = error.to_string();
+                    tracing::event!(name: "wake.settled", target: crate::tracing::TRACE_TARGET, tracing::Level::DEBUG, wake.id = wake.id.as_str(), wake.outcome = "failed", error = why.as_str());
+                    wake_record.record("error", why.as_str());
                     settle(&schedule, &wake.id, Outcome::Failed).await;
                     return;
                 }
@@ -1180,13 +1323,18 @@ impl Scheduler {
                         Outcome::Silent
                     } else {
                         match poster.post_parts(&wake.place, &answer.parts).await {
-                            Ok(_) => {}
-                            Err(error) => tracing::warn!(
-                                %error,
-                                place = %wake.place,
-                                wake = %wake.id,
-                                "a wake was answered and the answer could not be said"
-                            ),
+                            Ok(_) => {
+                                tracing::event!(name: "wake.posted", target: crate::tracing::TRACE_TARGET, tracing::Level::DEBUG, wake.id = wake.id.as_str(), wake.place = wake.place.as_str(), wake.parts = answer.parts.len() as i64, error = "");
+                            }
+                            Err(error) => {
+                                tracing::warn!(
+                                    %error,
+                                    place = %wake.place,
+                                    wake = %wake.id,
+                                    "a wake was answered and the answer could not be said"
+                                );
+                                tracing::event!(name: "wake.posted", target: crate::tracing::TRACE_TARGET, tracing::Level::DEBUG, wake.id = wake.id.as_str(), wake.place = wake.place.as_str(), wake.parts = answer.parts.len() as i64, error = error.to_string().as_str());
+                            }
                         }
                         Outcome::Answered
                     }
@@ -1200,8 +1348,24 @@ impl Scheduler {
                     Outcome::Failed
                 }
             };
+            {
+                let outcome_text = match outcome {
+                    Outcome::Answered => "answered",
+                    Outcome::Silent => "silent",
+                    Outcome::Failed => "failed",
+                };
+                let why = if outcome == Outcome::Failed {
+                    "the wake's turn failed"
+                } else {
+                    ""
+                };
+                tracing::event!(name: "wake.settled", target: crate::tracing::TRACE_TARGET, tracing::Level::DEBUG, wake.id = wake.id.as_str(), wake.outcome = outcome_text, error = why);
+                if outcome == Outcome::Failed {
+                    wake_record.record("error", why);
+                }
+            }
             settle(&schedule, &wake.id, outcome).await;
-        });
+        }.instrument(wake_span));
     }
 }
 
@@ -1445,7 +1609,10 @@ async fn run_command(
     // The pipes close when the command ends; a grandchild holding one open
     // must not hold the run's end with it.
     let _ = tokio::time::timeout(Duration::from_secs(1), futures::future::join_all(readers)).await;
-    let output = tail.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+    let output = tail
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
     CommandRun {
         output: last_lines(&output),
         ..run
@@ -1504,15 +1671,28 @@ fn last_lines(text: &str) -> String {
 /// what it printed, indented so they cannot look like the wake's own
 /// lines. A failure wake is the first of its streak (the caller only asks
 /// for one then), and says so.
-fn command_wake(name: &str, command: &str, timeout_ms: i64, run: &CommandRun, failed: bool) -> String {
+fn command_wake(
+    name: &str,
+    command: &str,
+    timeout_ms: i64,
+    run: &CommandRun,
+    failed: bool,
+) -> String {
     let how = match (run.result, run.exit_code) {
         ("exit", Some(code)) => format!("exit code {code}"),
         ("timeout", _) => {
-            let limit = if timeout_ms > 0 { timeout_ms } else { DEFAULT_TIMEOUT_MS };
+            let limit = if timeout_ms > 0 {
+                timeout_ms
+            } else {
+                DEFAULT_TIMEOUT_MS
+            };
             format!("it ran past its timeout of {limit}ms, so it was stopped")
         }
         ("stopped", _) => "it was stopped by hand".to_string(),
-        ("error", _) => format!("it could not start: {}", run.output.lines().next().unwrap_or_default()),
+        ("error", _) => format!(
+            "it could not start: {}",
+            run.output.lines().next().unwrap_or_default()
+        ),
         _ => run.result.to_string(),
     };
     let headline = if failed {
@@ -1526,7 +1706,10 @@ fn command_wake(name: &str, command: &str, timeout_ms: i64, run: &CommandRun, fa
         lines.extend(run.output.lines().map(|line| format!("  {line}")));
     }
     if failed {
-        lines.push("Later failures of this routine do not wake you until one of its runs succeeds.".to_string());
+        lines.push(
+            "Later failures of this routine do not wake you until one of its runs succeeds."
+                .to_string(),
+        );
     }
     lines.join("\n")
 }
@@ -1769,21 +1952,42 @@ mod tests {
 
     #[tokio::test]
     async fn a_command_runs_and_its_output_is_kept_to_the_last_lines() {
-        let run = run_command("printf 'one\\ntwo\\n'", "test", 10_000, Arc::new(StopSignal::new())).await;
+        let run = run_command(
+            "printf 'one\\ntwo\\n'",
+            "test",
+            10_000,
+            Arc::new(StopSignal::new()),
+        )
+        .await;
         assert_eq!(run.result, "exit");
         assert_eq!(run.exit_code, Some(0));
         assert!(!run.failed());
         assert_eq!(run.output, "one\ntwo");
         // A non-zero exit is a failure, with what it printed.
-        let run = run_command("echo oops; exit 3", "test", 10_000, Arc::new(StopSignal::new())).await;
+        let run = run_command(
+            "echo oops; exit 3",
+            "test",
+            10_000,
+            Arc::new(StopSignal::new()),
+        )
+        .await;
         assert_eq!(run.exit_code, Some(3));
         assert!(run.failed());
         assert_eq!(run.output, "oops");
         // stderr is kept with stdout, as it came.
-        let run = run_command("echo out; echo err >&2", "test", 10_000, Arc::new(StopSignal::new())).await;
+        let run = run_command(
+            "echo out; echo err >&2",
+            "test",
+            10_000,
+            Arc::new(StopSignal::new()),
+        )
+        .await;
         assert!(run.output.contains("err"), "{}", run.output);
         // The tail is bounded: twenty lines, four thousand characters.
-        let many = (0..100).map(|line| line.to_string()).collect::<Vec<_>>().join("\n");
+        let many = (0..100)
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
         let kept = last_lines(&many);
         assert_eq!(kept.lines().count(), OUTPUT_LINES);
         assert!(kept.ends_with("99"), "{kept}");

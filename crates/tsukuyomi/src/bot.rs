@@ -41,12 +41,11 @@ use crate::agent::Agent;
 use crate::channels::{Debounce, Hub, Inbox};
 use crate::clock::{Backend, Poster, Scheduler};
 use crate::config::{ApiType, Config, ExtractSetting, JudgeSetting, SchedulerBackend};
-use crate::scheduler::NatsTrigger;
+use crate::decision::DecisionTools;
 use crate::embed::{Embed, Embedder, sweep};
 use crate::extract::Extractor;
 use crate::form_tools::FormTools;
 use crate::judge::Judge;
-use crate::decision::DecisionTools;
 use crate::memory::MemoryTools;
 use crate::offline::OfflineModel;
 use crate::platforms::a2a::A2a;
@@ -57,6 +56,7 @@ use crate::platforms::{Actions, Platform};
 use crate::provider::Provider;
 use crate::recall::Recall;
 use crate::rules::Rules;
+use crate::scheduler::NatsTrigger;
 use crate::wake_tools::WakeTools;
 use crate::wire::Wire;
 
@@ -81,12 +81,55 @@ pub async fn run(config: &Config) -> Result<()> {
     // serves `/trace` reads. `Surreal<Any>` is the SDK's any-engine client
     // `typed::connect` hands back.
     let traces = tsukuyomi_store::Traces::new(runs.client());
+    let trace_watchers = Arc::new(crate::tracing::TraceWatchers::new());
+    // The subscriber for the whole run, installed once here: fmt
+    // (stderr, `RUST_LOG` or `info`, span close lines) plus the trace
+    // layer over the same store and the watchers `/trace` connections
+    // register on. One bot per process (the clock's invariant), so a
+    // single global install is the production shape; a second install
+    // attempt is ignored rather than failing the run. Tests never
+    // come through here — they scope their own layer with
+    // `tracing::subscriber::with_default` (see `crate::tracing`).
+    {
+        use tracing_subscriber::prelude::*;
+        let fmt_layer = tracing_subscriber::fmt::layer()
+            .with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE)
+            .with_writer(std::io::stderr)
+            .with_filter(
+                tracing_subscriber::EnvFilter::try_from_default_env()
+                    .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+            );
+        let _ = tracing_subscriber::registry()
+            .with(fmt_layer)
+            .with(crate::tracing::TraceLayer::new(
+                traces.clone(),
+                Arc::clone(&trace_watchers),
+            ))
+            .try_init();
+    }
+    run_bot(config, runs, traces, trace_watchers).await
+}
+
+async fn run_bot(
+    config: &Config,
+    runs: TypedRunStore<surrealdb::engine::any::Any>,
+    traces: tsukuyomi_store::Traces,
+    trace_watchers: Arc<crate::tracing::TraceWatchers>,
+) -> Result<()> {
+    let address = config.store().context("the store's address")?;
+    let store = Arc::new(SurrealRunStore::new(address));
     // Runtime-created forms (0030): one handle, shared by Discord's form
     // source (what a click opens) and the `form` tool (what creates them).
     // Built before the platforms so Discord gets it folder or no folder.
     let forms = tsukuyomi_store::Forms::new(runs.client());
-    let store = Arc::new(SurrealRunStore::new(address));
-    let platforms = platforms(config, Arc::clone(&store), traces.clone(), forms.clone()).await?;
+    let platforms = platforms(
+        config,
+        Arc::clone(&store),
+        traces.clone(),
+        forms.clone(),
+        trace_watchers.clone(),
+    )
+    .await?;
     // The bot always has its database, so it always has its memory: the prompt says so, and
     // the tools are there to make that true.
     let prompt = config.prompt()?.with_memory(true);
@@ -164,7 +207,10 @@ pub async fn run(config: &Config) -> Result<()> {
             // outbox use: one database, the ingress rows beside them.
             match crate::ingress::Bus::connect(&url, memories.clone()).await {
                 Ok(bus) => {
-                    tracing::info!(url, "arrivals enter through the bus: publish first, record before ack");
+                    tracing::info!(
+                        url,
+                        "arrivals enter through the bus: publish first, record before ack"
+                    );
                     Some(Arc::new(bus))
                 }
                 Err(error) => {
@@ -185,7 +231,9 @@ pub async fn run(config: &Config) -> Result<()> {
     let wake_tools =
         WakeTools::new(schedule.clone(), Arc::new(tools)).with_commands(Arc::clone(&commands));
     let wake_tools = match &trigger {
-        Some(trigger) => wake_tools.with_trigger(trigger.clone() as Arc<dyn crate::scheduler::CronTrigger>),
+        Some(trigger) => {
+            wake_tools.with_trigger(trigger.clone() as Arc<dyn crate::scheduler::CronTrigger>)
+        }
         None => wake_tools,
     };
     // Runtime-created forms beside them: the `form` tool over the same
@@ -263,7 +311,6 @@ pub async fn run(config: &Config) -> Result<()> {
         }
         agent = agent.with_structured_output(resolved.structured_output);
     }
-    agent = agent.with_tracer(crate::tracing::Tracer::spawn(traces.clone()));
     if let Some(judge) = judge(config, &model)? {
         agent = agent.with_judge(judge).with_verdicts(memories.clone());
     }
@@ -366,7 +413,9 @@ pub async fn run(config: &Config) -> Result<()> {
         let wire = if platform.trusted() {
             let wire = Wire::trusted(inbox, platform.name());
             match &bus {
-                Some(bus) => wire.with_bus(Arc::clone(bus)).with_tasks(Arc::clone(&task_tools)),
+                Some(bus) => wire
+                    .with_bus(Arc::clone(bus))
+                    .with_tasks(Arc::clone(&task_tools)),
                 None => wire.with_tasks(Arc::clone(&task_tools)),
             }
         } else {
@@ -443,6 +492,7 @@ async fn platforms(
     store: Arc<SurrealRunStore>,
     traces: tsukuyomi_store::Traces,
     forms: tsukuyomi_store::Forms,
+    trace_watchers: Arc<crate::tracing::TraceWatchers>,
 ) -> Result<Vec<Arc<dyn Platform>>> {
     let user = std::env::var("USER").unwrap_or_else(|_| "you".to_string());
     let mut platforms: Vec<Arc<dyn Platform>> = vec![Arc::new(Terminal::new(user))];
@@ -452,13 +502,12 @@ async fn platforms(
         let memories = Memories::new(store.as_ref().clone(), MEMORY_WAIT);
         let source: Arc<dyn crate::platforms::trace::TraceSource> =
             Arc::new(crate::platforms::trace::StoreSource::new(traces));
-        platforms.push(
-            Arc::new(
-                A2a::bind_memories(listener, Some(memories))
-                    .await?
-                    .with_traces(source),
-            ),
-        );
+        platforms.push(Arc::new(
+            A2a::bind_memories(listener, Some(memories))
+                .await?
+                .with_traces(source)
+                .with_trace_watchers(trace_watchers),
+        ));
     }
     if let Some(token) = config.discord()? {
         let mut discord = Discord::new(token)
@@ -680,7 +729,9 @@ fn prefix_tokens(prompt: &crate::prompt::Prompt, tools: &[ToolDef]) -> u64 {
     }
     for tool in tools {
         bytes += (tool.name.len() + tool.description.len()) as u64;
-        bytes += serde_json::to_string(&tool.parameters).map(|schema| schema.len() as u64).unwrap_or(0);
+        bytes += serde_json::to_string(&tool.parameters)
+            .map(|schema| schema.len() as u64)
+            .unwrap_or(0);
     }
     bytes / 4
 }

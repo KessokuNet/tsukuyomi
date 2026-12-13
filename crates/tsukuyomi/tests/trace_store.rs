@@ -51,7 +51,13 @@ async fn an_episode_round_trips_whole() {
     let mut attrs = Object::new();
     attrs.insert("turn.events", 2i64);
     let (trace, root, trace_id) = traces
-        .begin("turn", Some("discord:#trace"), attrs)
+        .begin(
+            "turn",
+            Some("discord:#trace"),
+            attrs,
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "aaaaaaaaaaaaaaa1",
+        )
         .await
         .expect("the episode opens");
     assert_eq!(trace_id.len(), 32, "a 32-hex tracer id: {trace_id}");
@@ -68,6 +74,7 @@ async fn an_episode_round_trips_whole() {
             None,
             span_attrs,
             Datetime::now(),
+            "aaaaaaaaaaaaaaa2",
         )
         .await
         .expect("the span is kept");
@@ -96,10 +103,18 @@ async fn an_episode_round_trips_whole() {
     assert_eq!(episode.trace_id, trace_id);
     assert_eq!(episode.status, SpanStatus::Ok);
     assert!(episode.ended_at.is_some(), "the episode ended");
-    assert_eq!(episode.spans.len(), 2, "root and tool span: {:?}", episode.spans);
+    assert_eq!(
+        episode.spans.len(),
+        2,
+        "root and tool span: {:?}",
+        episode.spans
+    );
 
     let root_span = &episode.spans[0];
-    assert_eq!(root_span.name, "turn", "the root span is the episode's name");
+    assert_eq!(
+        root_span.name, "turn",
+        "the root span is the episode's name"
+    );
     assert_eq!(root_span.status, SpanStatus::Ok);
     assert!(root_span.end_at.is_some());
 
@@ -108,8 +123,8 @@ async fn an_episode_round_trips_whole() {
     assert_eq!(tool.span_id, tool_span_id);
     assert_eq!(
         tool.parent.as_deref(),
-        Some(root_span.id.as_str()),
-        "the tool span hangs off the root"
+        Some(root_span.span_id.as_str()),
+        "the tool span hangs off the root (by tracer span id, as live frames name it)"
     );
     assert_eq!(tool.trace_id, trace_id, "spans carry their episode's id");
     // Attributes written at span start and merged at finish both read
@@ -119,10 +134,7 @@ async fn an_episode_round_trips_whole() {
         tool.attributes.get("tool.name"),
         Some(&serde_json::json!("note"))
     );
-    assert_eq!(
-        tool.attributes.get("tool.ms"),
-        Some(&serde_json::json!(3))
-    );
+    assert_eq!(tool.attributes.get("tool.ms"), Some(&serde_json::json!(3)));
 }
 
 #[tokio::test]
@@ -131,11 +143,22 @@ async fn an_error_episode_keeps_its_reason() {
         return;
     };
     let (trace, root, _) = traces
-        .begin("turn", None, Object::new())
+        .begin(
+            "turn",
+            None,
+            Object::new(),
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "bbbbbbbbbbbbbbb1",
+        )
         .await
         .expect("the episode opens");
     traces
-        .finish_span(&root, SpanStatus::Error, Some("the model said no".into()), Object::new())
+        .finish_span(
+            &root,
+            SpanStatus::Error,
+            Some("the model said no".into()),
+            Object::new(),
+        )
         .await
         .expect("the root closes in error");
     let mut facts = Object::new();

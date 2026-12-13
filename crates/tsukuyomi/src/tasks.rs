@@ -29,6 +29,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use surrealdb::types::RecordIdKey;
+use tracing::Instrument;
 use tsukuyomi_core::{Error, Result, ToolDef, ToolHost};
 use tsukuyomi_store::schedule::Schedule;
 use tsukuyomi_store::tasks::{Push, Task, Tasks as Store};
@@ -171,7 +172,25 @@ impl TaskTools {
             .store
             .start(&context, parent, brief, profile, model)
             .await?;
-        self.run(task.id.clone(), context, brief.to_string());
+        // One `task` episode per started task: this span, instrumented
+        // into the spawned run below; it closes when the run settles.
+        let task_span = tracing::debug_span!(
+            target: crate::tracing::TRACE_TARGET,
+            "task",
+            trace.episode = true,
+            trace.conversation = task.context.as_str(),
+            task.id = task.id.as_str(),
+            task.context = task.context.as_str(),
+            task.model = task.model.as_str()
+        );
+        if let Some(parent) = &task.parent {
+            task_span.record("task.parent", parent.as_str());
+        }
+        if let Some(profile) = &task.profile {
+            task_span.record("task.profile", profile.as_str());
+        }
+        tracing::event!(name: "task.started", target: crate::tracing::TRACE_TARGET, parent: &task_span, tracing::Level::DEBUG, task.id = task.id.as_str(), error = "");
+        self.run(task.id.clone(), context, brief.to_string(), task_span);
         Ok(task)
     }
 
@@ -201,19 +220,20 @@ impl TaskTools {
     /// Run one started task to its end: ask the hub in its own context,
     /// settle its row, push its transitions, and wake its parent when
     /// nobody was waiting.
-    fn run(&self, id: String, context: String, brief: String) {
+    fn run(&self, id: String, context: String, brief: String, span: tracing::Span) {
         let me = self.clone_shallow();
         let key = id.clone();
-        let handle = tokio::spawn(async move {
-            me.run_task(id, context, brief).await;
-        });
+        let record = span.clone();
+        let handle = tokio::spawn(
+            async move { me.run_task(id, context, brief, record).await }.instrument(span),
+        );
         self.running
             .lock()
             .unwrap()
             .insert(key, handle.abort_handle());
     }
 
-    async fn run_task(&self, id: String, context: String, brief: String) {
+    async fn run_task(&self, id: String, context: String, brief: String, task_span: tracing::Span) {
         let result = async {
             let inbox = self.inbox()?;
             self.store.mark_working(&id).await?;
@@ -240,10 +260,20 @@ impl TaskTools {
         match settled {
             Ok(task) => {
                 self.push(&task.id).await;
-                self.wake_parent(&task).await;
+                let woke_parent = self.wake_parent(&task).await;
+                if task.parent.is_some() {
+                    tracing::event!(name: "task.woke_parent", target: crate::tracing::TRACE_TARGET, tracing::Level::DEBUG, task.id = task.id.as_str(), task.woke_parent = woke_parent, error = if woke_parent { "" } else { "a task's end could not wake its parent" });
+                }
+                if let Some(why) = &task.error {
+                    task_span.record("error", why.as_str());
+                }
+                tracing::event!(name: "task.settled", target: crate::tracing::TRACE_TARGET, tracing::Level::DEBUG, task.id = task.id.as_str(), task.outcome = task.outcome.as_deref().unwrap_or_default(), task.error = task.error.as_deref().unwrap_or_default(), error = task.error.as_deref().unwrap_or_default());
             }
             Err(error) => {
                 tracing::warn!(%error, task = id, "a task's end was not kept");
+                let why = error.to_string();
+                tracing::event!(name: "task.settled", target: crate::tracing::TRACE_TARGET, tracing::Level::DEBUG, task.id = id.as_str(), task.outcome = "settle_failed", error = why.as_str());
+                task_span.record("error", why.as_str());
             }
         }
         self.running.lock().unwrap().remove(&id);
@@ -255,9 +285,9 @@ impl TaskTools {
     /// reads one extra line naming an end it already saw, which is noise
     /// it can ignore, never a lost result. (Tracking live waiters to
     /// suppress it is a refinement, not a correctness need.)
-    async fn wake_parent(&self, task: &Task) {
+    async fn wake_parent(&self, task: &Task) -> bool {
         let Some(parent) = task.parent.as_deref() else {
-            return;
+            return true;
         };
         let line = match task.outcome.as_deref() {
             Some("answered") => {
@@ -281,9 +311,10 @@ impl TaskTools {
             .schedule
             .wake(parent, &line, "child", Some(&task.id))
             .await;
-        if let Err(error) = wake {
+        if let Err(error) = &wake {
             tracing::warn!(%error, task = task.id, "a task's end could not wake its parent");
         }
+        wake.is_ok()
     }
 
     /// POST a task's transition to every webhook registered for it.
@@ -313,7 +344,11 @@ impl TaskTools {
             if let Some(authorization) = &authorization
                 && reqwest::header::HeaderValue::from_str(authorization).is_err()
             {
-                tracing::warn!(task = task_id, url = push.url, "a task push's credentials are not a valid authorization header; not delivered");
+                tracing::warn!(
+                    task = task_id,
+                    url = push.url,
+                    "a task push's credentials are not a valid authorization header; not delivered"
+                );
                 continue;
             }
             for event in &events {
@@ -459,6 +494,9 @@ impl TaskTools {
                 handle.abort();
             }
             let task = self.store.finish_stopped(victim).await?;
+            // A stopped task's own episode was aborted with its run;
+            // its ending is this settled episode, named by task id.
+            tracing::event!(name: "task.settled", target: crate::tracing::TRACE_TARGET, tracing::Level::DEBUG, trace.episode_name = "task", trace.conversation = task.context.as_str(), task.id = task.id.as_str(), task.outcome = "stopped", task.parent = task.parent.as_deref().unwrap_or_default(), error = "");
             self.push(victim).await;
             if victim == id {
                 settled = Some(task);
@@ -516,7 +554,10 @@ impl TaskTools {
             .task(id)
             .await?
             .ok_or_else(|| Error::Tool(format!("no task `{id}`")))?;
-        let head = format!("{} [{}] in {}:\n{}", task.id, task.state, task.context, task.brief);
+        let head = format!(
+            "{} [{}] in {}:\n{}",
+            task.id, task.state, task.context, task.brief
+        );
         let body = match (&task.outcome, &task.result, &task.error) {
             (_, Some(result), _) => result.clone(),
             (_, None, Some(error)) => format!("It could not answer: {error}"),
@@ -538,7 +579,9 @@ impl TaskTools {
             })
             .unwrap_or_default();
         if ids.is_empty() {
-            return Err(Error::Tool("wait takes `tasks`: the ids to wait for".into()));
+            return Err(Error::Tool(
+                "wait takes `tasks`: the ids to wait for".into(),
+            ));
         }
         let any = arguments.get("any").and_then(Value::as_bool) == Some(true);
         let seconds = arguments
@@ -563,14 +606,12 @@ impl TaskTools {
             if pending == 0 || (any && !ended.is_empty()) {
                 let lines: Vec<String> = ended
                     .iter()
-                    .map(|task| {
-                        match (&task.outcome, &task.result, &task.error) {
-                            (Some(outcome), _, Some(error)) if outcome == "failed" => {
-                                format!("{} failed: {error}", task.id)
-                            }
-                            (_, Some(result), _) => format!("{}: {}", task.id, result.trim()),
-                            _ => format!("{} ended ({:?})", task.id, task.outcome),
+                    .map(|task| match (&task.outcome, &task.result, &task.error) {
+                        (Some(outcome), _, Some(error)) if outcome == "failed" => {
+                            format!("{} failed: {error}", task.id)
                         }
+                        (_, Some(result), _) => format!("{}: {}", task.id, result.trim()),
+                        _ => format!("{} ended ({:?})", task.id, task.outcome),
                     })
                     .collect();
                 return Ok(Value::String(lines.join("\n")));
@@ -631,8 +672,8 @@ fn bare_id(id: &surrealdb::types::RecordId) -> String {
 /// message, as on the wire.
 fn push_events(task: &Task, bucket: Vec<::a2a::Artifact>) -> Vec<::a2a::StreamResponse> {
     use ::a2a::{
-        Artifact, Message, Part, Role, StreamResponse, TaskArtifactUpdateEvent,
-        TaskStatus, TaskStatusUpdateEvent,
+        Artifact, Message, Part, Role, StreamResponse, TaskArtifactUpdateEvent, TaskStatus,
+        TaskStatusUpdateEvent,
     };
     let state = crate::wire::task_state(&task.state);
     let mut events = Vec::new();
@@ -759,11 +800,7 @@ mod tests {
             .collect();
         assert!(bodies[0].contains("\"artifactUpdate\""), "{}", bodies[0]);
         assert!(bodies[1].contains("\"statusUpdate\""), "{}", bodies[1]);
-        assert!(
-            bodies[1].contains("TASK_STATE_COMPLETED"),
-            "{}",
-            bodies[1]
-        );
+        assert!(bodies[1].contains("TASK_STATE_COMPLETED"), "{}", bodies[1]);
         // The receiver's reader accepts what the poster sends.
         for body in &bodies {
             let _: ::a2a::StreamResponse =
@@ -778,12 +815,18 @@ mod tests {
             auth_scheme: Some("Bearer".to_string()),
             auth_credentials: Some("secret-token".to_string()),
         };
-        assert_eq!(push_authorization(&push).as_deref(), Some("Bearer secret-token"));
+        assert_eq!(
+            push_authorization(&push).as_deref(),
+            Some("Bearer secret-token")
+        );
         let legacy = Push {
             auth_scheme: None,
             auth_credentials: None,
             ..push
         };
-        assert_eq!(push_authorization(&legacy).as_deref(), Some("Bearer legacy"));
+        assert_eq!(
+            push_authorization(&legacy).as_deref(),
+            Some("Bearer legacy")
+        );
     }
 }

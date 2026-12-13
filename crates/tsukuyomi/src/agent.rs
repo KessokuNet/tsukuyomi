@@ -35,6 +35,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
+use tracing::Instrument;
 
 use rig_agent::run::RunSpec;
 use rig_core::completion::Document;
@@ -42,8 +43,8 @@ use tsukuyomi_core::{
     Compacted, ContextBudget, Driver, Error as CoreError, Fragment, Model, RunConfig, RunStore,
     Stop, ToolDef, ToolHost,
 };
-use tsukuyomi_store::{Held, Memories};
 use tsukuyomi_store::verdict::Kept;
+use tsukuyomi_store::{Held, Memories};
 
 use crate::channels::{CompactError, ContextId, Message, Steer, TurnError, Turns, Watchers};
 use crate::judge::{Judge, Line, Verdict};
@@ -85,9 +86,6 @@ pub struct Agent {
     /// The standing rules the store keeps, composed into the prompt's prefix.
     /// `None` keeps the base prompt alone, as before they were data.
     rules: Option<Rules>,
-    /// Where a turn's trace is written. `None` runs untraced, exactly as
-    /// before this existed; a bound is not a requirement.
-    tracer: Option<crate::tracing::Tracer>,
     /// Each channel's last messages, its own answers among them, as the judge is shown them.
     recent: Mutex<HashMap<ContextId, VecDeque<Line>>>,
 }
@@ -114,7 +112,6 @@ impl Agent {
             verdicts: None,
             recall: None,
             rules: None,
-            tracer: None,
             recent: Mutex::new(HashMap::new()),
         })
     }
@@ -143,13 +140,6 @@ impl Agent {
     /// with, rules and all.
     pub fn with_rules(mut self, rules: Rules) -> Self {
         self.rules = Some(rules);
-        self
-    }
-
-    /// The same bot, tracing each turn into `tracer`'s store. Tracing is a
-    /// debug view: a turn that cannot be traced runs exactly as before.
-    pub fn with_tracer(mut self, tracer: crate::tracing::Tracer) -> Self {
-        self.tracer = Some(tracer);
         self
     }
 
@@ -202,12 +192,12 @@ impl Agent {
 
     /// The gate: whether `arrivals` wake the bot. Addressed, they do; overheard, the judge
     /// says, shown the channel's last messages with these marked new.
-    async fn wakes(&self, context: &ContextId, arrivals: &[Message]) -> bool {
+    async fn wakes(&self, context: &ContextId, arrivals: &[Message]) -> Gate {
         let Some(judge) = &self.judge else {
-            return true;
+            return Gate::unjudged();
         };
         if arrivals.iter().any(|arrival| arrival.addressed()) {
-            return true;
+            return Gate::unjudged();
         }
         let messages: Vec<String> = arrivals
             .iter()
@@ -226,7 +216,16 @@ impl Agent {
                 decision = if woke { "woke" } else { "declined" },
                 "judge (kept verdict)"
             );
-            return woke;
+            return Gate {
+                woke,
+                consulted: true,
+                related: Some(verdict.related),
+                respond: Some(verdict.respond),
+                threshold: Some(judge.threshold()),
+                model: None,
+                kept: true,
+                error: None,
+            };
         }
         let now = Utc::now();
         let mut conversation: Vec<Line> = lock(&self.recent)
@@ -267,11 +266,29 @@ impl Agent {
                     decision = if woke { "woke" } else { "declined" },
                     "judge"
                 );
-                woke
+                Gate {
+                    woke,
+                    consulted: true,
+                    related: Some(verdict.related),
+                    respond: Some(verdict.respond),
+                    threshold: Some(judge.threshold()),
+                    model: Some(judge.name().to_string()),
+                    kept: false,
+                    error: None,
+                }
             }
             Err(error) => {
                 tracing::warn!(%context, %error, model = judge.name(), "the judge failed: the bot decides");
-                true
+                Gate {
+                    woke: true,
+                    consulted: true,
+                    related: None,
+                    respond: None,
+                    threshold: Some(judge.threshold()),
+                    model: Some(judge.name().to_string()),
+                    kept: false,
+                    error: Some(error.to_string()),
+                }
             }
         }
     }
@@ -348,6 +365,38 @@ impl Agent {
     }
 }
 
+/// What the gate decided, with the facts a `judge` span carries when it
+/// consulted one: the verdict's probabilities (as milli-integers, the
+/// span attribute shape this writer keeps), the threshold they were
+/// held to, and whether the verdict was a kept one or a fresh asking.
+struct Gate {
+    woke: bool,
+    consulted: bool,
+    related: Option<f64>,
+    respond: Option<f64>,
+    threshold: Option<f64>,
+    model: Option<String>,
+    kept: bool,
+    error: Option<String>,
+}
+
+impl Gate {
+    /// No judge was asked: no judge configured, or an addressed arrival
+    /// woke the bot at once.
+    fn unjudged() -> Self {
+        Self {
+            woke: true,
+            consulted: false,
+            related: None,
+            respond: None,
+            threshold: None,
+            model: None,
+            kept: false,
+            error: None,
+        }
+    }
+}
+
 impl Turns for Agent {
     /// Compact between turns, with the bot's own model and window: the same
     /// summarizer an automatic compaction uses, asked now. With no window
@@ -355,9 +404,9 @@ impl Turns for Agent {
     /// [`tsukuyomi_core::compact::DEFAULT_KEEP_RECENT_TOKENS`] tokens stay
     /// verbatim — and the summarization input is fitted only by the cut.
     async fn compact(&self, context: &ContextId) -> Result<Compacted, CompactError> {
-        let budget = self.budget.unwrap_or_else(|| {
-            tsukuyomi_core::ContextBudget::new(u64::MAX / 4).with_reserve(0)
-        });
+        let budget = self
+            .budget
+            .unwrap_or_else(|| tsukuyomi_core::ContextBudget::new(u64::MAX / 4).with_reserve(0));
         let driver = Driver::new(&*self.model, &*self.host, &*self.store);
         match driver.compact(context.as_str(), &budget).await {
             Ok(compacted) => {
@@ -377,9 +426,7 @@ impl Turns for Agent {
                 }
                 Ok(compacted)
             }
-            Err(CoreError::Unsupported { what }) => {
-                Err(CompactError::Busy(what.to_string()))
-            }
+            Err(CoreError::Unsupported { what }) => Err(CompactError::Busy(what.to_string())),
             Err(error) => Err(CompactError::Failed(error.to_string())),
         }
     }
@@ -407,25 +454,83 @@ impl Turns for Agent {
         watchers: &Watchers,
         steer: &Steer,
     ) -> Result<String, TurnError> {
-        let woke = self.wakes(context, arrivals).await;
+        // The turn episode: a `turn` span instrumenting the whole drive,
+        // so model/tool spans parent under it by ambient context. Its
+        // fields are recorded as the turn settles (below); the span
+        // closing finishes the episode in the layer.
+        let turn_span = tracing::debug_span!(
+            target: crate::tracing::TRACE_TARGET,
+            "turn",
+            trace.episode = true,
+            trace.conversation = context.as_str(),
+            turn.events = arrivals.len() as i64
+        );
+        self.turn_inner(context, arrivals, watchers, steer, turn_span.clone())
+            .instrument(turn_span)
+            .await
+    }
+}
+
+impl Agent {
+    async fn turn_inner(
+        &self,
+        context: &ContextId,
+        arrivals: &[Message],
+        watchers: &Watchers,
+        steer: &Steer,
+        turn_span: tracing::Span,
+    ) -> Result<String, TurnError> {
+        // The gate, traced: when a judge will be consulted (configured,
+        // and nothing addressed), its decision is a `wake` episode with
+        // one `judge` span — the verdict's probabilities, the decision.
+        // A declined batch's episode carries only that it happened and
+        // where, with no words from it, as it always has.
+        let judged = self.judge.is_some() && !arrivals.iter().any(|a| a.addressed());
+        let wake_span = if judged {
+            tracing::debug_span!(
+                target: crate::tracing::TRACE_TARGET,
+                "wake",
+                trace.episode = true,
+                trace.conversation = context.as_str()
+            )
+        } else {
+            tracing::Span::none()
+        };
+        let gate = self.wakes(context, arrivals).await;
+        let woke = gate.woke;
+        if gate.consulted {
+            let judge_span = tracing::debug_span!(
+                target: crate::tracing::TRACE_TARGET,
+                parent: &wake_span,
+                "judge"
+            );
+            if let Some(related) = gate.related {
+                judge_span.record("judge.related_milli", (related * 1000.0) as i64);
+            }
+            if let Some(respond) = gate.respond {
+                judge_span.record("judge.respond_milli", (respond * 1000.0) as i64);
+            }
+            if let Some(threshold) = gate.threshold {
+                judge_span.record("judge.threshold_milli", (threshold * 1000.0) as i64);
+            }
+            judge_span.record(
+                "judge.decision",
+                if gate.woke { "woke" } else { "declined" },
+            );
+            judge_span.record("judge.kept_verdict", gate.kept);
+            if let Some(model) = &gate.model {
+                judge_span.record("judge.model", model.as_str());
+            }
+            if let Some(error) = &gate.error {
+                judge_span.record("error", error.as_str());
+            }
+            drop(judge_span);
+        }
         self.heard(context, arrivals);
         if !woke {
-            // A declined batch is still an episode worth seeing: a `wake`
-            // trace naming only where it happened, with no words from it.
-            if let Some(tracer) = &self.tracer {
-                let mut attrs = surrealdb::types::Object::new();
-                attrs.insert("wake.declined", true);
-                attrs.insert("wake.events", arrivals.len() as i64);
-                let episode =
-                    crate::tracing::TurnTrace::open(
-                        tracer.clone(),
-                        "wake",
-                        context.as_str(),
-                        attrs,
-                    )
-                    .await;
-                episode.finish(None);
-            }
+            wake_span.record("wake.declined", true);
+            wake_span.record("wake.events", arrivals.len() as i64);
+            drop(wake_span);
             // The rows are the hold: a restart must find these again, and
             // there is no second, in-memory hold to mirror beside them.
             // A write that fails is logged by name — those arrivals lead
@@ -443,15 +548,15 @@ impl Turns for Agent {
                         )
                     })
                     .collect();
-                if let Err(error) = store
-                    .hold_arrivals(context.as_str(), &rows, UNREAD)
-                    .await
-                {
+                if let Err(error) = store.hold_arrivals(context.as_str(), &rows, UNREAD).await {
                     tracing::warn!(%context, %error, "declined arrivals could not be held as rows; they will not lead the next turn");
                 }
             }
             return Ok(String::new());
         }
+        wake_span.record("wake.declined", false);
+        wake_span.record("wake.events", arrivals.len() as i64);
+        drop(wake_span);
         // What the judge let pass before, then this: the unread delta, oldest
         // first. The rows are the hold (0016) — read back ahead of this
         // batch, deduped by platform id against it. Their keys are
@@ -521,9 +626,8 @@ impl Turns for Agent {
             };
             // A run already in flight keeps the prompt it was checkpointed with; this is the
             // one a new run starts from.
-            spec.preamble = Some(
-                prompt.conversation_with_rules(context.as_str(), block.as_deref())?,
-            );
+            spec.preamble =
+                Some(prompt.conversation_with_rules(context.as_str(), block.as_deref())?);
         }
         // What the store says bears on this batch goes into the prompt as a document, which
         // rig places after the system preamble; a resumed run keeps the prompt it was
@@ -565,47 +669,15 @@ impl Turns for Agent {
             None => config,
         };
         let emit = |fragment: Fragment| watchers.emit(fragment);
-        // The trace opens here, after the gate: a resumed run keeps the
-        // prompt it was checkpointed with, and its episode is this drive.
-        // The wrappers exist only for this turn; dropping them after the
-        // drive costs nothing the next turn does not rebuild.
-        let episode = match &self.tracer {
-            Some(tracer) => {
-                let mut attrs = surrealdb::types::Object::new();
-                attrs.insert("turn.events", batch.len() as i64);
-                Some(
-                    crate::tracing::TurnTrace::open(
-                        tracer.clone(),
-                        "turn",
-                        context.as_str(),
-                        attrs,
-                    )
-                    .await,
-                )
-            }
-            None => None,
-        };
-        let (model, host): (Arc<dyn Model>, Arc<dyn ToolHost>) = match &episode {
-            Some(episode) => match episode.handles() {
-                Some(handles) => {
-                    let tracer = self.tracer.clone().expect("episode implies a tracer");
-                    (
-                        Arc::new(crate::tracing::TracedModel::new(
-                            Arc::clone(&self.model),
-                            tracer.clone(),
-                            Some(handles.clone()),
-                        )),
-                        Arc::new(crate::tracing::TracedTools::new(
-                            Arc::clone(&self.host),
-                            tracer,
-                            Some(handles),
-                        )),
-                    )
-                }
-                None => (Arc::clone(&self.model), Arc::clone(&self.host)),
-            },
-            None => (Arc::clone(&self.model), Arc::clone(&self.host)),
-        };
+        // The model and tools are adapted at the seams core calls
+        // through (see `crate::tracing`): each call a span under this
+        // turn's span, by ambient context. The adapters exist only
+        // for this drive; dropping them after costs nothing the next
+        // turn does not rebuild.
+        let (model, host): (Arc<dyn Model>, Arc<dyn ToolHost>) = (
+            Arc::new(crate::tracing::SpanModel::new(Arc::clone(&self.model))),
+            Arc::new(crate::tracing::SpanTools::new(Arc::clone(&self.host))),
+        );
         let mut driver = Driver::new(&*model, &*host, &*self.store);
         // Watched, the model is asked to stream; nobody watching, the turn is what it was.
         if watchers.any() {
@@ -642,9 +714,9 @@ impl Turns for Agent {
         {
             Ok(outcome) => outcome,
             Err(error) => {
-                if let Some(episode) = episode {
-                    episode.finish(Some(&error.to_string()));
-                }
+                turn_span.record("turn.outcome", "failed");
+                turn_span.record("error", &error.to_string());
+                tracing::event!(name: "turn.settled", target: crate::tracing::TRACE_TARGET, tracing::Level::DEBUG, turn.outcome = "failed", error = error.to_string().as_str());
                 // A turn that failed read nothing: the held rows were never
                 // released, so they stand for the retry — there is no cache
                 // to rebuild.
@@ -669,9 +741,17 @@ impl Turns for Agent {
                 "the summary this turn needed was not recorded; it ran on the unsummarized context"
             );
         }
-        if let Some(episode) = episode {
-            episode.finish(None);
-        }
+        // The turn settled: its final answer (whole, like every content
+        // attribute) rides the episode as `turn.settled`, before the
+        // episode closes — `suspended` when no response reached Done.
+        let suspended = outcome.response.is_none();
+        let answer = outcome
+            .response
+            .as_ref()
+            .map(|response| response.output())
+            .unwrap_or_default();
+        turn_span.record("turn.outcome", if suspended { "suspended" } else { "done" });
+        tracing::event!(name: "turn.settled", target: crate::tracing::TRACE_TARGET, tracing::Level::DEBUG, turn.outcome = if suspended { "suspended" } else { "done" }, turn.answer = answer.as_str());
         // No response means the turn did not reach `Done` — a suspension: the
         // run stopped at a call only its sender can answer, checkpointed
         // with that call open. The answer is then empty — the calls already
@@ -681,7 +761,7 @@ impl Turns for Agent {
         // they stay held — rows standing, exactly as a failed turn leaves
         // them. Releasing rows for a turn that never completed would lose
         // them for good.
-        if outcome.response.is_none() {
+        if suspended {
             return Ok(String::new());
         }
         // The turn saved: the held rows it read have been consumed.
@@ -695,11 +775,6 @@ impl Turns for Agent {
         {
             tracing::warn!(%context, %error, "held arrivals were read but not released; the next turn reads them again");
         }
-        let answer = outcome
-            .response
-            .as_ref()
-            .map(|response| response.output())
-            .unwrap_or_default();
         if !answer.trim().is_empty() {
             self.remember(
                 context,

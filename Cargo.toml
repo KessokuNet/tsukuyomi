@@ -91,6 +91,7 @@ stable-eyre = "0.2"
 thiserror = "2.0.17"
 tokio = { version = "1.48", features = ["macros", "rt-multi-thread", "io-util", "net", "fs", "sync", "time", "process"] }
 tracing = "0.1"
+tracing-core = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # An answer's `messageId`: time-ordered, so a log of answers sorts the way they were made.
 # An id the runtime mints is a ULID: 26 characters of Crockford base32, time-ordered,

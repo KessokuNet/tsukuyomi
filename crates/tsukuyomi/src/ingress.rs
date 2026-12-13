@@ -44,12 +44,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use futures::StreamExt;
 use nats::jetstream::consumer::pull;
 use nats::jetstream::message::AckKind;
 use nats::jetstream::stream::{Config as StreamConfig, RetentionPolicy, StorageType};
 use nats::{HeaderMap, HeaderValue};
-use futures::StreamExt;
 use serde_json::Value;
+use tracing::Instrument;
 use tsukuyomi_store::Memories;
 use tsukuyomi_store::Received;
 
@@ -103,7 +104,11 @@ impl Delivery {
     /// the seam a transport (the real one, or a test's fake) hands the
     /// consumer loop.
     pub fn new(subject: String, payload: Vec<u8>, acker: Arc<dyn Acker>) -> Self {
-        Self { subject, payload, acker }
+        Self {
+            subject,
+            payload,
+            acker,
+        }
     }
 
     /// From a JetStream message: split it here, once, so nothing above
@@ -167,7 +172,8 @@ pub trait Transport: Send + Sync + 'static {
     /// Publish one arrival payload on `subject`, carrying `dedupe_id` as
     /// the broker's short-window dedupe header, and wait until the broker
     /// has kept it.
-    async fn publish(&self, subject: &str, dedupe_id: &str, payload: Vec<u8>) -> Result<(), String>;
+    async fn publish(&self, subject: &str, dedupe_id: &str, payload: Vec<u8>)
+    -> Result<(), String>;
     /// Make the consumer this bus pulls with (`deliver_last` is the test
     /// seam's start position; a fake starts empty and ignores it). Called
     /// once at the head of [`Bus::run`]; an error there ends the run.
@@ -243,7 +249,12 @@ struct JetstreamTransport {
 
 #[async_trait]
 impl Transport for JetstreamTransport {
-    async fn publish(&self, subject: &str, dedupe_id: &str, payload: Vec<u8>) -> Result<(), String> {
+    async fn publish(
+        &self,
+        subject: &str,
+        dedupe_id: &str,
+        payload: Vec<u8>,
+    ) -> Result<(), String> {
         let mut headers = HeaderMap::new();
         headers.insert("Nats-Msg-Id", HeaderValue::from(dedupe_id));
         self.jetstream
@@ -332,7 +343,10 @@ type HandOver = Pin<Box<dyn Future<Output = ()> + Send>>;
 /// The hand-over queue and task of one context. The queue is FIFO by
 /// construction, which is what makes a dispatcher's hand-overs happen in
 /// the order their arrivals were recorded.
-type Dispatcher = (tokio::sync::mpsc::UnboundedSender<HandOver>, tokio::task::JoinHandle<()>);
+type Dispatcher = (
+    tokio::sync::mpsc::UnboundedSender<HandOver>,
+    tokio::task::JoinHandle<()>,
+);
 
 /// One arrival as it travels: the payload is the canonical message itself
 /// (spec: superseded 2026-12-11 — the queue carries the arrival and the row
@@ -499,7 +513,9 @@ impl Bus {
         let payload = serde_json::to_vec(envelope)
             .map_err(|error| format!("encoding an arrival for the bus: {error}"))?;
         let dedupe_id = envelope.dedupe_id();
-        self.transport.publish(Envelope::subject(), &dedupe_id, payload).await
+        self.transport
+            .publish(Envelope::subject(), &dedupe_id, payload)
+            .await
     }
 
     /// Publish a retry of an arrival the bus already kept: same envelope
@@ -515,7 +531,9 @@ impl Bus {
         // The transport's error wording is the publish path's ("publishing
         // an arrival to the bus"); the retry this was distinguished only
         // in that log line — the suffixed id above is the behavior.
-        self.transport.publish(Envelope::subject(), &dedupe_id, payload).await
+        self.transport
+            .publish(Envelope::subject(), &dedupe_id, payload)
+            .await
     }
 
     /// Run the ingress consumer until `stop` turns true: pull up to eight,
@@ -644,29 +662,67 @@ impl Bus {
             Ok(envelope) => envelope,
             Err(error) => {
                 tracing::warn!(%error, subject, "a bus message is not an arrival; it is terminated");
-                match delivery.term().await {
-                    Ok(()) => tracing::debug!(subject, outcome = "term_acked", "a bus message termination was acked"),
-                    Err(error) => tracing::debug!(%error, subject, outcome = "term_ack_failed", "a bus message termination could not be acked"),
-                }
+                let (outcome, term_error) = match delivery.term().await {
+                    Ok(()) => {
+                        tracing::debug!(
+                            subject,
+                            outcome = "term_acked",
+                            "a bus message termination was acked"
+                        );
+                        ("term_acked", String::new())
+                    }
+                    Err(term_error) => {
+                        tracing::debug!(%term_error, subject, outcome = "term_ack_failed", "a bus message termination could not be acked");
+                        ("term_ack_failed", term_error.to_string())
+                    }
+                };
+                tracing::event!(name: "ingress.term", target: crate::tracing::TRACE_TARGET, tracing::Level::DEBUG, trace.episode_name = "ingress", ingress.outcome = outcome, ingress.subject = subject.as_str(), error = term_error.as_str());
                 return None;
             }
         };
+        let ingress_span = tracing::debug_span!(
+            target: crate::tracing::TRACE_TARGET,
+            "ingress",
+            trace.episode = true,
+            trace.conversation = envelope.context.as_str()
+        );
+        if let Some(id) = &envelope.message.message_id {
+            ingress_span.record("ingress.message_id", id.as_str());
+        }
         let incoming = Received::new(
             envelope.message.message_id.clone(),
             envelope.message.person().map(str::to_string),
             envelope.message.text(),
             envelope.message.addressed(),
         );
-        let recorded = match self.recorder.record_ingress(&envelope.context, &incoming).await {
+        let recorded = match self
+            .recorder
+            .record_ingress(&envelope.context, &incoming)
+            .await
+        {
             Ok(recorded) => recorded,
             Err(error) => {
                 // Nothing was kept, so nothing may be acked: nak and let the
                 // broker bring it again once the store is back.
                 tracing::warn!(%error, context = envelope.context.as_str(), "an arrival could not be recorded; it is nacked for redelivery");
-                match delivery.nak(Some(Duration::from_secs(1))).await {
-                    Ok(()) => tracing::debug!(context = envelope.context.as_str(), outcome = "nak_acked", "an unrecorded arrival's nak was acked"),
-                    Err(error) => tracing::debug!(%error, context = envelope.context.as_str(), outcome = "nak_ack_failed", "an unrecorded arrival's nak could not be acked"),
-                }
+                let why = error.to_string();
+                let outcome = match delivery.nak(Some(Duration::from_secs(1))).await {
+                    Ok(()) => {
+                        tracing::debug!(
+                            context = envelope.context.as_str(),
+                            outcome = "nak_acked",
+                            "an unrecorded arrival's nak was acked"
+                        );
+                        "nak_acked"
+                    }
+                    Err(error) => {
+                        tracing::debug!(%error, context = envelope.context.as_str(), outcome = "nak_ack_failed", "an unrecorded arrival's nak could not be acked");
+                        "nak_ack_failed"
+                    }
+                };
+                tracing::event!(name: "ingress.nak", target: crate::tracing::TRACE_TARGET, parent: &ingress_span, tracing::Level::DEBUG, ingress.outcome = outcome, ingress.state = "unrecorded", error = why.as_str());
+                ingress_span.record("error", why.as_str());
+                drop(ingress_span);
                 return None;
             }
         };
@@ -677,13 +733,29 @@ impl Bus {
             settled = recorded.settled(),
             "an arrival was recorded"
         );
+        tracing::event!(name: "ingress.recorded", target: crate::tracing::TRACE_TARGET, parent: &ingress_span, tracing::Level::DEBUG, ingress.has_key = recorded.key.is_some(), ingress.state = recorded.state.to_string().as_str(), ingress.settled = recorded.settled());
         if recorded.settled() {
             // A redelivery of a finished arrival: the row says settled, the
             // gate already decided — ack without handing anything over.
-            match delivery.ack().await {
-                Ok(()) => tracing::debug!(context = envelope.context.as_str(), outcome = "ack", "a settled arrival redelivery was acked"),
-                Err(error) => tracing::debug!(%error, context = envelope.context.as_str(), outcome = "ack_failed", "a settled arrival redelivery could not be acked"),
+            let (outcome, why) = match delivery.ack().await {
+                Ok(()) => {
+                    tracing::debug!(
+                        context = envelope.context.as_str(),
+                        outcome = "ack",
+                        "a settled arrival redelivery was acked"
+                    );
+                    ("ack", String::new())
+                }
+                Err(error) => {
+                    tracing::debug!(%error, context = envelope.context.as_str(), outcome = "ack_failed", "a settled arrival redelivery could not be acked");
+                    ("ack_failed", error.to_string())
+                }
+            };
+            tracing::event!(name: "ingress.ack", target: crate::tracing::TRACE_TARGET, parent: &ingress_span, tracing::Level::DEBUG, ingress.outcome = outcome, error = why.as_str());
+            if !why.is_empty() {
+                ingress_span.record("error", why.as_str());
             }
+            drop(ingress_span);
             return None;
         }
         let key = recorded.key.clone();
@@ -700,6 +772,7 @@ impl Bus {
         // their rows were written, while other contexts' dispatchers run
         // their own hand-overs meanwhile.
         let returned_context = context.clone();
+        let instrument_span = ingress_span.clone();
         let hand_over = async move {
             let slot = match hub.ask(context.clone(), arrival).await {
                 Ok(slot) => slot,
@@ -708,13 +781,28 @@ impl Bus {
                     // redelivers, and the row's key dedupes the replay. Mark
                     // the row failed so a later read names what happened.
                     tracing::warn!(%error, context = context_name.as_str(), "the hub refused a recorded arrival; it is nacked for redelivery");
+                    let why = error.to_string();
+                    tracing::event!(name: "ingress.handover", target: crate::tracing::TRACE_TARGET, tracing::Level::DEBUG, ingress.outcome = "refused", error = why.as_str());
                     if let Some(keys) = key.as_ref().map(|value| vec![value.clone()]) {
                         let _ = recorder.settle_ingress(&keys, "failed").await;
                     }
-                    match delivery.nak(Some(Duration::from_secs(1))).await {
-                        Ok(()) => tracing::debug!(context = context_name.as_str(), outcome = "nak_acked", "a refused arrival's nak was acked"),
-                        Err(error) => tracing::debug!(%error, context = context_name.as_str(), outcome = "nak_ack_failed", "a refused arrival's nak could not be acked"),
-                    }
+                    let outcome = match delivery.nak(Some(Duration::from_secs(1))).await {
+                        Ok(()) => {
+                            tracing::debug!(
+                                context = context_name.as_str(),
+                                outcome = "nak_acked",
+                                "a refused arrival's nak was acked"
+                            );
+                            "nak_acked"
+                        }
+                        Err(error) => {
+                            tracing::debug!(%error, context = context_name.as_str(), outcome = "nak_ack_failed", "a refused arrival's nak could not be acked");
+                            "nak_ack_failed"
+                        }
+                    };
+                    tracing::event!(name: "ingress.nak", target: crate::tracing::TRACE_TARGET, tracing::Level::DEBUG, ingress.outcome = outcome, error = why.as_str());
+                    ingress_span.record("error", why.as_str());
+                    drop(ingress_span);
                     return;
                 }
             };
@@ -722,10 +810,28 @@ impl Bus {
             // row dedupes); a crash after it but before the turn ends strands
             // the row `received` until a re-publish — the stated contract
             // (parity), not a silent loss: the record stands.
-            if let Err(error) = delivery.ack().await {
-                tracing::warn!(%error, context = context_name.as_str(), "a handed-over arrival could not be acked");
-            } else {
-                tracing::debug!(context = context_name.as_str(), outcome = "ack", "a handed-over arrival was acked");
+            {
+                let (outcome, why) = match delivery.ack().await {
+                    Ok(()) => {
+                        tracing::debug!(
+                            context = context_name.as_str(),
+                            outcome = "ack",
+                            "a handed-over arrival was acked"
+                        );
+                        ("accepted", String::new())
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, context = context_name.as_str(), "a handed-over arrival could not be acked");
+                        ("ack_failed", error.to_string())
+                    }
+                };
+                tracing::event!(name: "ingress.handover", target: crate::tracing::TRACE_TARGET, tracing::Level::DEBUG, ingress.outcome = outcome, error = why.as_str());
+                if !why.is_empty() {
+                    // The ack outcome is its own event too, mirroring the
+                    // settled-redelivery path above.
+                    tracing::event!(name: "ingress.ack", target: crate::tracing::TRACE_TARGET, tracing::Level::DEBUG, ingress.outcome = "ack_failed", error = why.as_str());
+                    ingress_span.record("error", why.as_str());
+                }
             }
             // Fan out: the settle-waiter owns the slot to the end of its turn;
             // the dispatcher moves to the context's next hand-over meanwhile.
@@ -736,28 +842,39 @@ impl Bus {
             // from the store handle it holds. Exit before that write and
             // the row stands `received` over a turn the store already
             // recorded: stale bookkeeping, never a lost arrival.
+            let waiter_span = ingress_span.clone();
+            let waiter_record = ingress_span.clone();
             tokio::spawn(async move {
-                let state = match slot.await {
-                    Ok(Ok(_)) => "settled",
+                let (state, why) = match slot.await {
+                    Ok(Ok(_)) => ("settled", None),
                     Ok(Err(reason)) => {
                         tracing::warn!(%reason, context = context_name, "an arrival's turn failed; its row stands failed for the retry's key");
-                        "failed"
+                        ("failed", Some(reason.to_string()))
                     }
                     Err(_) => {
                         tracing::warn!(context = context_name, "an arrival's turn ended without an answer; its row stands failed");
-                        "failed"
+                        ("failed", Some("the turn ended without an answer".to_string()))
                     }
                 };
+                let mut kept = true;
                 if let Some(keys) = key.as_ref().map(|value| vec![value.clone()])
                     && let Err(error) = recorder.settle_ingress(&keys, state).await
                 {
                     tracing::warn!(%error, context = context_name, "an arrival's settle was not kept");
+                    kept = false;
                 }
-            });
+                let why_text = why.as_deref().unwrap_or_default();
+                tracing::event!(name: "ingress.settled", target: crate::tracing::TRACE_TARGET, tracing::Level::DEBUG, ingress.state = state, ingress.kept = kept, error = why_text);
+                if let Some(why) = &why {
+                    waiter_record.record("error", why.as_str());
+                }
+            }.instrument(waiter_span));
         };
-        Some((returned_context, Box::pin(hand_over)))
+        Some((
+            returned_context,
+            Box::pin(hand_over.instrument(instrument_span)),
+        ))
     }
-
 }
 
 #[cfg(test)]

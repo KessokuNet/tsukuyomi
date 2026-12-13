@@ -1,5 +1,8 @@
-//! Traces: one episode per turn, its spans inside it, read back for the
-//! `/trace` stream.
+//! Traces: one episode per traced unit of the bot's life — a turn, an
+//! intake batch, an ingress delivery, a judge decision, a firing, a
+//! task — its spans inside it, read back for the `/trace` stream. The
+//! same rows are the stream's replay memory; the live push rides the
+//! writer in-process (see `tsukuyomi::tracing`), never this reader.
 //!
 //! The schema (0004) has been here since the first migrations — `trace` and
 //! `span` rows with the tracer's own hex ids — and until now nothing wrote
@@ -12,8 +15,8 @@
 //!   finishes the trace at the turn's end. A judge-declined batch is a
 //!   `wake` trace with no turn inside it. Span attributes carry facts
 //!   (names, timings, usage, outcomes) and, on `model.call`/`tool.call`
-//!   spans, the content truncated by the writer — the request projection,
-//!   reasoning, reply, tool arguments and results (a result as the host
+//!   spans, the outputs stored whole by the writer — reasoning, reply,
+//!   tool arguments and results, never requests (a result as the host
 //!   returned it; the toolserver leg's results are masked
 //!   upstream, this process's own tools' results are streamed as returned) — because the `/trace` stream
 //!   is the turn as it streamed, for debugging: behind its bearer token,
@@ -27,33 +30,13 @@
 //! trace write that fails is logged there, never failing the turn).
 
 use chrono::{DateTime, Utc};
-use surrealdb::types::{Datetime, Object, RecordId};
 use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
+use surrealdb::types::{Datetime, Object, RecordId};
 use tsukuyomi_core::{Error, Result};
 
 use crate::model::{Span, SpanStatus, Trace};
 use crate::typed::TypedStore;
-
-/// A tracer id: 128 bits as 32 hex characters, the schema's `trace_id`.
-///
-/// Minted from a ULID plus its counter bytes rather than a new entropy
-/// dependency: uniqueness within a process is what the id is for (the
-/// record key is a ULID of its own, time-ordered for the tail cursor).
-fn hex_id(prefix: &str) -> String {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let ulid = ulid::Ulid::new();
-    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let mut bytes = [0u8; 16];
-    bytes[..10].copy_from_slice(&ulid.to_bytes()[..10]);
-    bytes[10..].copy_from_slice(&n.to_be_bytes()[..6]);
-    format!("{prefix}{}", hex(&bytes))
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
 
 /// One span as the tail reads it: the row, with its tidied times.
 #[derive(Debug, Clone, PartialEq)]
@@ -113,8 +96,11 @@ impl Traces {
 
     /// Open an episode: the `trace` row and its root span, of one piece.
     ///
-    /// Returns the trace record id, the root span's record id, and the
-    /// trace's tracer id. The conversation is linked when `conversation_key` names one
+    /// `trace_id` (32 hex) and `root_span_id` (16 hex) are minted by the
+    /// caller — the tracing layer that owns span identity — so the rows
+    /// it writes carry exactly the ids its live frames name. Returns the
+    /// trace record id, the root span's record id, and the trace's
+    /// tracer id. The conversation is linked when `conversation_key` names one
     /// that exists; an unknown key leaves the link empty rather than
     /// inventing a conversation a trace has no business creating.
     pub async fn begin(
@@ -122,8 +108,10 @@ impl Traces {
         name: &str,
         conversation_key: Option<&str>,
         attributes: Object,
+        trace_id: &str,
+        root_span_id: &str,
     ) -> Result<(RecordId, RecordId, String)> {
-        let trace_id = hex_id("");
+        let trace_id = trace_id.to_string();
         let started = Datetime::now();
         let conversation = match conversation_key {
             Some(key) => self.conversation_id(key).await?,
@@ -162,6 +150,7 @@ impl Traces {
                 None,
                 Object::new(),
                 started,
+                root_span_id,
             )
             .await?;
         self.store
@@ -178,8 +167,9 @@ impl Traces {
         Ok((trace_record, root.0, trace_id))
     }
 
-    /// Record one span inside `trace_record`, returning its record id and
-    /// tracer span id.
+    /// Record one span inside `trace_record` under the caller's minted
+    /// `span_id` (16 hex; see [`Traces::begin`]), returning its record id
+    /// and tracer span id.
     #[allow(clippy::too_many_arguments)]
     pub async fn span(
         &self,
@@ -191,8 +181,9 @@ impl Traces {
         error: Option<String>,
         attributes: Object,
         start: Datetime,
+        span_id: &str,
     ) -> Result<(RecordId, String)> {
-        let span_id = hex_id("")[..16].to_string();
+        let span_id = span_id.to_string();
         let made = self
             .store
             .create(
@@ -298,9 +289,7 @@ impl Traces {
             .bind(("limit", limit as i64))
             .await
             .map_err(store_err("reading traces"))?;
-        let rows: Vec<serde_json::Value> = response
-            .take(0)
-            .map_err(store_err("reading traces"))?;
+        let rows: Vec<serde_json::Value> = response.take(0).map_err(store_err("reading traces"))?;
         let mut episodes = Vec::with_capacity(rows.len());
         for row in rows {
             let Some(id) = row.get("id").and_then(serde_json::Value::as_str) else {
@@ -333,15 +322,13 @@ impl Traces {
             .client()
             .query(
                 "SELECT <string> id AS id, span_id, <string> trace AS trace, \
-                        <string> parent AS parent, name, status, error, attributes, start_at, end_at \
+                        parent.span_id AS parent_span_id, name, status, error, attributes, start_at, end_at \
                  FROM span WHERE trace = type::record('trace', $key) ORDER BY start_at;",
             )
             .bind(("key", record_key(trace_id_record)))
             .await
             .map_err(store_err("reading spans"))?;
-        let rows: Vec<serde_json::Value> = response
-            .take(0)
-            .map_err(store_err("reading spans"))?;
+        let rows: Vec<serde_json::Value> = response.take(0).map_err(store_err("reading spans"))?;
         Ok(rows
             .iter()
             .filter_map(|row| {
@@ -350,7 +337,10 @@ impl Traces {
                     span_id: text(row, "span_id")?,
                     trace_id: String::new(),
                     trace: text(row, "trace")?,
-                    parent: text(row, "parent"),
+                    // The parent's tracer span id (not its record id), so a
+                    // replayed frame names its parent exactly as the live
+                    // frame that started it did.
+                    parent: text(row, "parent_span_id"),
                     name: text(row, "name")?,
                     status: status_of(text(row, "status").as_deref()),
                     error: text(row, "error"),
@@ -384,11 +374,15 @@ fn status_of(text: Option<&str>) -> SpanStatus {
 }
 
 fn text(row: &serde_json::Value, field: &str) -> Option<String> {
-    row.get(field).and_then(serde_json::Value::as_str).map(str::to_string)
+    row.get(field)
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
 }
 
 fn at(row: &serde_json::Value, field: &str) -> Option<DateTime<Utc>> {
-    text(row, field).and_then(|value| DateTime::parse_from_rfc3339(&value).ok()).map(|at| at.with_timezone(&Utc))
+    text(row, field)
+        .and_then(|value| DateTime::parse_from_rfc3339(&value).ok())
+        .map(|at| at.with_timezone(&Utc))
 }
 
 /// A row's `attributes` object as JSON data, `{}` when it is not one.
@@ -406,5 +400,7 @@ fn object(row: &serde_json::Value) -> serde_json::Map<String, serde_json::Value>
 /// The key part of a `<string> id` (`trace:01J…` -> `01J…`), for binding
 /// back through `type::record` without a typed `RecordId` parse.
 fn record_key(id: &str) -> String {
-    id.split_once(':').map(|(_, key)| key.to_string()).unwrap_or_else(|| id.to_string())
+    id.split_once(':')
+        .map(|(_, key)| key.to_string())
+        .unwrap_or_else(|| id.to_string())
 }

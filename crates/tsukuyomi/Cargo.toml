@@ -44,6 +44,7 @@ turul-agent-skills.workspace = true
 stable-eyre.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+tracing-core.workspace = true
 tracing-subscriber.workspace = true
 clap.workspace = true
 dotenvy.workspace = true
