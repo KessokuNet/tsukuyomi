@@ -5,11 +5,12 @@
 # Runners: the cluster's self-hosted kit/pup (labels self-hosted/linux/
 # fedora, default job image forgejo-ci:fedora45). There is no ubuntu-latest
 # runner on this instance — asking for one silently queues forever. The
-# fedora45 image carries node (so checkout works) but neither cargo nor a
-# container client (verified by pulling it): the check job installs the
-# toolchain in-job, and the image job installs a docker client + buildx
-# against the pod's docker-in-docker daemon (the runner runs every job
-# privileged with docker_host automount).
+# fedora45 image carries node (so checkout works) but neither cargo nor
+# podman (verified by pulling it): the check job installs the toolchain
+# in-job; the image job runs privileged in fedora45 with podman installed
+# in-job and its storage on tmpfs (see the image job — nested overlay on
+# the job container's own overlayfs fails on userxattr; tmpfs graphroot +
+# TMPDIR is the fix, native overlay, no vfs anywhere).
 #
 # sccache: backed by the Garage bucket sccache-tsukuyomi at
 # http://garage.garage.svc.cluster.local:3900, region "garage" (Garage signs
@@ -120,37 +121,46 @@ jobs:
     needs: check
     runs-on: [self-hosted, linux, fedora]
     timeout-minutes: 45
+    container:
+      image: git.cappuchino.xyz/kessokunet/forgejo-ci:fedora45
+      options: --privileged
+    env:
+      IMAGE: registry.chi1.cappuchino.xyz/kessokunet/tsukuyomi
+      SCCACHE_BUCKET: sccache-tsukuyomi
+      SCCACHE_ENDPOINT: http://garage.garage.svc.cluster.local:3900
+      SCCACHE_REGION: garage
+      SCCACHE_S3_USE_SSL: "false"
+      SCCACHE_S3_KEY_PREFIX: tsukuyomi
     steps:
       - uses: actions/checkout@v7
 
-      # The job image has no container client, and the runner runs every job
-      # privileged on the docker-in-docker daemon in the same pod
-      # (docker_host automount), so the client and buildx are the job's own
-      # two downloads and the build rides that daemon.
-      - name: docker client and buildx, for the runner's docker-in-docker daemon
+      # Nested podman storage, made native: kernel overlay over the job
+      # container's own overlayfs dies on userxattr ("mounting an overlay
+      # over build context directory: invalid argument" — reproduced
+      # locally), and fuse-overlayfs config is overridden by the vendor
+      # storage.conf.d drop-in. The proven fix is tmpfs under both the
+      # graphroot and TMPDIR: overlay upperdirs on tmpfs accept xattrs,
+      # builds run with the native overlay driver, no vfs anywhere.
+      # (Verified: privileged fedora45 + dnf podman + tmpfs storage
+      # builds and runs a nested image.)
+      - name: podman on tmpfs-backed storage
         run: |
           set -euo pipefail
-          curl -fsSL https://download.docker.com/linux/static/stable/x86_64/docker-29.9.3.tgz |
-            tar -xz --strip-components=1 -C /usr/local/bin docker/docker
-          mkdir -p /usr/local/lib/docker/cli-plugins
-          curl -fsSL https://github.com/docker/buildx/releases/download/v0.39.1/buildx-v0.39.1.linux-amd64 \
-            -o /usr/local/lib/docker/cli-plugins/docker-buildx
-          chmod +x /usr/local/lib/docker/cli-plugins/docker-buildx
-          docker --version
-          docker buildx version
+          dnf install -y podman
+          mkdir -p /var/lib/containers/storage /storage
+          mount -t tmpfs tmpfs /var/lib/containers/storage
+          mount -t tmpfs tmpfs /storage
+          mkdir -p /storage/tmp
+          echo "TMPDIR=/storage/tmp" >> "$GITHUB_ENV"
+          podman --version
+          driver=$(podman info --format '{{.Store.GraphDriverName}}')
+          echo "storage driver: $driver"
+          test "$driver" = overlay
 
-      # The daemon's own builder (the `docker` driver) cannot export a
-      # cache. The container driver is a BuildKit of its own in the daemon,
-      # and it can both read and write the registry cache below.
-      - name: a builder that can keep a cache
-        run: |
-          set -euo pipefail
-          docker buildx create --name tsukuyomi --driver docker-container --bootstrap 2>/dev/null || true
-          docker buildx use tsukuyomi
-          docker buildx inspect --bootstrap
-
-      # The Containerfile reads the cache location from build args and its
-      # credentials from the `sccache_env` secret — never from an ARG/ENV.
+      # The Containerfile reads the cache location from build args and
+      # its credentials from the `sccache_env` secret — never from an
+      # ARG/ENV carried in a layer. build-image.sh turns this file into
+      # that secret via SCCACHE_ENV_FILE.
       - name: sccache credentials, as a build secret and nothing else
         env:
           SCCACHE_AWS_ACCESS_KEY_ID: ${{ secrets.SCCACHE_AWS_ACCESS_KEY_ID }}
@@ -165,49 +175,43 @@ jobs:
           fi
           printf 'AWS_ACCESS_KEY_ID=%s\nAWS_SECRET_ACCESS_KEY=%s\n' \
             "$SCCACHE_AWS_ACCESS_KEY_ID" "$SCCACHE_AWS_SECRET_ACCESS_KEY" > "$RUNNER_TEMP/sccache.env"
+          echo "SCCACHE_ENV_FILE=$RUNNER_TEMP/sccache.env" >> "$GITHUB_ENV"
 
       - name: Build and push the image
         env:
-          IMAGE: registry.chi1.cappuchino.xyz/kessokunet/tsukuyomi
           PUSH_LATEST: ${{ github.ref == 'refs/heads/main' }}
         run: |
           set -euo pipefail
           short=$(git rev-parse --short=7 HEAD)
           long=$(git rev-parse HEAD)
-          tags=(--tag "$IMAGE:sha-$short")
           version=""
+          tags="$IMAGE:sha-$short"
           if [ "${GITHUB_REF_TYPE:-}" = tag ]; then
             version=${GITHUB_REF_NAME#v}
-            tags+=(--tag "$IMAGE:$version")
+            tags="$tags $IMAGE:$version"
           fi
           if [ "$PUSH_LATEST" = "true" ]; then
-            tags+=(--tag "$IMAGE:latest")
+            tags="$tags $IMAGE:latest"
             echo "Publishing $IMAGE:sha-$short and :latest"
           else
             echo "Publishing $IMAGE:sha-$short only: not main, so :latest stays where it is"
           fi
-          cache=(--cache-from "type=registry,ref=$IMAGE:buildcache")
-          cache+=(--cache-to "type=registry,ref=$IMAGE:buildcache,mode=max")
-          docker buildx build "${tags[@]}" "${cache[@]}" \
-            --file Containerfile \
-            --build-arg CARGO_BUILD_JOBS=4 \
+          set -- $tags
+          primary=$1; shift
+          scripts/build-image.sh "$primary" \
+            --cache-from "$IMAGE:buildcache" \
+            --cache-to "$IMAGE:buildcache" \
             --build-arg GIT_SHA="$long" \
-            --build-arg VERSION="$version" \
-            --build-arg SCCACHE_BUCKET=sccache-tsukuyomi \
-            --build-arg SCCACHE_ENDPOINT=http://garage.garage.svc.cluster.local:3900 \
-            --build-arg SCCACHE_REGION=garage \
-            --build-arg SCCACHE_S3_USE_SSL=false \
-            --build-arg SCCACHE_S3_KEY_PREFIX=tsukuyomi \
-            --secret "id=sccache_env,src=$RUNNER_TEMP/sccache.env" \
-            --label "org.opencontainers.image.revision=$long" \
-            --provenance=false --sbom=false \
-            --push .
-          docker buildx imagetools inspect "$IMAGE:sha-$short"
+            --build-arg VERSION="$version"
+          for tag in "$@"; do
+            podman tag "$primary" "$tag"
+          done
+          for tag in "$primary" "$@"; do
+            podman push "$tag"
+          done
+          podman manifest inspect "$IMAGE:sha-$short" >/dev/null
           if [ "$PUSH_LATEST" = "true" ]; then
-            docker buildx imagetools inspect "$IMAGE:latest"
-          fi
-          if [ -n "$version" ]; then
-            docker buildx imagetools inspect "$IMAGE:$version"
+            podman manifest inspect "$IMAGE:latest" >/dev/null
           fi
 
       - name: forget the credentials
