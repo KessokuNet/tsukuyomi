@@ -25,7 +25,7 @@ use tracing::Instrument;
 use tsukuyomi_core::Error;
 use tsukuyomi_store::schedule::{Outcome, Pending, Routine, Schedule};
 
-use crate::channels::{ContextId, Inbox, Message, Part, parts_text};
+use crate::channels::{ContextId, Inbox, Message, Part, parts_text, says_nothing};
 use crate::cron::Cron;
 use crate::platforms::{Platform, Stop, stopped};
 use crate::scheduler::{CronTrigger, NatsTrigger};
@@ -205,7 +205,7 @@ impl crate::channels::ProgressPoster for Poster {
     /// the place — costs a warning naming the place, and nothing else:
     /// never the turn, never its answer, never a retry.
     async fn progress(&self, place: &str, text: &str) {
-        if text.trim().is_empty() || !self.progress_place(place) {
+        if says_nothing(text) || !self.progress_place(place) {
             return;
         }
         if let Err(error) = self.post(place, text).await {
@@ -1321,7 +1321,9 @@ impl Scheduler {
             };
             let outcome = match reply.await {
                 Ok(Ok(answer)) => {
-                    if parts_text(&answer.parts).trim().is_empty() {
+                    // An answer that says nothing — empty, or exactly
+                    // `NO_REPLY` — settles the wake silent and posts nothing.
+                    if says_nothing(&parts_text(&answer.parts)) {
                         Outcome::Silent
                     } else {
                         match poster.post_parts(&wake.place, &answer.parts).await {

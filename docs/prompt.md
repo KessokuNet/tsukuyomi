@@ -119,7 +119,10 @@ This is one conversation, on {platform}, at {here}. Each message in it comes
 headed with its address and who sent it.
 
 What you write at the end of a turn is posted in this conversation, as a message
-of its own. Ending with nothing says nothing, which is often right. To speak anywhere else, use your tools.
+of its own. If you should say nothing in reply — nothing to add, or someone else
+should answer — reply with exactly `NO_REPLY` and nothing else, no punctuation
+and no extra words. That posts nothing, which is often right. To speak anywhere
+else, use your tools.
 Addresses are opaque: copy them from what you were given, never build one.
 
 Skills tell you how to do things here. When the work calls for one, read its
@@ -141,8 +144,10 @@ runs a task per context, so the model sees one conversation on one platform.
 The prompt says which platform; what that platform adds is its skill's to say.
 
 **Every surface replies with the turn's final text** today (Discord, the
-terminal, A2A, `/v1`), and an empty one is not sent, so one reply rule holds. A
-surface where only tool calls reach people would need its own line, keyed on
+terminal, A2A, `/v1`), and an empty one — or one that is exactly `NO_REPLY` —
+is not sent on a chat surface, so one reply rule holds; an A2A/OpenAI caller
+is owed the turn's `Message` and still receives the text verbatim. A surface
+where only tool calls reach people would need its own line, keyed on
 `platform`.
 
 **Stable text in the prompt, changing text in the wake.** The prompt is the

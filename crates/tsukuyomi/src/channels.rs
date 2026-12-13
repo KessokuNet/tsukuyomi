@@ -436,6 +436,34 @@ impl Answer {
     }
 }
 
+/// The whole answer a turn gives when it has nothing to say in reply:
+/// being woken is not speaking, so a woken turn that should say nothing
+/// answers with exactly this word and nothing else (the built-in prompt
+/// says so), and a chat surface posts nothing for it.
+pub const NO_REPLY: &str = "NO_REPLY";
+
+/// Whether an answer text posts nothing on a chat surface: it is empty,
+/// or it is exactly [`NO_REPLY`] once trimmed.
+///
+/// This is the one rule, asked at the places that already drop an empty
+/// answer so `NO_REPLY` reuses that path rather than inventing one:
+/// Discord's posting of a turn's answer, the terminal's print, a Delta
+/// thread's append, a wake's settle in the clock (where silence is
+/// `Outcome::Silent`, not a post), and progress said mid-turn. The
+/// transcript and the trace are untouched — the drive saved the turn and
+/// recorded its answer before any of these ask.
+///
+/// The A2A and OpenAI wires deliberately do not ask: their caller is
+/// owed the turn's `Message` (docs/spec.md, decision 8), so they return
+/// the answer text as it stands, `NO_REPLY` included. Normalizing the
+/// text in the hub instead would have hidden it from those callers (and
+/// not from a streamed turn, whose fragments have already left), which
+/// is why suppression lives at the chat postings, not in [`Answer`].
+pub fn says_nothing(text: &str) -> bool {
+    let trimmed = text.trim();
+    trimmed.is_empty() || trimmed == NO_REPLY
+}
+
 /// What a waiter is handed: the turn's answer, or why the turn failed.
 ///
 /// The failure is a sentence and not the turn's error: it is shared by every waiter, and
@@ -1519,6 +1547,21 @@ mod tests {
     use tokio::time::timeout;
 
     use super::*;
+
+    #[test]
+    fn only_an_answer_that_is_exactly_no_reply_says_nothing() {
+        // The convention the prompt teaches: the word alone, trimmed, is
+        // silence on a chat surface; anything wearing it as text is speech
+        // and posts verbatim.
+        assert!(says_nothing(NO_REPLY));
+        assert!(says_nothing("  NO_REPLY\n"));
+        assert!(says_nothing(""), "an empty answer already said nothing");
+        assert!(!says_nothing("NO_REPLY."), "punctuation makes it a reply");
+        assert!(!says_nothing("NO_REPLY, thanks"));
+        assert!(!says_nothing("thanks\nNO_REPLY"));
+        assert!(!says_nothing("no_reply"), "the word is exact, case and all");
+        assert!(!says_nothing("the deploy is done"));
+    }
 
     /// What a test turn did, in order.
     #[derive(Debug, Clone, PartialEq, Eq)]

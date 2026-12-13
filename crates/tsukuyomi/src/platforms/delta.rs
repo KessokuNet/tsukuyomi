@@ -468,9 +468,10 @@ impl DeltaThread {
                     continue;
                 }
             };
-            // Silence is an answer here too: nothing to say writes no record.
+            // Silence is an answer here too: nothing to say — empty, or
+            // exactly `NO_REPLY` — writes no record.
             let said = answer.text().unwrap_or_default();
-            if said.trim().is_empty() {
+            if crate::channels::says_nothing(said) {
                 continue;
             }
             if let Err(error) = self.append(agent_message(&answer.message_id, said)).await {

@@ -84,7 +84,7 @@ use twilight_model::id::marker::{
 };
 
 use super::{Error, FormSource, Platform, Seen, Stop, incoming, incoming_text, stopped};
-use crate::channels::{FileSource, Part, PartContent, part_text};
+use crate::channels::{FileSource, Part, PartContent, part_text, says_nothing};
 use crate::wire::Wire;
 
 /// The longest message Discord accepts, in characters.
@@ -632,9 +632,9 @@ async fn deliver(
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .first(&answer.message_id);
     let rendered = render_parts(&answer.parts);
-    if !first
-        || (rendered.content.trim().is_empty() && rendered.attachments.is_empty())
-    {
+    // An answer that says nothing — empty, or exactly `NO_REPLY` — posts
+    // nothing; an attachment is speech of its own, so it still posts.
+    if !first || (says_nothing(&rendered.content) && rendered.attachments.is_empty()) {
         return;
     }
     if let Err(error) = post_rendered(

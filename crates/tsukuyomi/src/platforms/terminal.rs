@@ -70,7 +70,9 @@ impl Platform for Terminal {
                             .first(&answer.message_id);
                         let text = answer.text().unwrap_or_default();
                         // A terminal's stdout *is* its wire: this is the answer, not a log.
-                        if first && !text.trim().is_empty() {
+                        // An answer that says nothing — empty, or exactly `NO_REPLY` —
+                        // prints nothing.
+                        if first && !crate::channels::says_nothing(text) {
                             println!(
                                 "{}> {text}",
                                 answer.context_id.as_deref().unwrap_or_default()

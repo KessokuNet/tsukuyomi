@@ -425,6 +425,10 @@ mod tests {
             .unwrap();
         assert!(system.starts_with("This is one conversation."), "{system}");
         assert!(
+            system.contains("reply with exactly `NO_REPLY` and nothing else"),
+            "saying nothing is a word the harness drops, not a post: {system}"
+        );
+        assert!(
             !system.contains("Skills"),
             "no skills, no skill section: {system}"
         );
