@@ -400,7 +400,40 @@ fn mint_hex(chars: usize) -> String {
 
 /// A span/trace attribute map as the store's `Object`.
 fn object_of(attrs: &Value) -> Object {
-    serde_json::from_value(attrs.clone()).unwrap_or_default()
+    // A manual walk, not serde: deserializing JSON into a surreal
+    // `Object` fails in this version, and `unwrap_or_default` then
+    // silently emptied every span's stored attributes — live frames
+    // carried them, replay (the store) did not.
+    let mut out = Object::new();
+    if let Some(map) = attrs.as_object() {
+        for (key, value) in map {
+            out.insert(key.clone(), json_value(value));
+        }
+    }
+    out
+}
+
+/// One JSON value as a SurrealDB value, for `object_of`.
+fn json_value(value: &Value) -> surrealdb::types::Value {
+    use surrealdb::types::{Array, Number, Value as SurrealValue};
+    match value {
+        Value::Null => SurrealValue::Null,
+        Value::Bool(b) => SurrealValue::Bool(*b),
+        Value::Number(n) => SurrealValue::Number(
+            if let Some(i) = n.as_i64() {
+                Number::Int(i)
+            } else if let Some(u) = n.as_u64() {
+                Number::U64(u)
+            } else {
+                Number::Float(n.as_f64().unwrap_or(0.0))
+            },
+        ),
+        Value::String(s) => SurrealValue::String(s.clone()),
+        Value::Array(items) => SurrealValue::Array(Array::from(
+            items.iter().map(json_value).collect::<Vec<_>>(),
+        )),
+        Value::Object(_) => SurrealValue::Object(object_of(value)),
+    }
 }
 
 /// Split a captured field map into (status, error, stored attributes):

@@ -617,7 +617,7 @@ async fn the_layer_persists_and_pushes_what_macros_emit_async() {
     tsukuyomi::schema::sync_memory_bucket(&db)
         .await
         .expect("the schema is applied");
-    let traces = tsukuyomi_store::Traces::new(db);
+    let traces = tsukuyomi_store::Traces::new(db.clone());
     let watchers = Arc::new(TraceWatchers::new());
     let (_id, mut rx) = watchers.register();
     let layer = tsukuyomi::tracing::TraceLayer::new(traces, watchers.clone());
@@ -689,5 +689,28 @@ async fn the_layer_persists_and_pushes_what_macros_emit_async() {
         got[5].body["span"]["attributes"]["turn.outcome"],
         json!("done")
     );
+    // Replay agrees with live: the stored rows carry the recorded
+    // fields too. (The writer's JSON-to-Object conversion used to
+    // drop them silently, leaving live frames richer than the store.)
+    let stored = tsukuyomi_store::Traces::new(db)
+        .since(Utc::now() - TimeDelta::minutes(5), 10)
+        .await
+        .expect("the stored episodes");
+    let episode = stored
+        .iter()
+        .find(|e| e.name == "turn")
+        .expect("the turn episode stored");
+    let root = episode
+        .spans
+        .iter()
+        .find(|s| s.name == "turn")
+        .expect("the root span stored");
+    assert_eq!(root.attributes.get("turn.outcome"), Some(&json!("done")));
+    let settled = episode
+        .spans
+        .iter()
+        .find(|s| s.name == "turn.settled")
+        .expect("the settled span stored");
+    assert_eq!(settled.attributes.get("turn.answer"), Some(&json!("hi")));
     watchers.unregister(_id);
 }
