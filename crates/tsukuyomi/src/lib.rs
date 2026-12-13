@@ -63,6 +63,7 @@ pub mod config;
 pub mod cron;
 pub mod embed;
 pub mod extract;
+pub mod form_tools;
 pub mod decision;
 pub mod decisions;
 pub mod judge;

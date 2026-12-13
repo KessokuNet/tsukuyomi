@@ -44,6 +44,7 @@ use crate::config::{ApiType, Config, ExtractSetting, JudgeSetting, SchedulerBack
 use crate::scheduler::NatsTrigger;
 use crate::embed::{Embed, Embedder, sweep};
 use crate::extract::Extractor;
+use crate::form_tools::FormTools;
 use crate::judge::Judge;
 use crate::decision::DecisionTools;
 use crate::memory::MemoryTools;
@@ -80,8 +81,12 @@ pub async fn run(config: &Config) -> Result<()> {
     // serves `/trace` reads. `Surreal<Any>` is the SDK's any-engine client
     // `typed::connect` hands back.
     let traces = tsukuyomi_store::Traces::new(runs.client());
+    // Runtime-created forms (0030): one handle, shared by Discord's form
+    // source (what a click opens) and the `form` tool (what creates them).
+    // Built before the platforms so Discord gets it folder or no folder.
+    let forms = tsukuyomi_store::Forms::new(runs.client());
     let store = Arc::new(SurrealRunStore::new(address));
-    let platforms = platforms(config, Arc::clone(&store), traces.clone()).await?;
+    let platforms = platforms(config, Arc::clone(&store), traces.clone(), forms.clone()).await?;
     // The bot always has its database, so it always has its memory: the prompt says so, and
     // the tools are there to make that true.
     let prompt = config.prompt()?.with_memory(true);
@@ -183,7 +188,10 @@ pub async fn run(config: &Config) -> Result<()> {
         Some(trigger) => wake_tools.with_trigger(trigger.clone() as Arc<dyn crate::scheduler::CronTrigger>),
         None => wake_tools,
     };
-    let tools = Arc::new(wake_tools);
+    // Runtime-created forms beside them: the `form` tool over the same
+    // store handle Discord opens stored forms through, so a form the agent
+    // puts is what the next `form:<name>` click opens.
+    let tools = Arc::new(FormTools::new(forms, Arc::new(wake_tools)));
     // Calling another agent, beside them: the `a2a` tool over `[a2a.peers.*]`.
     // With no peer configured it advertises nothing (see `A2aTools`).
     let tools: Arc<dyn tsukuyomi_core::ToolHost> = Arc::new(
@@ -434,6 +442,7 @@ async fn platforms(
     config: &Config,
     store: Arc<SurrealRunStore>,
     traces: tsukuyomi_store::Traces,
+    forms: tsukuyomi_store::Forms,
 ) -> Result<Vec<Arc<dyn Platform>>> {
     let user = std::env::var("USER").unwrap_or_else(|_| "you".to_string());
     let mut platforms: Vec<Arc<dyn Platform>> = vec![Arc::new(Terminal::new(user))];
@@ -452,7 +461,9 @@ async fn platforms(
         );
     }
     if let Some(token) = config.discord()? {
-        let mut discord = Discord::new(token).with_admins(config.admins().to_vec());
+        let mut discord = Discord::new(token)
+            .with_admins(config.admins().to_vec())
+            .with_form_source(Arc::new(StoredForms(forms)));
         if let Some(folder) = config.folder() {
             discord = discord.with_forms(folder.join("forms"));
         }
@@ -672,6 +683,24 @@ fn prefix_tokens(prompt: &crate::prompt::Prompt, tools: &[ToolDef]) -> u64 {
         bytes += serde_json::to_string(&tool.parameters).map(|schema| schema.len() as u64).unwrap_or(0);
     }
     bytes / 4
+}
+
+/// Discord's stored-forms source over the store's form rows: the glue
+/// between the platform seam (`platforms::FormSource`, modal text by name)
+/// and the store handle, keeping the platform itself store-free. A store
+/// refusal is the source not answering, said as such; an absent form is
+/// `None`, the platform's cue to fall back to the folder file.
+struct StoredForms(tsukuyomi_store::Forms);
+
+#[async_trait]
+impl crate::platforms::FormSource for StoredForms {
+    async fn form(&self, name: &str) -> Result<Option<String>, crate::platforms::Error> {
+        self.0
+            .get(name)
+            .await
+            .map(|form| form.map(|form| form.modal))
+            .map_err(|error| -> crate::platforms::Error { error.to_string().into() })
+    }
 }
 
 /// No tools of a server's: what runs under the channel actions when there is no tool server.
