@@ -24,7 +24,7 @@ use serde::Deserialize;
 use stable_eyre::eyre::{Context, Result, bail};
 use tsukuyomi_store::{Auth, DEFAULT_URL, SurrealConfig};
 
-use crate::prompt::{Prompt, shipped, shipped_root, user_scopes};
+use crate::prompt::{Prompt, shipped, shipped_root, skill_dir_scopes, user_scopes};
 
 /// The file, when `TSUKUYOMI_CONFIG` does not name another.
 pub const FILE: &str = "tsukuyomi.toml";
@@ -183,6 +183,15 @@ struct Agent {
     /// The bot's own folder: its `AGENTS.md`, its `skills/` and, if it wants one, its own
     /// `prompt.md.tera` (`prompt.rs`). A relative path is relative to this file's folder.
     folder: Option<PathBuf>,
+    /// Other directories the bot's skills are found in, in the order listed: after the
+    /// bot folder's own `skills/` and before the person's `~/.agents/skills`, so a
+    /// skill found here beats the shipped one of the same name and loses to the bot
+    /// folder's. Each entry is a directory holding skills (`<name>/SKILL.md`), like
+    /// the bot folder's `skills/` itself. A relative path is relative to this file's
+    /// folder, like `folder`; an entry that is not there is skipped, not an error.
+    /// Config file only, like `persona_chars` below: no environment variable.
+    #[serde(default)]
+    skill_dirs: Vec<PathBuf>,
     /// Which entry of `[profiles]` this bot runs on.
     profile: Option<String>,
     /// The bot's admins, each a person address (`discord:@254542844197470209`) or, as allowed,
@@ -688,18 +697,26 @@ impl Config {
         })
     }
 
-    /// What builds the system prompt: the bot's name, its folder and the skills its person
-    /// keeps in `~/.agents/skills`. A folder that is not there, or a template in it that does
-    /// not render, is an error now rather than on the first turn.
+    /// What builds the system prompt: the bot's name, its folder and the skills found
+    /// in `[agent].skill_dirs`, then those its person keeps in `~/.agents/skills`,
+    /// then the ones tsukuyomi ships, last. A folder that is not there, or a template
+    /// in it that does not render, is an error now rather than on the first turn; a
+    /// skill directory that is not there is not — `discover` skips it (see
+    /// `prompt::skill_dir_scopes`).
     pub fn prompt(&self) -> Result<Prompt> {
-        let mut scopes = user_scopes();
-        if let Some(root) = shipped_root() {
+        let mut scopes = skill_dir_scopes(&self.skill_dirs());
+        scopes.extend(user_scopes());
+        let shipped_root = shipped_root();
+        if let Some(root) = &shipped_root {
             scopes
-                .push(shipped(&root).with_context(|| {
+                .push(shipped(root).with_context(|| {
                     format!("writing tsukuyomi's skills to {}", root.display())
                 })?);
         }
         let mut prompt = Prompt::new(self.agent.name.clone(), self.folder(), scopes)?;
+        if let Some(root) = shipped_root {
+            prompt = prompt.with_shipped_root(root);
+        }
         if let Some(chars) = self.agent.persona_chars {
             prompt = prompt.with_persona_chars(chars);
         }
@@ -720,6 +737,20 @@ impl Config {
             Some(home) if folder.is_relative() => home.join(folder),
             _ => folder.clone(),
         })
+    }
+
+    /// The directories `[agent].skill_dirs` names, in the order listed, a relative one
+    /// resolved against this file's folder — exactly as [`Config::folder`] resolves
+    /// the bot folder. Entries are passed through whether or not they exist yet.
+    pub fn skill_dirs(&self) -> Vec<PathBuf> {
+        self.agent
+            .skill_dirs
+            .iter()
+            .map(|dir| match &self.home {
+                Some(home) if dir.is_relative() => home.join(dir),
+                _ => dir.clone(),
+            })
+            .collect()
     }
 
     /// The profile this bot runs on, with the provider it names.
@@ -1275,6 +1306,29 @@ mod tests {
         assert_eq!(resolved.profile, "coder");
         assert_eq!(resolved.endpoint, Some("https://b.example"));
         assert_eq!(resolved.model, "c/d");
+    }
+
+    #[test]
+    fn skill_dirs_resolve_against_the_config_files_folder_like_the_bot_folder() {
+        // `home` is only set by `from_file`, so this reads a real file: a relative
+        // entry joins the file's folder, an absolute one stands as written, and the
+        // listed order is kept (it is the scopes' order).
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("tsukuyomi.toml");
+        std::fs::write(
+            &path,
+            "[agent]\nskill_dirs = [\"extra\", \"/opt/skills\", \"more/shared\"]\n",
+        )
+        .unwrap();
+        let config = Config::from_file(&path).expect("the file reads");
+        assert_eq!(
+            config.skill_dirs(),
+            [
+                folder.path().join("extra"),
+                PathBuf::from("/opt/skills"),
+                folder.path().join("more/shared"),
+            ]
+        );
     }
 
     #[test]

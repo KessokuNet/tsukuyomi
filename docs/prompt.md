@@ -46,11 +46,14 @@ Passed over: `agent-skills` (parse and validate, no discovery or catalog),
 **Where they are found**, in order, the first `name` winning:
 
 1. the bot folder's `skills/` (a bot may write skills for itself);
-2. `~/.agents/skills/`, the skills its person keeps for every agent (not
+2. `[agent].skill_dirs`, the extra directories the config lists, in order
+   (relative to the config file; one that is not there is skipped);
+3. `~/.agents/skills/`, the skills its person keeps for every agent (not
    `~/.claude/skills`, which is one coding tool's own);
-3. the skills tsukuyomi ships (`crates/tsukuyomi/skills/`), compiled in and
+4. the skills tsukuyomi ships (`crates/tsukuyomi/skills/`), compiled in and
    written out at start to `$XDG_CACHE_HOME/tsukuyomi/skills` (else
-   `~/.cache/tsukuyomi/skills`) so `read` can open them.
+   `~/.cache/tsukuyomi/skills`) so `read` can open them — and written out
+   again if that write-out disappears while the bot runs.
 
 A skill whose front matter has `metadata: platform: <name>` (the standard
 `metadata` map) is listed only in that platform's conversations.

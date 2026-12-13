@@ -42,8 +42,9 @@ pub const DEFAULT_PERSONA_CHARS: usize = 4_000;
 /// The catalog is always-loaded context. A host with dozens of skills would otherwise
 /// spend thousands of tokens before the conversation starts; a bot that needs a longer
 /// list raises the limit in config. Skills are listed in discovery order — the bot
-/// folder's own first, then the person's, then the shipped — and the cut tail is
-/// replaced by one line saying how many were left out.
+/// folder's own first, then any configured skill directories, then the person's,
+/// then the shipped — and the cut tail is replaced by one line saying how many
+/// were left out.
 pub const DEFAULT_MAX_SKILLS: usize = 24;
 
 use tera::{Context, Tera};
@@ -70,6 +71,11 @@ pub struct Prompt {
     persona_chars: usize,
     /// How many skills the catalog lists at most.
     max_skills: usize,
+    /// Where the shipped skills were written out, when this prompt carries them: if
+    /// that write-out disappears mid-run (the cache is wiped), it is written again
+    /// before the next catalog is built, rather than the shipped skills silently
+    /// vanishing until a restart.
+    shipped_root: Option<PathBuf>,
     /// The last `AGENTS.md` that could be read, so a file caught mid-save costs a warning
     /// rather than the bot's whole persona.
     last: Mutex<Option<String>>,
@@ -109,6 +115,7 @@ impl Prompt {
             memory: false,
             persona_chars: DEFAULT_PERSONA_CHARS,
             max_skills: DEFAULT_MAX_SKILLS,
+            shipped_root: None,
             last: Mutex::new(None),
         };
         prompt.build(Some("discord"), Some("discord:#0"), true, None)?;
@@ -132,6 +139,22 @@ impl Prompt {
     /// prompt then has no skill section at all.
     pub fn with_max_skills(mut self, count: usize) -> Self {
         self.max_skills = count;
+        self
+    }
+
+    /// The shipped skills live at `root` (see [`shipped`]): remember it, so a write-out
+    /// that disappears mid-run is written again before the next catalog, and make sure
+    /// its scope is among `scopes` — last, so a skill of the bot's own, a configured
+    /// directory's or its person's by the same name still wins. A caller that already
+    /// pushed [`shipped`]'s scope gets no second one.
+    pub fn with_shipped_root(mut self, root: PathBuf) -> Self {
+        if !self.scopes.iter().any(|scope| scope.root == root) {
+            self.scopes.push(Scope {
+                kind: ScopeKind::User,
+                root: root.clone(),
+            });
+        }
+        self.shipped_root = Some(root);
         self
     }
 
@@ -267,6 +290,7 @@ impl Prompt {
     /// The catalog for a conversation on `platform`: every skill, less those that belong to
     /// another platform.
     fn skills(&self, platform: Option<&str>, loud: bool) -> Option<String> {
+        self.ensure_shipped(loud);
         let own = self.folder.iter().map(|folder| Scope {
             kind: ScopeKind::Project,
             root: folder.join("skills"),
@@ -312,6 +336,49 @@ impl Prompt {
         }
         catalog
     }
+
+    /// Write the shipped skills out again when their write-out has gone missing since
+    /// start: the files are compiled in, so putting them back is always possible, and
+    /// a failure to do so is a warning here (loud at start, quiet per turn, like a
+    /// skill left out below) rather than a turn lost to it.
+    fn ensure_shipped(&self, loud: bool) {
+        let Some(root) = &self.shipped_root else {
+            return;
+        };
+        if SHIPPED
+            .iter()
+            .all(|(name, _)| root.join(name).join("SKILL.md").is_file())
+        {
+            return;
+        }
+        let path = root.display();
+        match shipped(root) {
+            Ok(_) => {}
+            Err(error) if loud => {
+                tracing::warn!(%path, %error, "the shipped skills cannot be written out again");
+            }
+            Err(error) => {
+                tracing::debug!(%path, %error, "the shipped skills cannot be written out again");
+            }
+        }
+    }
+}
+
+/// The directories `[agent].skill_dirs` names, in the order it lists them, as scopes
+/// after the bot folder's own and before the person's — so a skill found there beats
+/// the shipped one of the same name, and the bot folder's still beats it (the folder's
+/// scope is `Project`, these are `User`, and `discover` ranks `Project` first, keeping
+/// this order among the rest). A directory that is not there is passed through as it
+/// stands: `discover` skips a missing root silently, on this turn and every turn, so
+/// one created later is picked up without a restart; a directory that is there but
+/// unreadable is `discover`'s own diagnostic to report, not a refusal at start.
+pub fn skill_dir_scopes(dirs: &[PathBuf]) -> Vec<Scope> {
+    dirs.iter()
+        .map(|dir| Scope {
+            kind: ScopeKind::User,
+            root: dir.clone(),
+        })
+        .collect()
 }
 
 /// The skills a person keeps for every agent they run: `~/.agents/skills`. Not
@@ -408,7 +475,13 @@ mod tests {
     }
 
     fn skill(base: &Path, name: &str, description: &str) {
-        let dir = base.join("skills").join(name);
+        skill_at(&base.join("skills"), name, description);
+    }
+
+    /// A skill rooted at `root` itself: `root/<name>/SKILL.md`, as a configured skill
+    /// directory or a shipped write-out holds them.
+    fn skill_at(root: &Path, name: &str, description: &str) {
+        let dir = root.join(name);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             dir.join("SKILL.md"),
@@ -525,6 +598,86 @@ mod tests {
         assert!(system.contains("Kept by the bot."), "{system}");
         assert!(!system.contains("Kept by the user."), "{system}");
         assert!(system.contains("Only the user has this."), "{system}");
+    }
+
+    #[test]
+    fn a_configured_skill_dir_is_listed_and_the_folder_and_it_beat_the_shipped() {
+        // The order `Config::prompt` builds: folder, configured dirs, the person's,
+        // the shipped last. Proven against same-named skills at every step: `memory`
+        // for folder-over-configured, `discord` (which the folder does not have) for
+        // configured-over-shipped, and `notes` for configured-over-the-person's.
+        let folder = tempfile::tempdir().unwrap();
+        let extra = tempfile::tempdir().unwrap();
+        let user = tempfile::tempdir().unwrap();
+        let shipped_to = tempfile::tempdir().unwrap();
+        skill(folder.path(), "memory", "Kept by the bot.");
+        skill_at(extra.path(), "memory", "Kept in a configured dir.");
+        skill_at(extra.path(), "discord", "The configured discord.");
+        skill_at(extra.path(), "notes", "Kept in a configured dir.");
+        skill(user.path(), "notes", "Kept by the user.");
+        let mut scopes = skill_dir_scopes(&[extra.path().to_path_buf()]);
+        scopes.push(Scope {
+            kind: ScopeKind::User,
+            root: user.path().join("skills"),
+        });
+        scopes.push(shipped(shipped_to.path()).unwrap());
+        let prompt = Prompt::new(None, Some(folder.path().into()), scopes).unwrap();
+        let system = prompt.system(Some("discord")).unwrap();
+        assert!(system.contains("Kept by the bot."), "{system}");
+        assert!(
+            system.contains("The configured discord."),
+            "a configured dir beats the shipped skill of the same name: {system}"
+        );
+        assert!(
+            system.contains("<name>\nnotes\n</name>")
+                && system.contains("Kept in a configured dir."),
+            "a skill only an extra dir has is listed, beating the person's: {system}"
+        );
+        assert!(!system.contains("Kept by the user."), "{system}");
+    }
+
+    #[test]
+    fn a_missing_configured_skill_dir_is_skipped_not_refused() {
+        // `discover` skips a missing root silently; pinning it here so a configured
+        // dir that does not exist yet neither stops the bot nor is treated as an
+        // error at start.
+        let folder = tempfile::tempdir().unwrap();
+        skill(folder.path(), "notes", "Only the bot has this.");
+        let missing = folder.path().join("nowhere");
+        let scopes = skill_dir_scopes(&[missing]);
+        let system = Prompt::new(None, Some(folder.path().into()), scopes)
+            .unwrap()
+            .system(None)
+            .unwrap();
+        assert!(system.contains("Only the bot has this."), "{system}");
+    }
+
+    #[test]
+    fn the_shipped_skills_are_written_out_again_when_their_write_out_disappears() {
+        // The breakage this pins: the shipped write-out lives in a cache dir, and if
+        // it is wiped mid-run the compiled-in skills vanished from the catalog until
+        // a restart. The prompt now remembers the shipped root and rewrites it.
+        let shipped_to = tempfile::tempdir().unwrap();
+        let scopes = vec![shipped(shipped_to.path()).unwrap()];
+        let prompt = Prompt::new(None, None, scopes)
+            .unwrap()
+            .with_shipped_root(shipped_to.path().to_path_buf());
+        assert!(
+            prompt
+                .system(None)
+                .unwrap()
+                .contains("<name>\nmemory\n</name>")
+        );
+        std::fs::remove_dir_all(shipped_to.path()).unwrap();
+        let system = prompt.system(None).unwrap();
+        assert!(
+            system.contains("<name>\nmemory\n</name>"),
+            "the shipped skill is back in the catalog: {system}"
+        );
+        assert!(
+            shipped_to.path().join("discord").join("SKILL.md").is_file(),
+            "and the write-out itself was restored"
+        );
     }
 
     #[test]
