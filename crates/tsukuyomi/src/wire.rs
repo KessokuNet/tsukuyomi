@@ -416,21 +416,39 @@ impl Wire {
     }
 }
 
-/// An SDK message's parts as canonical parts: text verbatim, data as data.
-///
-/// Files — raw bytes or a URL — are refused rather than dropped: a turn that silently lost
-/// an attachment would answer a message nobody sent. (A platform this process
-/// runs hands its attachments straight to [`Wire::deliver`] as canonical file
-/// parts instead.)
+/// An SDK message's parts as canonical parts: text verbatim, data as data,
+/// a file — raw bytes or a URL, with its filename and media type — as a
+/// canonical file part. Nothing is dropped silently: an image file reaches
+/// the model as image content at turn start (`crate::agent`), any other
+/// file as the `[file: …]` line naming it, exactly as a platform's own
+/// attachments travelling straight to [`Wire::deliver`] do — and raw bytes
+/// past [`MAX_INLINE_FILE_BYTES`](crate::channels::MAX_INLINE_FILE_BYTES)
+/// are refused by name, the one bound this ingress imposes.
 fn parts(message: &Message) -> Result<Vec<crate::channels::Part>, A2AError> {
     let mut converted = Vec::with_capacity(message.parts.len());
     for part in &message.parts {
         let content = match &part.content {
             PartContent::Text(text) => crate::channels::PartContent::Text(text.clone()),
             PartContent::Data(value) => crate::channels::PartContent::Data(value.clone()),
-            PartContent::Raw(_) | PartContent::Url(_) => {
-                return Err(A2AError::content_type_not_supported());
+            PartContent::Raw(bytes) => {
+                if bytes.len() > crate::channels::MAX_INLINE_FILE_BYTES {
+                    return Err(A2AError::invalid_params(format!(
+                        "a file part is {} bytes, over the {}-byte inline limit",
+                        bytes.len(),
+                        crate::channels::MAX_INLINE_FILE_BYTES
+                    )));
+                }
+                crate::channels::PartContent::File(crate::channels::FilePart {
+                    name: part.filename.clone(),
+                    mime_type: part.media_type.clone(),
+                    source: crate::channels::FileSource::Bytes(bytes.clone()),
+                })
             }
+            PartContent::Url(url) => crate::channels::PartContent::File(crate::channels::FilePart {
+                name: part.filename.clone(),
+                mime_type: part.media_type.clone(),
+                source: crate::channels::FileSource::Uri(url.clone()),
+            }),
         };
         converted.push(crate::channels::Part {
             content,
@@ -1270,6 +1288,53 @@ mod tests {
             result: Some("the answer".to_string()),
             error: Some("it broke".to_string()),
         }
+    }
+
+    /// A file on the wire becomes a canonical file part — bytes or URL, with
+    /// its name and type — so an image reaches the turn as image content
+    /// exactly as a platform's own attachment does. Raw bytes past the
+    /// inline bound are refused by name, never silently dropped.
+    #[test]
+    fn a_wire_file_part_becomes_a_canonical_file_part() {
+        let message = Message::new(
+            Role::User,
+            vec![
+                Part::text("look"),
+                Part::raw(b"hi".to_vec())
+                    .with_filename("x.png")
+                    .with_media_type("image/png"),
+                Part::url("https://example.invalid/y.gif")
+                    .with_filename("y.gif")
+                    .with_media_type("image/gif"),
+            ],
+        );
+        let converted = parts(&message).expect("files are converted, not refused");
+        assert_eq!(converted.len(), 3);
+        assert_eq!(converted[0].content, crate::channels::PartContent::Text("look".into()));
+        assert_eq!(
+            converted[1].content,
+            crate::channels::PartContent::File(crate::channels::FilePart {
+                name: Some("x.png".into()),
+                mime_type: Some("image/png".into()),
+                source: crate::channels::FileSource::Bytes(b"hi".to_vec()),
+            })
+        );
+        assert_eq!(
+            converted[2].content,
+            crate::channels::PartContent::File(crate::channels::FilePart {
+                name: Some("y.gif".into()),
+                mime_type: Some("image/gif".into()),
+                source: crate::channels::FileSource::Uri(
+                    "https://example.invalid/y.gif".into()
+                ),
+            })
+        );
+        let oversize = Message::new(
+            Role::User,
+            vec![Part::raw(vec![0u8; crate::channels::MAX_INLINE_FILE_BYTES + 1])],
+        );
+        let refused = parts(&oversize).expect_err("over-cap raw bytes are refused");
+        assert!(refused.to_string().contains("over the"), "{refused}");
     }
 
     /// The wire contract a polling client reads: `historyLength: 0` omits

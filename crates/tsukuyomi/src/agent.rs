@@ -39,7 +39,11 @@ use tracing::Instrument;
 
 use rig_agent::run::RunSpec;
 use rig_core::completion::Document;
-use rig_core::completion::message::{AssistantContent, Message as RigMessage, UserContent};
+use base64::Engine as _;
+use rig_core::completion::message::{
+    AssistantContent, DocumentSourceKind, Image, ImageMediaType, Message as RigMessage,
+    UserContent,
+};
 use tsukuyomi_core::{
     Compacted, ContextBudget, Driver, Error as CoreError, Fragment, Model, RunConfig, RunStore,
     Stop, ToolDef, ToolHost,
@@ -48,7 +52,8 @@ use tsukuyomi_store::verdict::Kept;
 use tsukuyomi_store::{Held, Memories};
 
 use crate::channels::{
-    CompactError, ContextId, Message, PartContent, Role, Steer, TurnError, Turns, Watchers,
+    CompactError, ContextId, FilePart, FileSource, Message, PartContent, Role, Steer, TurnError,
+    Turns, Watchers, extension_mime_type, part_text,
 };
 use crate::judge::{Judge, Line, LineFile, Verdict};
 use crate::prompt::Prompt;
@@ -60,6 +65,14 @@ use crate::rules::Rules;
 const RECENT: usize = 20;
 /// How many declined messages a channel keeps for its next turn.
 const UNREAD: usize = 50;
+/// How many images one turn's user message carries: past this, an image
+/// degrades to the `[file: …]` line it always was, so a burst of attachments
+/// cannot put unbounded image content in one request.
+pub(crate) const MAX_IMAGES: usize = 4;
+/// The largest inline image turned into image content, in bytes: past this
+/// the part degrades to its `[file: …]` line. A URI image is not measured —
+/// its bytes are never fetched, and the provider reads them at its own limit.
+pub(crate) const MAX_IMAGE_BYTES: usize = crate::channels::MAX_INLINE_FILE_BYTES;
 
 /// A bot: the three parts a run needs.
 pub struct Agent {
@@ -340,6 +353,57 @@ impl Agent {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    /// The batch as the rig user message a new run starts from: the same
+    /// words [`Agent::prompt`] assembles, except that an image file part
+    /// becomes image content ([`UserContent::Image`]) in place instead of
+    /// its `[file: …]` line, so the model sees the pixels. A file that is
+    /// not an image, an image past [`MAX_IMAGES`] or [`MAX_IMAGE_BYTES`],
+    /// and every text and data part keep the line they always had,
+    /// byte-for-byte, in the order they arrived. This is the one seam:
+    /// every surface's arrivals are canonical [`Message`]s by here, so
+    /// Discord, A2A and any in-process producer get the same conversion.
+    fn user_message(arrivals: &[Message]) -> RigMessage {
+        let mut content: Vec<UserContent> = Vec::new();
+        let mut lines: Vec<String> = Vec::new();
+        let mut images = 0usize;
+        for arrival in arrivals {
+            let head = [arrival.message_id.as_deref(), arrival.person()]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" ");
+            let mut headed = head.is_empty();
+            for part in &arrival.parts {
+                let image = match &part.content {
+                    PartContent::File(file) if images < MAX_IMAGES => image_content(file),
+                    _ => None,
+                };
+                if let Some(image) = image {
+                    if !headed {
+                        lines.push(format!("[{head}]"));
+                        headed = true;
+                    }
+                    flush_text(&mut content, &mut lines);
+                    content.push(UserContent::Image(image));
+                    images += 1;
+                    continue;
+                }
+                let line = part_text(part);
+                if headed {
+                    lines.push(line);
+                } else {
+                    lines.push(format!("[{head}] {line}"));
+                    headed = true;
+                }
+            }
+        }
+        flush_text(&mut content, &mut lines);
+        if content.is_empty() {
+            content.push(UserContent::text(String::new()));
+        }
+        RigMessage::User { content }
     }
 }
 
@@ -678,6 +742,9 @@ impl Agent {
             if arrived.is_empty() {
                 return None;
             }
+            // Steered arrivals ride the next tool result as text — the
+            // driver's steer is text by construction — so an image among
+            // them degrades to its `[file: …]` line here, never to pixels.
             Some(Self::prompt(&arrived))
         };
         driver = driver.with_steer(&steer_hook);
@@ -693,7 +760,7 @@ impl Agent {
             .drive_with_answers(
                 context.as_str(),
                 &config,
-                Self::prompt(&batch),
+                Self::user_message(&batch),
                 Stop::AtDone,
                 &answers,
             )
@@ -768,6 +835,75 @@ impl Agent {
     }
 }
 
+/// The accumulated text lines as one text block, in place: consecutive
+/// lines join with `\n`, exactly as the text-only prompt joined them.
+fn flush_text(content: &mut Vec<UserContent>, lines: &mut Vec<String>) {
+    if !lines.is_empty() {
+        content.push(UserContent::text(std::mem::take(lines).join("\n")));
+    }
+}
+
+/// A file part as image content, when it is an image this message may carry:
+/// a URI rides as a URL source (never fetched — a Discord CDN URL is valid
+/// at turn time), inline bytes as a base64 source within
+/// [`MAX_IMAGE_BYTES`]. Anything else — a non-image, an empty source, bytes
+/// past the cap — is `None`, and the caller tells it as its `[file: …]` line.
+fn image_content(file: &FilePart) -> Option<Image> {
+    let media_type = image_media_type(file)?;
+    let data = match &file.source {
+        FileSource::Uri(uri) if !uri.trim().is_empty() => {
+            DocumentSourceKind::url(uri.clone())
+        }
+        FileSource::Bytes(bytes)
+            if !bytes.is_empty() && bytes.len() <= MAX_IMAGE_BYTES =>
+        {
+            DocumentSourceKind::base64(base64::engine::general_purpose::STANDARD.encode(bytes))
+        }
+        _ => return None,
+    };
+    Some(Image {
+        data,
+        media_type,
+        detail: None,
+        native: None,
+    })
+}
+
+/// Whether a file part is an image, and its media type when rig has one:
+/// `None` when it is not an image, `Some(None)` for an image rig has no
+/// media type for (AVIF, say). The part's own media type decides, parameters
+/// aside; a part with none falls back to its filename's extension
+/// ([`extension_mime_type`]). A stated non-image type wins over a name.
+fn image_media_type(file: &FilePart) -> Option<Option<ImageMediaType>> {
+    let stated = file.mime_type.as_deref().and_then(|mime| {
+        let mime = mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+        (!mime.is_empty()).then_some(mime)
+    });
+    let mime = match stated {
+        Some(mime) if mime.starts_with("image/") => mime,
+        Some(_) => return None,
+        None => {
+            extension_mime_type(file.name.as_deref().unwrap_or_default())?.to_string()
+        }
+    };
+    Some(media_type_of(&mime))
+}
+
+/// Rig's media type for an image MIME type, `None` when rig has no variant
+/// for it (AVIF): the image still rides, typed by its source alone.
+fn media_type_of(mime: &str) -> Option<ImageMediaType> {
+    Some(match mime {
+        "image/jpeg" | "image/jpg" => ImageMediaType::JPEG,
+        "image/png" => ImageMediaType::PNG,
+        "image/gif" => ImageMediaType::GIF,
+        "image/webp" => ImageMediaType::WEBP,
+        "image/heic" => ImageMediaType::HEIC,
+        "image/heif" => ImageMediaType::HEIF,
+        "image/svg+xml" => ImageMediaType::SVG,
+        _ => return None,
+    })
+}
+
 /// An arrival as a judge line: who said it, what it says, and the files it
 /// carries, from the parts as they arrived.
 fn arrival_line(arrival: &Message, at: chrono::DateTime<Utc>) -> Line {
@@ -809,9 +945,10 @@ fn arrival_line(arrival: &Message, at: chrono::DateTime<Utc>) -> Line {
 /// What the transcript does not keep, the line does not invent: a rig
 /// message knows neither its platform id nor who sent it (its sender rides
 /// in the batch prompt's head, in the text), nor when it was said — those
-/// fields stay absent, and `at` is the read's time. A file arrived as a file
-/// part was rendered into that text (`[file: name (type) where]`), so a
-/// stored line carries no `files`.
+/// fields stay absent, and `at` is the read's time. Only text parts make a
+/// stored line: an image part carries no words, so a stored user message of
+/// only images is absent here, and a stored line carries no `files` — the
+/// judge stays text-only, on purpose.
 pub(crate) fn stored_line(
     message: &RigMessage,
     bot: &str,
@@ -955,6 +1092,141 @@ mod tests {
             content: "you are Kaguya".to_string(),
         };
         assert!(stored_line(&system, "Kaguya", at).is_none());
+    }
+
+    /// The batch as the model reads it: a URI image and inline bytes become
+    /// image content in place, the words around them unchanged.
+    #[test]
+    fn an_image_file_part_reaches_the_turn_as_image_content() {
+        let mut arrival = Message::say("look at these").identified("m1").by("discord:@2");
+        arrival.parts.push(Part::file_uri(
+            "https://example.invalid/x.png",
+            Some("x.png".to_string()),
+            Some("image/png".to_string()),
+        ));
+        arrival.parts.push(Part::file_bytes(
+            Some("y.jpg".to_string()),
+            Some("image/jpeg".to_string()),
+            b"hi".to_vec(),
+        ));
+        let RigMessage::User { content } = Agent::user_message(&[arrival]) else {
+            panic!("a batch is a user message");
+        };
+        assert_eq!(content.len(), 3);
+        let UserContent::Text(text) = &content[0] else {
+            panic!("the words lead");
+        };
+        assert_eq!(text.text, "[m1 discord:@2] look at these");
+        let UserContent::Image(image) = &content[1] else {
+            panic!("the URI image follows");
+        };
+        assert_eq!(
+            image.data,
+            DocumentSourceKind::url("https://example.invalid/x.png")
+        );
+        assert_eq!(image.media_type, Some(ImageMediaType::PNG));
+        let UserContent::Image(image) = &content[2] else {
+            panic!("the inline image follows");
+        };
+        assert_eq!(image.data, DocumentSourceKind::base64("aGk="));
+        assert_eq!(image.media_type, Some(ImageMediaType::JPEG));
+    }
+
+    /// No media type stated: the filename's extension names the image, as
+    /// it does for a Discord attachment without a `content_type`.
+    #[test]
+    fn an_image_without_a_media_type_is_named_by_its_extension() {
+        let mut arrival = Message::say("seen?");
+        arrival.parts.push(Part::file_uri(
+            "https://example.invalid/x.webp",
+            Some("x.webp".to_string()),
+            None,
+        ));
+        arrival.parts.push(Part::file_uri(
+            "https://example.invalid/y.avif",
+            Some("y.avif".to_string()),
+            None,
+        ));
+        let RigMessage::User { content } = Agent::user_message(&[arrival]) else {
+            panic!("a batch is a user message");
+        };
+        let images: Vec<&Image> = content
+            .iter()
+            .filter_map(|part| match part {
+                UserContent::Image(image) => Some(image),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(images.len(), 2);
+        assert_eq!(images[0].media_type, Some(ImageMediaType::WEBP));
+        assert_eq!(images[1].media_type, None);
+    }
+
+    /// What is not converted keeps the line it always had: a non-image file,
+    /// inline bytes past the cap, and images past the count all degrade to
+    /// `[file: …]` text, never to a broken image part.
+    #[test]
+    fn what_is_not_an_image_the_turn_is_told_as_before() {
+        let mut arrival = Message::say("files");
+        arrival.parts.push(Part::file_uri(
+            "https://example.invalid/deploy.log",
+            Some("deploy.log".to_string()),
+            Some("text/plain".to_string()),
+        ));
+        arrival.parts.push(Part::file_bytes(
+            Some("big.png".to_string()),
+            Some("image/png".to_string()),
+            vec![0u8; MAX_IMAGE_BYTES + 1],
+        ));
+        for index in 0..MAX_IMAGES + 1 {
+            arrival.parts.push(Part::file_uri(
+                format!("https://example.invalid/{index}.png"),
+                Some(format!("{index}.png")),
+                Some("image/png".to_string()),
+            ));
+        }
+        let RigMessage::User { content } = Agent::user_message(&[arrival]) else {
+            panic!("a batch is a user message");
+        };
+        let images = content
+            .iter()
+            .filter(|part| matches!(part, UserContent::Image(_)))
+            .count();
+        assert_eq!(images, MAX_IMAGES);
+        let text: Vec<&str> = content
+            .iter()
+            .filter_map(|part| match part {
+                UserContent::Text(text) => Some(text.text.as_str()),
+                _ => None,
+            })
+            .collect();
+        let told = text.concat();
+        assert!(told.contains("[file: deploy.log (text/plain) https://example.invalid/deploy.log]"));
+        assert!(told.contains(&format!("[file: big.png (image/png) {} bytes]", MAX_IMAGE_BYTES + 1)));
+        assert!(told.contains(&format!("[file: {MAX_IMAGES}.png (image/png) https://example.invalid/{MAX_IMAGES}.png]")));
+        let last = text.last().expect("the degraded image closes the text");
+        assert!(last.ends_with(']'));
+    }
+
+    /// The message a turn starts from is the message the store keeps: image
+    /// parts survive the serde round-trip a save and a reload make of them.
+    #[test]
+    fn a_user_message_with_images_survives_a_round_trip() {
+        let mut arrival = Message::say("look");
+        arrival.parts.push(Part::file_uri(
+            "https://example.invalid/x.png",
+            Some("x.png".to_string()),
+            Some("image/png".to_string()),
+        ));
+        arrival.parts.push(Part::file_bytes(
+            Some("y.gif".to_string()),
+            Some("image/gif".to_string()),
+            b"GIF89a".to_vec(),
+        ));
+        let message = Agent::user_message(&[arrival]);
+        let kept = serde_json::to_string(&message).expect("the message is written");
+        let back: RigMessage = serde_json::from_str(&kept).expect("the message is read");
+        assert_eq!(back, message);
     }
 
     #[test]

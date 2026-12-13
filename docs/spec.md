@@ -512,7 +512,13 @@ capabilities. It does not own the agent loop. The shared envelope needs a messag
 caller identity, conversation/place, reply reference, text/files and interactions. Sender
 authorization precedes privileged preparation, including attachment downloads. Turn admission
 is the separate inbox/gating decision, not authorization to prepare an attachment. That order
-is a requirement; there is no native inbox or preparation hook in the code yet.
+is a requirement; there is no native inbox or preparation hook in the code yet. An image
+arriving in that envelope as a file part becomes image content for the model at turn start
+(rig's `UserContent::Image`): its bytes are bounded and its count capped in the one message a
+turn is told, it is never resized — the toolserver's "no image resizing" below is the same
+deliberate simplification, and still stands — and it is persisted as taken, so a resumed turn
+sees the same picture. The judge that gates an overheard batch never sees pixels: it reads
+names and types only.
 
 Capabilities describe a surface's affordances: editing, buttons, threads, typing, maximum
 text, Markdown and streaming. An edit flag lets a renderer revise rather than post again; a
