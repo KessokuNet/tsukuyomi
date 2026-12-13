@@ -20,15 +20,15 @@ use tsukuyomi_core::{Error, Result, ToolDef, ToolHost};
 
 /// One typed question about the input, normalized from the tool's arguments.
 #[derive(Debug, Clone)]
-struct Question {
-    name: String,
-    instructions: String,
-    kind: Kind,
+pub struct Question {
+    pub name: String,
+    pub instructions: String,
+    pub kind: Kind,
 }
 
 /// What kind of question, and the discrete options it ranges over, if any.
 #[derive(Debug, Clone)]
-enum Kind {
+pub enum Kind {
     /// Yes or no, with what true and false mean.
     Predicate { yes: String, no: String },
     /// One of these values (value, description), picked from the supplied set.
@@ -40,7 +40,7 @@ enum Kind {
 /// One decider answer, in the shape its question asked for: a probability of
 /// yes, or a distribution over the discrete options.
 #[derive(Debug, Clone, PartialEq)]
-enum Answered {
+pub enum Answered {
     Predicate(f64),
     Choice(Vec<f64>),
     Score(Vec<f64>),
