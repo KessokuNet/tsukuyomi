@@ -84,7 +84,7 @@ use twilight_model::id::marker::{
 };
 
 use super::{Error, FormSource, Platform, Seen, Stop, incoming, incoming_text, stopped};
-use crate::channels::{FileSource, Part, PartContent, part_text};
+use crate::channels::{FileSource, Part, PartContent, extension_mime_type, part_text};
 use crate::wire::Wire;
 
 /// The longest message Discord accepts, in characters.
@@ -1071,7 +1071,10 @@ impl Roles {
 /// message, or one that says nothing (no words and no attachment).
 ///
 /// The words are the text `addressed` keeps; each attachment is a file part
-/// at its URL — told to the turn by name, never fetched or dumped.
+/// at its URL — never fetched or dumped. An image attachment reaches the
+/// turn as image content at its URL (see `crate::agent`); its media type is
+/// Discord's `content_type`, or its filename's extension when Discord gives
+/// none. Every other file is told to the turn by name, as before.
 fn heard(message: &DiscordMessage, me: Id<UserMarker>) -> Option<(Vec<Part>, bool)> {
     if message.author.bot {
         return None;
@@ -1094,7 +1097,10 @@ fn heard(message: &DiscordMessage, me: Id<UserMarker>) -> Option<(Vec<Part>, boo
         let mut part = Part::file_uri(
             attachment.url.clone(),
             Some(attachment.filename.clone()),
-            attachment.content_type.clone(),
+            attachment
+                .content_type
+                .clone()
+                .or_else(|| extension_mime_type(&attachment.filename).map(str::to_string)),
         );
         part.metadata.insert(
             "discord_attachment_id".to_string(),

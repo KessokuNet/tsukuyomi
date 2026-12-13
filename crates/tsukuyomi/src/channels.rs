@@ -80,6 +80,12 @@ pub const DEFAULT_CAPACITY: usize = 64;
 /// How many answered `messageId`s a context remembers, for the dedupe.
 pub const REMEMBERED: usize = 256;
 
+/// The largest inline file bytes an arrival may carry whole, in bytes: 20 MiB.
+/// Past it an image degrades to its `[file: …]` line at turn start
+/// (`crate::agent`), and a raw file arriving on the A2A wire is refused
+/// outright (`crate::wire`) — bounded either way, never silently dropped.
+pub(crate) const MAX_INLINE_FILE_BYTES: usize = 20 * 1024 * 1024;
+
 /// The identity of a conversation: the string the loop and the store are keyed by, and the
 /// A2A `contextId` every message in a channel carries — `discord:#1472633405316268043`,
 /// `terminal:kaguya`.
@@ -171,6 +177,23 @@ pub struct FilePart {
     pub mime_type: Option<String>,
     /// Where the bytes are.
     pub source: FileSource,
+}
+
+/// The image media type a filename's extension names (`png`, `jpg`/`jpeg`,
+/// `gif`, `webp`, `avif`): the fallback for a surface that brings no media
+/// type of its own (a Discord attachment whose `content_type` is absent),
+/// consulted only when the part carries none. An extension is a filename's
+/// claim, never a sniff of its bytes.
+pub(crate) fn extension_mime_type(name: &str) -> Option<&'static str> {
+    let extension = name.rsplit_once('.')?.1.to_ascii_lowercase();
+    Some(match extension.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "avif" => "image/avif",
+        _ => return None,
+    })
 }
 
 /// One piece of a [`Message`]'s body: text, a file, or structured data.
@@ -1519,6 +1542,21 @@ mod tests {
     use tokio::time::timeout;
 
     use super::*;
+
+    /// The extension fallback names only the image kinds it lists, whatever
+    /// the filename's case or company.
+    #[test]
+    fn an_extension_names_an_image_type() {
+        assert_eq!(extension_mime_type("x.png"), Some("image/png"));
+        assert_eq!(extension_mime_type("x.JPG"), Some("image/jpeg"));
+        assert_eq!(extension_mime_type("x.jpeg"), Some("image/jpeg"));
+        assert_eq!(extension_mime_type("x.gif"), Some("image/gif"));
+        assert_eq!(extension_mime_type("x.webp"), Some("image/webp"));
+        assert_eq!(extension_mime_type("x.avif"), Some("image/avif"));
+        assert_eq!(extension_mime_type("x.png.bak"), None);
+        assert_eq!(extension_mime_type("noext"), None);
+        assert_eq!(extension_mime_type("x."), None);
+    }
 
     /// What a test turn did, in order.
     #[derive(Debug, Clone, PartialEq, Eq)]

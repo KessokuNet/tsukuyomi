@@ -232,6 +232,39 @@ mod tests {
         });
     }
 
+    /// An image part is content like any other: its source — URL or base64 —
+    /// and its media type come back from the row as they went in, so a turn
+    /// resumed after a restart shows the model the same picture.
+    #[test]
+    fn a_user_image_keeps_its_source_in_the_row() {
+        use rig_core::completion::message::{
+            DocumentSourceKind, Image, ImageMediaType,
+        };
+        round_trips(Message::User {
+            content: vec![
+                UserContent::text("look"),
+                UserContent::Image(Image {
+                    data: DocumentSourceKind::url("https://example.invalid/x.png"),
+                    media_type: Some(ImageMediaType::PNG),
+                    detail: None,
+                    native: None,
+                }),
+                UserContent::Image(Image {
+                    data: DocumentSourceKind::base64("aGk="),
+                    media_type: Some(ImageMediaType::JPEG),
+                    detail: None,
+                    native: None,
+                }),
+                UserContent::Image(Image {
+                    data: DocumentSourceKind::url("https://example.invalid/y.avif"),
+                    media_type: None,
+                    detail: None,
+                    native: None,
+                }),
+            ],
+        });
+    }
+
     #[test]
     fn a_tool_result_rides_inside_the_user_message() {
         let call = AssistantContent::tool_call(

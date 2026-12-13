@@ -15,7 +15,8 @@
 
 use rig_core::completion::Message;
 use rig_core::completion::message::{
-    AssistantContent, Text, ToolResult, ToolResultContent, UserContent,
+    AssistantContent, DocumentSourceKind, Image, MimeType, Text, ToolResult, ToolResultContent,
+    UserContent,
 };
 
 /// Tokens left free below the window for the answer alone, when nothing is known about what
@@ -343,6 +344,12 @@ pub fn serialize(messages: &[Message]) -> Vec<String> {
                                 cut(&body, SUMMARIZED_RESULT_CHARS)
                             ));
                         }
+                        // An image is named, never dumped: its base64 is
+                        // megabytes the summarizer cannot use, and a summary
+                        // cannot carry pixels either way.
+                        UserContent::Image(image) => {
+                            lines.push(format!("[User]: [image: {}]", image_line(image)))
+                        }
                         other => lines.push(format!(
                             "[User]: {}",
                             serde_json::to_string(other).unwrap_or_default()
@@ -373,6 +380,24 @@ pub fn serialize(messages: &[Message]) -> Vec<String> {
         }
     }
     lines
+}
+
+/// An image as the summarizer reads it: its type and where it lives, never
+/// its payload.
+fn image_line(image: &Image) -> String {
+    let kind = image
+        .media_type
+        .as_ref()
+        .map(MimeType::to_mime_type)
+        .unwrap_or("unknown type");
+    let source = match &image.data {
+        DocumentSourceKind::Url(_) => "url".to_string(),
+        DocumentSourceKind::Base64(data) => format!("base64 {} chars", data.len()),
+        DocumentSourceKind::FileId(_) => "file id".to_string(),
+        DocumentSourceKind::Raw(bytes) => format!("{} bytes", bytes.len()),
+        DocumentSourceKind::Unknown => "unknown source".to_string(),
+    };
+    format!("{kind}, {source}")
 }
 
 /// `text`, cut to `chars` characters with the cut stated when it was cut.
@@ -755,6 +780,34 @@ mod tests {
         assert!(result.contains("more characters not shown"), "cut, and says so");
         assert!(result.len() < 3_000, "the payload did not ride along whole");
         assert_eq!(lines.last().map(String::as_str), Some("[User]: hello"));
+    }
+
+    /// The summarizer reads an image's name only: neither its base64 payload
+    /// nor its URL rides into a summary request.
+    #[test]
+    fn serialization_names_an_image_without_its_payload() {
+        use rig_core::completion::message::ImageMediaType;
+        let messages = vec![Message::User {
+            content: vec![
+                UserContent::Image(Image {
+                    data: DocumentSourceKind::base64("aGk="),
+                    media_type: Some(ImageMediaType::PNG),
+                    detail: None,
+                    native: None,
+                }),
+                UserContent::Image(Image {
+                    data: DocumentSourceKind::url("https://example.invalid/a-long-url.png"),
+                    media_type: None,
+                    detail: None,
+                    native: None,
+                }),
+            ],
+        }];
+        let lines = serialize(&messages);
+        assert_eq!(lines[0], "[User]: [image: image/png, base64 4 chars]");
+        assert_eq!(lines[1], "[User]: [image: unknown type, url]");
+        assert!(!lines.join("\n").contains("aGk="));
+        assert!(!lines.join("\n").contains("example.invalid"));
     }
 
     #[test]
