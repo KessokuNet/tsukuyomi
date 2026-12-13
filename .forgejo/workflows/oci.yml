@@ -130,7 +130,13 @@ jobs:
   image:
     needs: check
     runs-on: [self-hosted, linux, fedora]
-    timeout-minutes: 45
+    # 90, not 45: run 24 was cancelled by the runner at exactly
+    # 45 minutes, 34 minutes into the STEP 19 compile (407 crates
+    # in, each already written to the Garage sccache). A cold
+    # release build at CARGO_BUILD_JOBS=2 simply does not fit in
+    # 45; jobs stay at 2 because parallel release builds get
+    # SIGKILLed in 8 GiB (see Containerfile).
+    timeout-minutes: 90
     container:
       image: git.cappuchino.xyz/kessokunet/forgejo-ci:fedora45
       options: --privileged
