@@ -1,15 +1,31 @@
-# Build and push the OCI image to the Forgejo registry
-# (git.cappuchino.xyz/kessokunet/tsukuyomi). This workflow only builds and pushes:
-# deploying and rolling back remain host scripts (docs/parity.md, Operations).
+# Build and push the OCI image to Zot (registry.chi1.cappuchino.xyz), gated by
+# a workspace cargo check. Deploying/rolling back remain host scripts
+# (docs/parity.md, Operations); this workflow only builds and pushes.
 #
-# Registry login assumption: the Forgejo runner injects GITEA_TOKEN into the job
-# environment (the same token as secrets.GITEA_TOKEN); the login below reads the
-# environment variable, never a checked-in credential.
+# Runners: the self-hosted kit/pup runners serve [self-hosted, linux, fedora]
+# and run jobs in the forgejo-ci fedora45 image. There is no ubuntu-latest
+# runner on this instance — asking for one silently queues forever.
 #
-# The job runs in a privileged podman container because the build itself builds
-# containers. quay.io/podman/stable was verified to resolve and to carry podman
-# and git (`podman manifest inspect`, 2026-08). If overlay storage is unusable
-# inside the runner's container, the build step retries with the vfs driver.
+# sccache: backed by the Garage bucket sccache-tsukuyomi, reached at
+# http://garage.garage.svc.cluster.local:3900 with Garage's own region name
+# ("garage" — SigV4 must use it or requests fail), path-style (never
+# virtual-host style), key prefix tsukuyomi. The credentials are repo secrets
+# SCCACHE_AWS_ACCESS_KEY_ID / SCCACHE_AWS_SECRET_ACCESS_KEY, referenced by
+# name only; the check job fails loudly if either is empty (compiling without
+# the cache times out), and the image job passes them to the build only as
+# the `sccache_env` build secret from a temp file that is removed in an
+# always() step — never ARGs, ENVs carried into layers, or labels.
+#
+# Gate: `cargo check --workspace --all-targets --locked`. The tree does not
+# pass fmt --check or clippy -D warnings today (pre-existing), so those are
+# not gates until the tree is clean.
+#
+# Memory: CARGO_BUILD_JOBS stays 2 (sized for the runners' old 2 GiB cap;
+# the bump to 8 Gi is not yet verified from this side — revisit then; one
+# big rustc can eat most of any cap).
+#
+# Tags: sha-<short> always; X.Y.Z on a vX.Y.Z tag; latest only on main.
+# Layer cache rides the registry as :buildcache (mode=max).
 name: oci
 
 on:
@@ -21,59 +37,114 @@ on:
   workflow_dispatch:
 
 jobs:
-  build-and-push:
-    runs-on: ubuntu-latest
+  check:
+    runs-on: [self-hosted, linux, fedora]
     container:
-      image: quay.io/podman/stable:latest
-      options: --privileged
+      image: git.cappuchino.xyz/kessokunet/forgejo-ci:fedora45
+    env:
+      CARGO_BUILD_JOBS: "2"
+      SCCACHE_BUCKET: sccache-tsukuyomi
+      SCCACHE_ENDPOINT: http://garage.garage.svc.cluster.local:3900
+      SCCACHE_REGION: garage
+      SCCACHE_S3_USE_SSL: "false"
+      SCCACHE_S3_KEY_PREFIX: tsukuyomi
     steps:
       - uses: actions/checkout@v4
-      - name: Build and push the image
+      - name: Require the Garage sccache secrets and wire sccache
         env:
-          IMAGE: git.cappuchino.xyz/kessokunet/tsukuyomi
-          ACTOR: ${{ github.actor }}
-          SHA: ${{ github.sha }}
-          REF_NAME: ${{ github.ref_name }}
-          REF_TYPE: ${{ github.ref_type }}
+          SCCACHE_AWS_ACCESS_KEY_ID: ${{ secrets.SCCACHE_AWS_ACCESS_KEY_ID }}
+          SCCACHE_AWS_SECRET_ACCESS_KEY: ${{ secrets.SCCACHE_AWS_SECRET_ACCESS_KEY }}
         run: |
           set -eu
+          test -n "$SCCACHE_AWS_ACCESS_KEY_ID" || { echo "SCCACHE_AWS_ACCESS_KEY_ID secret is empty or missing"; exit 1; }
+          test -n "$SCCACHE_AWS_SECRET_ACCESS_KEY" || { echo "SCCACHE_AWS_SECRET_ACCESS_KEY secret is empty or missing"; exit 1; }
+          {
+            echo "RUSTC_WRAPPER=sccache"
+            echo "SCCACHE_DIR=$GITHUB_WORKSPACE/.sccache"
+            echo "SCCACHE_BUCKET=$SCCACHE_BUCKET"
+            echo "SCCACHE_ENDPOINT=$SCCACHE_ENDPOINT"
+            echo "SCCACHE_REGION=$SCCACHE_REGION"
+            echo "SCCACHE_S3_USE_SSL=$SCCACHE_S3_USE_SSL"
+            echo "SCCACHE_S3_KEY_PREFIX=$SCCACHE_S3_KEY_PREFIX"
+            echo "AWS_ACCESS_KEY_ID=$SCCACHE_AWS_ACCESS_KEY_ID"
+            echo "AWS_SECRET_ACCESS_KEY=$SCCACHE_AWS_SECRET_ACCESS_KEY"
+          } >> "$GITHUB_ENV"
+      - name: Install sccache 0.21.0
+        run: |
+          set -eu
+          mkdir -p "$HOME/.cargo/bin"
+          curl -fsSL https://github.com/mozilla/sccache/releases/download/v0.21.0/sccache-v0.21.0-x86_64-unknown-linux-musl.tar.gz \
+            | tar xz --strip-components=1 -C "$HOME/.cargo/bin" sccache-v0.21.0-x86_64-unknown-linux-musl/sccache
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          "$HOME/.cargo/bin/sccache" --version
+      - name: cargo check (gate)
+        run: cargo check --workspace --all-targets --locked
 
-          # Tags: a vX.Y.Z tag publishes X.Y.Z and latest; anything else (a push to
-          # main, or a manual dispatch) publishes main and sha-<short>.
-          short=$(printf '%.7s' "$SHA")
-          case "$REF_TYPE:$REF_NAME" in
-            tag:v*)
-              version=${REF_NAME#v}
-              tags="$IMAGE:$version $IMAGE:latest"
-              ;;
-            *)
-              version=""
-              tags="$IMAGE:main $IMAGE:sha-$short"
-              ;;
-          esac
-
-          tag_args=()
-          for tag in $tags; do
-            tag_args+=(-t "$tag")
-          done
-
+  image:
+    needs: check
+    runs-on: [self-hosted, linux, fedora]
+    container:
+      image: git.cappuchino.xyz/kessokunet/forgejo-ci:fedora45
+      options: --privileged
+    env:
+      IMAGE: registry.chi1.cappuchino.xyz/kessokunet/tsukuyomi
+      SCCACHE_BUCKET: sccache-tsukuyomi
+      SCCACHE_ENDPOINT: http://garage.garage.svc.cluster.local:3900
+      SCCACHE_REGION: garage
+      SCCACHE_S3_USE_SSL: "false"
+      SCCACHE_S3_KEY_PREFIX: tsukuyomi
+      TSUKUYOMI_BUILD_CACHE_REF: registry.chi1.cappuchino.xyz/kessokunet/tsukuyomi:buildcache
+    steps:
+      - uses: actions/checkout@v4
+      - name: Write the sccache credentials file (build secret only)
+        env:
+          SCCACHE_AWS_ACCESS_KEY_ID: ${{ secrets.SCCACHE_AWS_ACCESS_KEY_ID }}
+          SCCACHE_AWS_SECRET_ACCESS_KEY: ${{ secrets.SCCACHE_AWS_SECRET_ACCESS_KEY }}
+        run: |
+          set -eu
+          test -n "$SCCACHE_AWS_ACCESS_KEY_ID" || { echo "SCCACHE_AWS_ACCESS_KEY_ID secret is empty or missing"; exit 1; }
+          test -n "$SCCACHE_AWS_SECRET_ACCESS_KEY" || { echo "SCCACHE_AWS_SECRET_ACCESS_KEY secret is empty or missing"; exit 1; }
+          f=$(mktemp)
+          chmod 600 "$f"
+          {
+            printf 'AWS_ACCESS_KEY_ID=%s\n' "$SCCACHE_AWS_ACCESS_KEY_ID"
+            printf 'AWS_SECRET_ACCESS_KEY=%s\n' "$SCCACHE_AWS_SECRET_ACCESS_KEY"
+          } > "$f"
+          echo "SCCACHE_ENV_FILE=$f" >> "$GITHUB_ENV"
+      - name: Build and push the image
+        run: |
+          set -eu
+          short=$(printf '%.7s' "$GITHUB_SHA")
+          tags="$IMAGE:sha-$short"
+          version=""
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            version=${GITHUB_REF_NAME#v}
+            tags="$tags $IMAGE:$version"
+          fi
+          if [ "$GITHUB_REF_TYPE" = branch ] && [ "$GITHUB_REF_NAME" = main ]; then
+            tags="$tags $IMAGE:latest"
+          fi
+          set -- $tags
+          primary=$1; shift
           # Overlay-in-container needs working mount support in the privileged
           # job container; where it is absent, fall back to vfs once, up front.
-          driver_args=()
+          driver_args=""
           driver=$(podman info --format '{{.Store.GraphDriverName}}' 2>/dev/null || true)
           case "$driver" in
             overlay|fuse-overlayfs) ;;
-            *)
-              echo "storage driver '$driver' cannot build here; using vfs" >&2
-              driver_args=(--storage-driver=vfs)
-              ;;
+            *) echo "storage driver '$driver' cannot build here; using vfs" >&2; driver_args="--storage-driver=vfs" ;;
           esac
-
-          podman "${driver_args[@]}" build "${tag_args[@]}" \
-            --build-arg GIT_SHA="$SHA" --build-arg VERSION="$version" .
-
-          printf '%s' "$GITEA_TOKEN" | podman "${driver_args[@]}" login git.cappuchino.xyz \
-            --username "$ACTOR" --password-stdin
-          for tag in $tags; do
-            podman "${driver_args[@]}" push "$tag"
+          # shellcheck disable=SC2086 -- driver_args is intentionally one flag or empty
+          scripts/build-image.sh "$primary" $driver_args \
+            --build-arg GIT_SHA="$GITHUB_SHA" --build-arg VERSION="$version"
+          for tag in "$@"; do
+            # shellcheck disable=SC2086 -- same, one flag or empty
+            podman $driver_args tag "$primary" "$tag"
           done
+          for tag in "$primary" "$@"; do
+            # shellcheck disable=SC2086 -- same, one flag or empty
+            podman $driver_args push "$tag"
+          done
+      - name: Remove the sccache credentials file
+        if: always()
+        run: rm -f "$SCCACHE_ENV_FILE"
