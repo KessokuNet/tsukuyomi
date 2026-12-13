@@ -26,7 +26,11 @@
 # a gate until the tree is clean.
 #
 # Tags: sha-<7> always; X.Y.Z on a vX.Y.Z tag; latest only on main. Layer
-# cache rides the registry as :buildcache (mode=max). Memory: jobs stay
+# cache rides the registry in the sibling tsukuyomi-buildcache repository:
+# buildah takes a plain UNTAGGED repository for --cache-from/--cache-to
+# (a tagged ref is rejected: "repository must contain neither a tag nor
+# digest", run 17) and tags each cached layer by its hash there. That is
+# buildah's form, not buildx's type=registry,ref=...,mode=max. Memory: jobs stay
 # sized conservatively (CARGO_BUILD_JOBS=2 check / 4 image) for the
 # runners' limits — one big rustc can eat most of any cap.
 name: oci
@@ -199,8 +203,8 @@ jobs:
           set -- $tags
           primary=$1; shift
           scripts/build-image.sh "$primary" \
-            --cache-from "$IMAGE:buildcache" \
-            --cache-to "$IMAGE:buildcache" \
+            --cache-from "$IMAGE-buildcache" \
+            --cache-to "$IMAGE-buildcache" \
             --build-arg GIT_SHA="$long" \
             --build-arg VERSION="$version"
           for tag in "$@"; do

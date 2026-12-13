@@ -29,8 +29,12 @@
 # nothing of it lands in a layer.
 #
 # Environment:
-#   TSUKUYOMI_BUILD_CACHE_REF   registry ref for the layer cache, e.g.
-#                               registry.example/tsukuyomi/build-cache:latest
+#   TSUKUYOMI_BUILD_CACHE_REF   registry repository for the layer cache,
+#                               e.g. registry.example/kessokunet/tsukuyomi-buildcache.
+#                               Untagged: buildah rejects a tagged or digest
+#                               ref here and tags cached layers by hash itself
+#                               (the type=registry,ref= form is buildx's, and
+#                               podman rejects it outright).
 #   TSUKUYOMI_TARGET_DIR        where the target directory lives
 #                               (default $XDG_CACHE_HOME/tsukuyomi-image-target, outside this
 #                               checkout — it is several gigabytes)
@@ -82,8 +86,8 @@ fi
 
 if [ -n "${TSUKUYOMI_BUILD_CACHE_REF:-}" ]; then
     set -- \
-        --cache-from "type=registry,ref=$TSUKUYOMI_BUILD_CACHE_REF" \
-        --cache-to "type=registry,ref=$TSUKUYOMI_BUILD_CACHE_REF,mode=max" \
+        --cache-from "$TSUKUYOMI_BUILD_CACHE_REF" \
+        --cache-to "$TSUKUYOMI_BUILD_CACHE_REF" \
         "$@"
 fi
 
