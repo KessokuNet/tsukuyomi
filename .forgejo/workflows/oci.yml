@@ -66,6 +66,12 @@ jobs:
     timeout-minutes: 45
     env:
       CARGO_BUILD_JOBS: "2"
+      # The runner containers advertise TMPDIR=/ephemeral/tmp, but the
+      # /ephemeral host binds are currently ignored as "not a valid
+      # volume" on both runners, so the directory does not exist and
+      # mktemp fails (run 20). /tmp exists; the image job overrides
+      # this again with its tmpfs TMPDIR once storage is mounted.
+      TMPDIR: /tmp
     steps:
       - uses: actions/checkout@v7
 
@@ -135,6 +141,10 @@ jobs:
       SCCACHE_REGION: garage
       SCCACHE_S3_USE_SSL: "false"
       SCCACHE_S3_KEY_PREFIX: tsukuyomi
+      # Same broken runner TMPDIR as the check job (see there); the
+      # podman step replaces it with /storage/tmp on tmpfs via
+      # $GITHUB_ENV before anything builds.
+      TMPDIR: /tmp
     steps:
       - uses: actions/checkout@v7
 
