@@ -24,7 +24,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use serde_json::{Value, json};
+use const_format::concatcp;
+use serde_json::Value;
 use tsukuyomi_core::{Error, Result, RunStore, ToolDef, ToolHost};
 
 use crate::agent::stored_line;
@@ -65,26 +66,26 @@ impl ContextTools {
     /// The name this host answers itself.
     const NAMES: [&'static str; 1] = ["read_context"];
 
-    /// The tool, as the model sees it.
+    /// The tool, as the model sees it, as data: a const description and a
+    /// const schema, not string building. The limits interpolate from
+    /// the consts that enforce them (`concatcp!`, no runtime formatting).
+    const DESCRIPTION: &str = concatcp!(
+        "Read another conversation's recent transcript, oldest first, instead of only this one's: what was said in a different place. \
+         place: that conversation's address, copied as addresses are given (`discord:#123`). \
+         limit: how many recent messages, ",
+        DEFAULT_LIMIT,
+        " by default, at most ",
+        MAX_LIMIT,
+        ". Each line is labelled with who said it, so far as the stored transcript knows: a person's, or yours. \
+         A place with no stored conversation is an error, not an empty answer."
+    );
+    const SCHEMA: &str = r#"{"type":"object","properties":{"place":{"type":"string"},"context":{"type":"string"},"limit":{"type":"integer"}},"required":["place"]}"#;
+
     fn definition() -> ToolDef {
         ToolDef::new(
             "read_context",
-            format!(
-                "Read another conversation's recent transcript, oldest first, instead of only this one's: what was said in a different place. \
-                 place: that conversation's address, copied as addresses are given (`discord:#123`). \
-                 limit: how many recent messages, {DEFAULT_LIMIT} by default, at most {MAX_LIMIT}. \
-                 Each line is labelled with who said it, so far as the stored transcript knows: a person's, or yours. \
-                 A place with no stored conversation is an error, not an empty answer."
-            ),
-            json!({
-                "type": "object",
-                "properties": {
-                    "place": { "type": "string" },
-                    "context": { "type": "string" },
-                    "limit": { "type": "integer" }
-                },
-                "required": ["place"]
-            }),
+            Self::DESCRIPTION,
+            serde_json::from_str(Self::SCHEMA).expect("the read_context schema is static JSON"),
         )
     }
 
@@ -215,6 +216,7 @@ fn optional<'a>(arguments: &'a Value, key: &str) -> Option<&'a str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use rig_core::completion::message::{AssistantContent, Message as RigMessage, UserContent};
     use tsukuyomi_core::TurnState;
 

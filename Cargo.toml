@@ -20,6 +20,9 @@ rig-typesafeai = { version = "0.47.2", features = ["reqwest"] }
 rig-reqwest = "0.47.2"
 rig-cassette = { version = "0.47.2", features = ["http"] }
 http = "1"
+# Compile-time string constants (`concatcp!`): tool/prompt copy that must
+# stay a `&'static str` while interpolating the consts that govern it.
+const_format = "0.2"
 # The official SurrealDB client: 4.x, because the server is 4.0.1.
 # Default features off: `default` is protocol-ws + rustls + regex-unicode, and
 # no config in this repo uses ws:// (every store URL is http/https, which the
