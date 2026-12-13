@@ -242,7 +242,20 @@ And one working rule, in `AGENTS.md`: one cargo job at a time, through pueue.
 | `init`, `login`, bot creation | provider tokens named by `env` or `file` | Absent — not needed: one agent runs on this deployment by design
 | `service install/restart/logs`, systemd units | none | Absent |
 | Pull deploy with rollback | none | Absent — not applicable: a host deploy script, not bot code
-| Traces and spans | `trace`/`span` rows (0004) written per turn by the harness (`tracing.rs`: a `turn` episode, `model.call`/`tool.call` spans with timings and usage — content streamed whole (request projection, reasoning, reply, tool arguments and results as returned, each capped at 4000 chars with the cut stated) — plus a `wake` episode for judge-declined batches), also streamed at `GET /trace` (`platforms/trace.rs`, SSE by default, the same events as a CBOR sequence at `?format=cbor-seq`): named, sequenced SSE events in the Responses shape (`trace.created`, `span.started`, `span.finished`, `trace.finished`/`trace.failed`), history replay via `?after=`/`?limit=` then a live tail, behind the endpoint's bearer token. The live tail polls the store (1s), it does not subscribe to the bus — a bus subscription is the named next step if polling proves too coarse | Partial — writer and SSE stream run (live-store tests), tail is poll-based; dreaming prunes finished trace rows by window (Dreaming row) |
+| Traces and spans | `trace`/`span` rows (0004) written per episode by a filtering
+`tracing-subscriber` layer (`tracing.rs`: `TraceLayer` admits only
+`tsukuyomi::trace*` targets and sites emit spans/events under it — a `turn`
+episode, `model.call`/`tool.call` spans with timings and usage, outputs only:
+reasoning, reply, tool arguments and results as returned, whole and uncapped,
+never the request — plus `wake`/`intake`/`ingress`/`task`/`command` episodes),
+also streamed at `GET /trace` (`platforms/trace.rs`, SSE by default, the same
+events as a CBOR sequence at `?format=cbor-seq`): named, sequenced SSE events
+in the Responses shape (`trace.created`, `span.started`, `span.finished`,
+`trace.finished`/`trace.failed`, live-only `model.delta`), history replay via
+`?after=`/`?limit=` then a live tail pushed directly by the layer's writer —
+no store polling — behind the endpoint's bearer token | Runs — live-store
+tests plus `scripts/e2e.sh` scenarios E/F against a running bot (replay and
+live tail); dreaming prunes finished trace rows by window (Dreaming row) |
 | Metrics | none | Absent |
 | Pages: desktop, login, secrets | none | Absent |
 | Storage import | none: a one-off script, whose specification is the converter kept in `tsukuyomi-store` (`docs/import.md`) | Absent as a command — the export converts into a scratch database with that converter's counts; memory, artifacts and the edges that need them do not, and recall after a restore is unchecked |

@@ -183,6 +183,26 @@ pub async fn connect(config: &crate::SurrealConfig) -> Result<Surreal<Any>> {
     Ok(db)
 }
 
+/// Sign `db` in again as root, replacing its session token.
+///
+/// The token `connect` signs in with expires, and nothing else
+/// re-signs-in: a long-lived bot's store calls eventually fail 401
+/// on every read and write (`reading traces: ... 401 Unauthorized`
+/// was the symptom, hours after a healthy start). The bot runs
+/// this on a timer (see `bot::run`); clones of the client share
+/// the session, so one refresh covers every holder. Short-lived
+/// callers (schema tools, tests) never need it.
+pub async fn refresh(db: &Surreal<Any>, config: &crate::SurrealConfig) -> Result<()> {
+    let credentials = Credentials::from_auth(&config.auth)?;
+    db.signin(Root {
+        username: credentials.user,
+        password: credentials.password,
+    })
+    .await
+    .map_err(|error| Error::Store(format!("re-signing in as root: {error}")))?;
+    Ok(())
+}
+
 /// Base64, decoding this time: the fleet's credential is a `Basic` value, and the crate
 /// already encodes one by hand rather than take a dependency for eight lines.
 fn decode_base64(text: &str) -> Option<Vec<u8>> {

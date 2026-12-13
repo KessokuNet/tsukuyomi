@@ -77,6 +77,28 @@ pub async fn run(config: &Config) -> Result<()> {
             .await
             .map_err(|error| eyre!("the store: {error}"))?,
     );
+    // The store sign-in token expires; without a refresh the bot's
+    // store calls start failing 401 hours after a healthy start
+    // (seen live on `/trace` reads). Re-sign-in on this same client
+    // every five minutes — clones share the session, so this one
+    // timer covers every holder. A failed refresh logs and the
+    // next tick retries.
+    {
+        let refresh_db = runs.client().clone();
+        let refresh_address = address.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(300));
+            tick.tick().await;
+            loop {
+                tick.tick().await;
+                if let Err(error) =
+                    tsukuyomi_store::typed::refresh(&refresh_db, &refresh_address).await
+                {
+                    tracing::warn!(%error, "re-signing-in to the store failed; retrying next tick");
+                }
+            }
+        });
+    }
     // Traces: the same connection writes episodes (background task) and
     // serves `/trace` reads. `Surreal<Any>` is the SDK's any-engine client
     // `typed::connect` hands back.
