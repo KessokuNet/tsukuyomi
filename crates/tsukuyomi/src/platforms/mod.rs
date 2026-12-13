@@ -161,6 +161,25 @@ impl Sending {
     }
 }
 
+/// Where a platform's runtime-created forms live, behind the store: the
+/// modal JSON text stored under a form's name, or `None` when there is no
+/// stored form of that name.
+///
+/// The seam a platform that opens forms by name (Discord's `form:<name>`
+/// buttons) is handed at wiring, over the store's form rows — the platform
+/// never touches the store itself, and what the text *is* (a modal's data)
+/// is the platform's own business, validated where it opens it. A stored
+/// form overrides a shipped folder file of the same name; `None` is the
+/// platform's cue to fall back to its files. An error is the source not
+/// answering, which the platform reports as the stored form failing, not
+/// as its absence.
+#[async_trait]
+pub trait FormSource: Send + Sync + 'static {
+    /// The stored form `name`'s modal JSON text, or `None` when the source
+    /// holds no form of that name.
+    async fn form(&self, name: &str) -> Result<Option<String>, Error>;
+}
+
 /// Why a platform stopped, when it was not asked to.
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 

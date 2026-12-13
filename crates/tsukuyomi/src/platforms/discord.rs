@@ -51,9 +51,12 @@
 //!
 //! A modal has to be Discord's first answer to the click, so a form cannot wait for a turn
 //! either. A button whose `custom_id` is `form:<name>` (or `form:<name>:<extra>`) opens the
-//! modal in the bot folder's `forms/<name>.json` — Discord's modal data, a `title` and
-//! `components` — at once, and only its submission wakes the bot. A form that cannot open
-//! wakes it with the reason. Commands (`/name`) are not handled: tsukuyomi registers none.
+//! modal — Discord's modal data, a `title` and `components` — at once, and only its
+//! submission wakes the bot: the stored form of that name when the bot was handed a form
+//! source ([`FormSource`]), else the bot folder's `forms/<name>.json`. A stored form
+//! overrides the shipped file; the file is the fallback. A form whose source cannot be
+//! read, or whose data is not a modal's, wakes it with the reason, naming the source.
+//! Commands (`/name`) are not handled: tsukuyomi registers none.
 //!
 //! The token comes from `[discord]`'s `env` or `file`, the rule every secret here follows.
 //! The bot needs the privileged Message Content intent enabled in the developer portal, or
@@ -80,7 +83,7 @@ use twilight_model::id::marker::{
     ChannelMarker, GuildMarker, MessageMarker, RoleMarker, UserMarker,
 };
 
-use super::{Error, Platform, Seen, Stop, incoming, incoming_text, stopped};
+use super::{Error, FormSource, Platform, Seen, Stop, incoming, incoming_text, stopped};
 use crate::channels::{FileSource, Part, PartContent, part_text};
 use crate::wire::Wire;
 
@@ -101,8 +104,12 @@ pub struct Discord {
     http: Arc<Client>,
     /// The DM channel of each person the bot has written to, by user id.
     dms: Mutex<HashMap<String, String>>,
-    /// Where the forms a `form:<name>` button opens are kept: the bot folder's `forms/`.
+    /// Where the shipped forms a `form:<name>` button opens are kept: the bot folder's
+    /// `forms/`. The fallback, under any stored form of the same name.
     forms: Option<PathBuf>,
+    /// The runtime-created forms, behind the store ([`FormSource`]): a stored form of a
+    /// name overrides the folder file of that name. `None` in a bot wired without one.
+    stored_forms: Option<Arc<dyn FormSource>>,
     /// `[agent].admins`: people whose clicks go through on anyone's components.
     admins: Arc<[String]>,
 }
@@ -119,6 +126,7 @@ impl Discord {
             http,
             dms: Mutex::default(),
             forms: None,
+            stored_forms: None,
             admins: Arc::from([]),
         }
     }
@@ -132,6 +140,14 @@ impl Discord {
     /// The same connection, opening the forms kept in `folder` when their button is clicked.
     pub fn with_forms(mut self, folder: PathBuf) -> Self {
         self.forms = Some(folder);
+        self
+    }
+
+    /// The same connection, opening a stored form of a name before the folder file of
+    /// that name: `source` is where runtime-created forms live, behind the store, so
+    /// this platform only ever asks it for a name's modal text ([`FormSource`]).
+    pub fn with_form_source(mut self, source: Arc<dyn FormSource>) -> Self {
+        self.stored_forms = Some(source);
         self
     }
 
@@ -244,6 +260,7 @@ impl Platform for Discord {
                         Arc::clone(&seen),
                         Arc::clone(&typing),
                         self.forms.clone(),
+                        self.stored_forms.clone(),
                         Arc::clone(&self.admins),
                         created.0,
                     ));
@@ -717,6 +734,7 @@ async fn interaction(
     seen: Arc<Mutex<Seen>>,
     typing: Arc<Typing>,
     forms: Option<PathBuf>,
+    stored_forms: Option<Arc<dyn FormSource>>,
     admins: Arc<[String]>,
     interaction: Interaction,
 ) {
@@ -740,7 +758,16 @@ async fn interaction(
             let click = clicked(&data.custom_id, &data.values, &components);
             match form_name(&data.custom_id) {
                 Some(name) => {
-                    match open(&http, &interaction, forms.as_deref(), name, &data.custom_id).await {
+                    match open(
+                        &http,
+                        &interaction,
+                        stored_forms.as_ref(),
+                        forms.as_deref(),
+                        name,
+                        &data.custom_id,
+                    )
+                    .await
+                    {
                         // Opened: its submission is what wakes the bot.
                         Ok(()) => return,
                         Err(why) => {
@@ -836,23 +863,58 @@ async fn acknowledge(http: &Client, interaction: &Interaction) {
     }
 }
 
-/// Open the form `name` from `forms` as the click's answer, or say why it did not open.
+/// Open the form `name` as the click's answer, or say why it did not open.
+/// The form is resolved first (see [`resolve_form`]), then shaped
+/// ([`modal`]): a stored row that is not a modal's data fails the same way
+/// a bad folder file does, each naming its own source.
 async fn open(
     http: &Client,
     interaction: &Interaction,
+    stored_forms: Option<&Arc<dyn FormSource>>,
     forms: Option<&Path>,
     name: &str,
     custom_id: &str,
 ) -> Result<(), String> {
-    let forms = forms.ok_or("the bot has no folder, so it keeps no forms")?;
-    let path = forms.join(format!("{name}.json"));
-    let text = std::fs::read_to_string(&path)
-        .map_err(|error| format!("{} cannot be read: {error}", path.display()))?;
-    let modal = modal(&text, custom_id).map_err(|why| format!("{}: {why}", path.display()))?;
+    let (text, source) = resolve_form(stored_forms, forms, name).await?;
+    let modal = modal(&text, custom_id).map_err(|why| format!("{source}: {why}"))?;
     // 9: MODAL.
     respond(http, interaction, &json!({ "type": 9, "data": modal }))
         .await
         .map_err(|error| format!("Discord refused it: {error}"))
+}
+
+/// The form `name`'s modal text and where it came from, in precedence
+/// order: the stored form when a source was handed in and holds one (a
+/// runtime creation or edit — it wins), else the folder file
+/// `forms/<name>.json`. A source that cannot be read is an error naming
+/// the stored form, never a silent fall-back to the file: the file would
+/// open a form the stored edit meant to replace, and say nothing.
+async fn resolve_form(
+    stored_forms: Option<&Arc<dyn FormSource>>,
+    forms: Option<&Path>,
+    name: &str,
+) -> Result<(String, String), String> {
+    if let Some(source) = stored_forms {
+        match source.form(name).await {
+            Ok(Some(text)) => return Ok((text, format!("the stored form `{name}`"))),
+            Ok(None) => {}
+            Err(error) => {
+                return Err(format!("the stored form `{name}` could not be read: {error}"));
+            }
+        }
+    }
+    let Some(forms) = forms else {
+        return Err(match stored_forms {
+            Some(_) => format!(
+                "there is no stored form named `{name}`, and the bot has no folder, so it keeps no forms"
+            ),
+            None => "the bot has no folder and no stored forms, so it keeps no forms".to_string(),
+        });
+    };
+    let path = forms.join(format!("{name}.json"));
+    let text = std::fs::read_to_string(&path)
+        .map_err(|error| format!("{} cannot be read: {error}", path.display()))?;
+    Ok((text, path.display().to_string()))
 }
 
 /// The form a `form:<name>` or `form:<name>:<extra>` button opens, when the name is one a file
@@ -1122,6 +1184,70 @@ mod tests {
         ] {
             assert_eq!(form_name(wrong), None, "{wrong}");
         }
+    }
+
+    /// A form source holding one form's text, and one holding nothing: the
+    /// two answers a stored-forms seam gives a click.
+    struct Holds(String);
+
+    #[async_trait]
+    impl FormSource for Holds {
+        async fn form(&self, _name: &str) -> Result<Option<String>, Error> {
+            Ok(Some(self.0.clone()))
+        }
+    }
+
+    struct HoldsNothing;
+
+    #[async_trait]
+    impl FormSource for HoldsNothing {
+        async fn form(&self, _name: &str) -> Result<Option<String>, Error> {
+            Ok(None)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stored_form_overrides_the_folder_file_of_the_same_name() {
+        // The folder file, as shipped.
+        let folder =
+            std::env::temp_dir().join(format!("tsukuyomi-form-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).expect("the test folder");
+        std::fs::write(
+            folder.join("bug.json"),
+            r#"{"title": "From the folder", "components": []}"#,
+        )
+        .expect("the folder form");
+
+        // Stored wins over the file of the same name, and names its source.
+        let stored: Arc<dyn FormSource> = Arc::new(Holds(
+            r#"{"title": "From the store", "components": []}"#.to_string(),
+        ));
+        let (text, source) = resolve_form(Some(&stored), Some(&folder), "bug")
+            .await
+            .expect("the stored form");
+        assert!(text.contains("From the store"), "{text}");
+        assert_eq!(source, "the stored form `bug`");
+
+        // No stored form of the name: the folder file is the fallback.
+        let empty: Arc<dyn FormSource> = Arc::new(HoldsNothing);
+        let (text, source) = resolve_form(Some(&empty), Some(&folder), "bug")
+            .await
+            .expect("the folder form");
+        assert!(text.contains("From the folder"), "{text}");
+        assert!(source.ends_with("bug.json"), "{source}");
+
+        // Neither source nor folder: said honestly, with no folder to blame.
+        let error = resolve_form(Some(&empty), None, "bug")
+            .await
+            .expect_err("no form anywhere");
+        assert!(error.contains("no stored form named `bug`"), "{error}");
+        let error = resolve_form(None, None, "bug")
+            .await
+            .expect_err("no form anywhere");
+        assert!(error.contains("no folder and no stored forms"), "{error}");
+
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     #[test]

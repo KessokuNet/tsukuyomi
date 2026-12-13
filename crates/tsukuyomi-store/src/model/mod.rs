@@ -40,10 +40,12 @@
 //! round-trip test covers that by comparing what was written with what came back.
 
 pub mod conversation;
+pub mod forms;
 pub mod knowledge;
 pub mod orchestration;
 pub mod trace;
 
+pub use forms::Form;
 pub use conversation::{
     Conversation, ConversationKind, Entry, EntryRole, Person, Place, PlaceKind, Run, RunState,
     Step, Summary, ToolCall,

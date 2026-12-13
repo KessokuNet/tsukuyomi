@@ -49,6 +49,7 @@ pub mod artifacts;
 pub mod tasks;
 pub mod ingress;
 pub mod dreaming;
+pub mod forms;
 
 use std::fmt;
 
@@ -60,6 +61,7 @@ use tsukuyomi_core::{Checkpoint, Error, Result, RunStore, Stored, TurnState};
 pub use embedding::{DIMENSIONS, Pending};
 pub use memory::{Hit, Kept, Memories, RELEVANCE_FLOOR};
 pub use artifacts::{Artifacts, Got, KeptArtifact, Put};
+pub use forms::Forms;
 pub use arrival::Held;
 pub use rules::Rule;
 pub use outbox::Send;
