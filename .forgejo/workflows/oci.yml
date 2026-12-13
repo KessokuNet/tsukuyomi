@@ -212,7 +212,15 @@ jobs:
           fi
           set -- $tags
           primary=$1; shift
+          # --network=host: buildah's isolated build network resolves
+          # public names but not *.svc.cluster.local, so sccache cannot
+          # reach Garage from inside the build (run 22 died at STEP 18
+          # DNS lookup after every earlier layer had cached fine).
+          # Host networking shares the job container's network/DNS,
+          # from which Garage resolves (the check job's sccache hits
+          # it at 100%).
           scripts/build-image.sh "$primary" \
+            --network=host \
             --cache-from "$IMAGE-buildcache" \
             --cache-to "$IMAGE-buildcache" \
             --build-arg GIT_SHA="$long" \
