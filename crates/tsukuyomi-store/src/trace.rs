@@ -72,8 +72,9 @@ pub struct TracedSpan {
     pub name: String,
     pub status: SpanStatus,
     pub error: Option<String>,
-    /// The span's facts, as data.
-    pub attributes: Object,
+    /// The span's facts, as data (read back as JSON: the row's object
+    /// as the server answered it, not the writer's Surreal object).
+    pub attributes: serde_json::Map<String, serde_json::Value>,
     pub start_at: DateTime<Utc>,
     pub end_at: Option<DateTime<Utc>>,
 }
@@ -89,7 +90,7 @@ pub struct TracedEpisode {
     /// The conversation key it ran in, resolved from the row's link.
     pub conversation: Option<String>,
     pub status: SpanStatus,
-    pub attributes: Object,
+    pub attributes: serde_json::Map<String, serde_json::Value>,
     pub started_at: DateTime<Utc>,
     pub ended_at: Option<DateTime<Utc>>,
     /// Its spans, oldest first.
@@ -390,11 +391,15 @@ fn at(row: &serde_json::Value, field: &str) -> Option<DateTime<Utc>> {
     text(row, field).and_then(|value| DateTime::parse_from_rfc3339(&value).ok()).map(|at| at.with_timezone(&Utc))
 }
 
-/// A row's `attributes` object as data, `{}` when it is not one.
-fn object(row: &serde_json::Value) -> Object {
-    match row.get("attributes") {
-        Some(value) => serde_json::from_value(value.clone()).unwrap_or_default(),
-        None => Object::default(),
+/// A row's `attributes` object as JSON data, `{}` when it is not one.
+/// Deserializing into the writer's Surreal `Object` silently failed
+/// (unwrap_or_default to empty), dropping every attribute on read-back
+/// while the rows in the database were correct — the read model is
+/// plain JSON so what the server answered is what callers get.
+fn object(row: &serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
+    match row.get("attributes").and_then(serde_json::Value::as_object) {
+        Some(map) => map.clone(),
+        None => serde_json::Map::new(),
     }
 }
 

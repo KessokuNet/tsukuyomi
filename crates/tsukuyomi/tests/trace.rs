@@ -22,7 +22,6 @@ use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
 use futures::StreamExt;
 use serde_json::{Value, json};
-use surrealdb::types::Object;
 use tsukuyomi::platforms::trace::{TraceSource, router_with};
 use tsukuyomi_store::model::SpanStatus;
 use tsukuyomi_store::{TracedEpisode, TracedSpan};
@@ -62,7 +61,14 @@ fn episode(name: &str, status: SpanStatus, at: DateTime<Utc>) -> TracedEpisode {
         name: span_name.to_string(),
         status,
         error: None,
-        attributes: Object::new(),
+        attributes: if span_name == "model.call" {
+            serde_json::Map::from_iter([(
+                "model.reply".to_string(),
+                serde_json::json!("hello trace"),
+            )])
+        } else {
+            serde_json::Map::new()
+        },
         start_at: at,
         end_at: end,
     };
@@ -72,7 +78,7 @@ fn episode(name: &str, status: SpanStatus, at: DateTime<Utc>) -> TracedEpisode {
         name: name.to_string(),
         conversation: Some("discord:#trace".to_string()),
         status,
-        attributes: Object::new(),
+        attributes: serde_json::Map::new(),
         started_at: at,
         ended_at: Some(at + TimeDelta::milliseconds(40)),
         spans: vec![
@@ -234,6 +240,11 @@ async fn a_replay_streams_episodes_in_openai_shape() {
         got[3].data["span"]["parent_id"],
         json!("span:"),
         "the child's parent is the root span"
+    );
+    // Stored attributes reach the stream whole, not dropped to {}.
+    assert_eq!(
+        got[4].data["span"]["attributes"]["model.reply"],
+        json!("hello trace")
     );
 }
 

@@ -112,6 +112,17 @@ async fn an_episode_round_trips_whole() {
         "the tool span hangs off the root"
     );
     assert_eq!(tool.trace_id, trace_id, "spans carry their episode's id");
+    // Attributes written at span start and merged at finish both read
+    // back (regression: the read path dropped them to {} while the
+    // rows held them, so /trace streamed empty attributes).
+    assert_eq!(
+        tool.attributes.get("tool.name"),
+        Some(&serde_json::json!("note"))
+    );
+    assert_eq!(
+        tool.attributes.get("tool.ms"),
+        Some(&serde_json::json!(3))
+    );
 }
 
 #[tokio::test]

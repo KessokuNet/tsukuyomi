@@ -66,6 +66,8 @@ ulid.workspace = true
 reqwest.workspace = true
 
 [dev-dependencies]
+# The trace endpoint tests stream SSE bodies off reqwest responses.
+reqwest = { workspace = true, features = ["stream"] }
 # Replays recorded classifier traffic, so the judge's wires are tested without a key.
 rig-cassette.workspace = true
 # rig's scripted model, so the provider's stream is tested through rig's own erasure.

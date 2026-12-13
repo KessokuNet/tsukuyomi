@@ -414,9 +414,11 @@ fn rfc3339(at: DateTime<Utc>) -> String {
     at.to_rfc3339_opts(SecondsFormat::Secs, true)
 }
 
-/// A SurrealDB object as a JSON object.
-fn object_value(object: &surrealdb::types::Object) -> Value {
-    serde_json::to_value(object.clone()).unwrap_or_else(|_| json!({}))
+/// A span's/episode's attributes, already JSON as read from the store.
+fn object_value(
+    attributes: &serde_json::Map<String, serde_json::Value>,
+) -> Value {
+    Value::Object(attributes.clone())
 }
 
 /// The store's reader as a [`TraceSource`]: what `bot.rs` wires in.
