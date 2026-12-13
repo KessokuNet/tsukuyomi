@@ -1,11 +1,24 @@
-# What must not enter the image.
+# What must not enter the build context. This file and .containerignore are kept identical:
+# buildah/podman honors .containerignore, docker honors .dockerignore.
 #
-# `.env` is the one that matters: it holds the credentials a checkout runs with, and a layer
-# cannot be un-happened. `.git`, `target` and `.delta` are only size.
+# `.env` and the local config are the ones that matter: they hold the credentials and
+# addresses a checkout runs with, and a layer cannot be un-happened. The rest is size.
 .env
 .env.*
 !.env.example
+*.local.toml
+**/*.local.toml
+bots/
+secrets/
 .git
 .delta
 target
+.cache
 **/*.log
+.DS_Store
+**/.DS_Store
+*.swp
+*.swo
+*~
+.idea/
+.vscode/

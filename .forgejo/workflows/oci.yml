@@ -1,0 +1,79 @@
+# Build and push the OCI image to the Forgejo registry
+# (git.cappuchino.xyz/kessokunet/tsukuyomi). This workflow only builds and pushes:
+# deploying and rolling back remain host scripts (docs/parity.md, Operations).
+#
+# Registry login assumption: the Forgejo runner injects GITEA_TOKEN into the job
+# environment (the same token as secrets.GITEA_TOKEN); the login below reads the
+# environment variable, never a checked-in credential.
+#
+# The job runs in a privileged podman container because the build itself builds
+# containers. quay.io/podman/stable was verified to resolve and to carry podman
+# and git (`podman manifest inspect`, 2026-08). If overlay storage is unusable
+# inside the runner's container, the build step retries with the vfs driver.
+name: oci
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    container:
+      image: quay.io/podman/stable:latest
+      options: --privileged
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and push the image
+        env:
+          IMAGE: git.cappuchino.xyz/kessokunet/tsukuyomi
+          ACTOR: ${{ github.actor }}
+          SHA: ${{ github.sha }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          set -eu
+
+          # Tags: a vX.Y.Z tag publishes X.Y.Z and latest; anything else (a push to
+          # main, or a manual dispatch) publishes main and sha-<short>.
+          short=$(printf '%.7s' "$SHA")
+          case "$REF_TYPE:$REF_NAME" in
+            tag:v*)
+              version=${REF_NAME#v}
+              tags="$IMAGE:$version $IMAGE:latest"
+              ;;
+            *)
+              version=""
+              tags="$IMAGE:main $IMAGE:sha-$short"
+              ;;
+          esac
+
+          tag_args=()
+          for tag in $tags; do
+            tag_args+=(-t "$tag")
+          done
+
+          # Overlay-in-container needs working mount support in the privileged
+          # job container; where it is absent, fall back to vfs once, up front.
+          driver_args=()
+          driver=$(podman info --format '{{.Store.GraphDriverName}}' 2>/dev/null || true)
+          case "$driver" in
+            overlay|fuse-overlayfs) ;;
+            *)
+              echo "storage driver '$driver' cannot build here; using vfs" >&2
+              driver_args=(--storage-driver=vfs)
+              ;;
+          esac
+
+          podman "${driver_args[@]}" build "${tag_args[@]}" \
+            --build-arg GIT_SHA="$SHA" --build-arg VERSION="$version" .
+
+          printf '%s' "$GITEA_TOKEN" | podman "${driver_args[@]}" login git.cappuchino.xyz \
+            --username "$ACTOR" --password-stdin
+          for tag in $tags; do
+            podman "${driver_args[@]}" push "$tag"
+          done

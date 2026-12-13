@@ -1,6 +1,9 @@
 # syntax=docker/dockerfile:1
 
-# An OCI image for tsukuyomi: the bot, and the tool server it talks to over a unix socket.
+# An OCI image for tsukuyomi: the bot, the tool server it talks to over a unix socket, and
+# the ACP bridge, in one image under three names in /usr/local/bin. Forgejo CI
+# (.forgejo/workflows/oci.yml) builds and pushes it to
+# git.cappuchino.xyz/kessokunet/tsukuyomi; deploys still mount config and secrets from the host.
 #
 # ```sh
 # podman build -t tsukuyomi .            # or: docker build -t tsukuyomi .
@@ -21,8 +24,10 @@
 # toolserver resolves tools' paths against that directory on its own filesystem — so a tools
 # container without the mount runs every tool in the image's empty /workspace.
 #
-# Two binaries, one image: `tsukuyomi` is the bot (ENTRYPOINT; `run` by default, `migrate` for
-# the schema), and `tsukuyomi-toolserver` is the machine's tools, JSON over a unix socket. A
+# Three binaries, one image: `tsukuyomi` is the bot (ENTRYPOINT under tini; `run` by default,
+# `migrate` for the schema), `tsukuyomi-toolserver` is the machine's tools, JSON over a unix
+# socket, and `tsukuyomi-acp` bridges an ACP client to a bot web place. The toolserver and
+# acp containers override the entrypoint, as below. A
 # deployment runs both from this image with a shared /run/tsukuyomi, which is where each looks
 # for the socket by default:
 #
@@ -54,7 +59,22 @@
 
 # The workspace's `rust-version` is 1.97.1; this is the toolchain it was built and tested with
 # here. A newer one would work, and would be a different image.
-FROM docker.io/library/rust:1.100-bookworm AS build
+FROM docker.io/library/rust:1.100-slim-bookworm AS build
+
+# What the slim builder lacks and the workspace's C builds need: `aws-lc-sys` (rustls's
+# aws_lc_rs provider, in Cargo.lock) compiles AWS-LC through CMake with a C compiler, and
+# bindgen-driven crates want clang present. Verified by building this stage; drop a package
+# only when a build without it still passes.
+# `APT::Sandbox::User=root`: under a rootless buildah the usual `_apt` sandbox user is not
+# mapped into the build namespace and apt dies on setgroups; as root it is a no-op.
+RUN apt-get -o APT::Sandbox::User=root update \
+ && apt-get -o APT::Sandbox::User=root install --no-install-recommends --yes \
+      build-essential \
+      clang \
+      cmake \
+      ninja-build \
+      pkg-config \
+ && rm -rf /var/lib/apt/lists/*
 
 # sccache, built once in its own layer. It caches each crate's compiled output, which is what
 # makes a rebuild after a source change cost the changed crate and its dependents rather than
@@ -132,9 +152,9 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     else \
       echo "sccache: disk cache in $SCCACHE_DIR"; \
     fi; \
-    cargo build --locked --release --bins -p tsukuyomi -p tsukuyomi-toolserver; \
+    cargo build --locked --release --bins -p tsukuyomi -p tsukuyomi-toolserver -p tsukuyomi-acp; \
     mkdir -p /out; \
-    cp target/release/tsukuyomi target/release/tsukuyomi-toolserver /out/; \
+    cp target/release/tsukuyomi target/release/tsukuyomi-toolserver target/release/tsukuyomi-acp /out/; \
     sccache --show-stats
 
 # The runtime. glibc, because the build is a glibc build and a musl image would need a second
@@ -143,9 +163,10 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 # them is a bot that cannot read its own workspace.
 FROM docker.io/library/debian:bookworm-slim
 
-RUN apt-get update \
- && apt-get install --no-install-recommends --yes \
+RUN apt-get -o APT::Sandbox::User=root update \
+ && apt-get -o APT::Sandbox::User=root install --no-install-recommends --yes \
       ca-certificates \
+      tini \
       python3 \
       bash \
       coreutils \
@@ -164,6 +185,7 @@ RUN useradd --system --uid 10001 --create-home --home-dir /home/tsukuyomi --shel
 
 COPY --from=build /out/tsukuyomi /usr/local/bin/tsukuyomi
 COPY --from=build /out/tsukuyomi-toolserver /usr/local/bin/tsukuyomi-toolserver
+COPY --from=build /out/tsukuyomi-acp /usr/local/bin/tsukuyomi-acp
 
 ENV TSUKUYOMI_CONFIG=/etc/tsukuyomi/tsukuyomi.toml \
     XDG_RUNTIME_DIR=/run/tsukuyomi \
@@ -176,11 +198,19 @@ WORKDIR /workspace
 # `-p 7420:7420` is the deployment's decision.
 EXPOSE 7420
 
+# Provenance, from build args (CI passes both; a plain local build leaves them empty):
+#   podman build --build-arg GIT_SHA=$(git rev-parse HEAD) --build-arg VERSION=0.1.0 .
+ARG GIT_SHA=""
+ARG VERSION=""
 LABEL org.opencontainers.image.title="tsukuyomi" \
       org.opencontainers.image.description="An agent in Rust: the loop, the wires and the memory, as one process." \
-      org.opencontainers.image.source="https://github.com/korewaChino/tsukuyomi"
+      org.opencontainers.image.source="https://git.cappuchino.xyz/KessokuNet/tsukuyomi" \
+      org.opencontainers.image.revision="${GIT_SHA}" \
+      org.opencontainers.image.version="${VERSION}"
 
-# `run` unless the caller says otherwise, so the common case needs no arguments. `migrate` is
-# the other one worth knowing: it applies the schema the binary carries.
-ENTRYPOINT ["/usr/local/bin/tsukuyomi"]
+# tini as PID 1 reaps zombies from the tools the toolserver spawns; `run` unless the caller
+# says otherwise, so the common case needs no arguments. `migrate` is the other one worth
+# knowing: it applies the schema the binary carries. The toolserver and acp containers
+# override the entrypoint with their own binary (see the header).
+ENTRYPOINT ["tini", "--", "tsukuyomi"]
 CMD ["run"]

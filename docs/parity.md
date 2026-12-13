@@ -242,7 +242,7 @@ And one working rule, in `AGENTS.md`: one cargo job at a time, through pueue.
 | Many bots on one machine | the gateway serves every bot | Absent |
 | `init`, `login`, bot creation | provider tokens named by `env` or `file` | Absent — not needed: one agent runs on this deployment by design
 | `service install/restart/logs`, systemd units | none | Absent |
-| Pull deploy with rollback | none | Absent — not applicable: a host deploy script, not bot code
+| Pull deploy with rollback | none | Absent — not applicable: CI builds and pushes OCI images (`.forgejo/workflows/oci.yml`); deploy/rollback remain host scripts, not bot code
 | Traces and spans | `trace`/`span` rows (0004) written per episode by a filtering
 `tracing-subscriber` layer (`tracing.rs`: `TraceLayer` admits only
 `tsukuyomi::trace*` targets and sites emit spans/events under it — a `turn`

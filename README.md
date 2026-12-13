@@ -29,10 +29,14 @@ is why only the credential needs to stay out of Git.
 scripts/build-image.sh              # -> tsukuyomi:latest
 ```
 
-The `Containerfile` builds the bot and `tsukuyomi-toolserver` in one image: a Rust build stage
-and a slim runtime with the tools a coworker is expected to have. No configuration and no
-secret is in any layer; `tsukuyomi.toml` is mounted at `/etc/tsukuyomi/tsukuyomi.toml` and
-`/workspace` is where the bot folder goes.
+The `Containerfile` builds the bot, `tsukuyomi-toolserver` and `tsukuyomi-acp` in one image: a
+Rust build stage and a slim runtime (tini as PID 1) with the tools a coworker is expected to
+have. No configuration and no secret is in any layer; `tsukuyomi.toml` is mounted at
+`/etc/tsukuyomi/tsukuyomi.toml` and `/workspace` is where the bot folder goes. Forgejo CI
+(`.forgejo/workflows/oci.yml`) builds and pushes the same image to
+`git.cappuchino.xyz/kessokunet/tsukuyomi` (`main`+`sha-<short>` from `main`, `X.Y.Z`+`latest`
+from a `vX.Y.Z` tag); deploying and rolling back stay host scripts. `just oci` queues a local
+build through pueue.
 
 `scripts/build-image.sh` is the supported way to build it, because it wires up the caches:
 sccache for compiled crates (its directory lives in the target bind, so it survives between

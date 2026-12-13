@@ -58,6 +58,7 @@ set -- \
     --layers \
     --volume "$target:$container_target:Z" \
     --build-arg "SCCACHE_DIR=$container_target/.sccache" \
+    --build-arg "GIT_SHA=${GIT_SHA:-$(git -C "$root" rev-parse HEAD)}" \
     --tag "$image" \
     "$@"
 

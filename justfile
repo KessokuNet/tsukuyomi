@@ -22,6 +22,12 @@ gate:
     env -u TMPDIR pueue add -- 'cargo clippy --workspace > ~/.cache/gate.log 2>&1; echo "clippy=$?" >> ~/.cache/gate.log; cargo nextest run --workspace >> ~/.cache/gate.log 2>&1; echo "ws=$?" >> ~/.cache/gate.log; date -u +"finished=%Y-%m-%dT%H:%M:%SZ" >> ~/.cache/gate.log'
     @echo "queued — follow with: pueue status && tail -f ~/.cache/gate.log"
 
+# Build the OCI image locally (podman, via scripts/build-image.sh so the target dir and
+# sccache caches live on the host). Heavy, so queued through pueue like `gate`.
+oci:
+    env -u TMPDIR pueue add -- 'scripts/build-image.sh tsukuyomi:local > ~/.cache/oci.log 2>&1; echo "exit=$?" >> ~/.cache/oci.log'
+    @echo "queued — follow with: pueue status && tail -f ~/.cache/oci.log"
+
 build:
     cargo build --workspace
 
