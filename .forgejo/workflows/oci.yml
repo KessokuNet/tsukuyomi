@@ -4,13 +4,12 @@
 #
 # Runners: the self-hosted kit/pup runners serve [self-hosted, linux, fedora].
 # There is no ubuntu-latest runner on this instance — asking for one silently
-# queues forever. The check job runs in the rust slim image (the same
-# builder the Containerfile uses — verified to carry cargo); the image
-# job runs on the host, which has podman, because build-image.sh binds a
-# host target directory into the build. The forgejo-ci:fedora45 image
-# itself carries neither cargo nor podman (verified by pulling it; run
-# 1974 died on `rustc: command not found` inside it, run 1975 on the
-# host PATH).
+# queues forever. The check job runs in the forgejo-ci:fedora45 image
+# (which has node, so checkout works, but neither cargo nor podman —
+# verified by pulling it; runs 1974/1975 died on `cargo: command not
+# found`) and installs the Rust toolchain in-job when cargo is absent.
+# The image job runs on the host, which has podman, because
+# build-image.sh binds a host target directory into the build.
 #
 # sccache: backed by the Garage bucket sccache-tsukuyomi, reached at
 # http://garage.garage.svc.cluster.local:3900 with Garage's own region name
@@ -46,7 +45,7 @@ jobs:
   check:
     runs-on: [self-hosted, linux, fedora]
     container:
-      image: docker.io/library/rust:1.100-slim-bookworm
+      image: git.cappuchino.xyz/kessokunet/forgejo-ci:fedora45
     env:
       CARGO_BUILD_JOBS: "2"
       SCCACHE_BUCKET: sccache-tsukuyomi
@@ -75,6 +74,14 @@ jobs:
             echo "AWS_ACCESS_KEY_ID=$SCCACHE_AWS_ACCESS_KEY_ID"
             echo "AWS_SECRET_ACCESS_KEY=$SCCACHE_AWS_SECRET_ACCESS_KEY"
           } >> "$GITHUB_ENV"
+      - name: Install the Rust toolchain if cargo is absent
+        run: |
+          set -eu
+          if ! command -v cargo >/dev/null 2>&1; then
+            curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          cargo --version
       - name: Install sccache 0.21.0
         run: |
           set -eu
