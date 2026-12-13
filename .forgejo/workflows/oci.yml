@@ -4,10 +4,13 @@
 #
 # Runners: the self-hosted kit/pup runners serve [self-hosted, linux, fedora].
 # There is no ubuntu-latest runner on this instance — asking for one silently
-# queues forever. Jobs run on the host (no job container): the
-# forgejo-ci:fedora45 image carries neither cargo nor podman (verified by
-# pulling it), while the host runner has both — run 1974 failed exactly on
-# `rustc: command not found` inside that container.
+# queues forever. The check job runs in the rust slim image (the same
+# builder the Containerfile uses — verified to carry cargo); the image
+# job runs on the host, which has podman, because build-image.sh binds a
+# host target directory into the build. The forgejo-ci:fedora45 image
+# itself carries neither cargo nor podman (verified by pulling it; run
+# 1974 died on `rustc: command not found` inside it, run 1975 on the
+# host PATH).
 #
 # sccache: backed by the Garage bucket sccache-tsukuyomi, reached at
 # http://garage.garage.svc.cluster.local:3900 with Garage's own region name
@@ -42,6 +45,8 @@ on:
 jobs:
   check:
     runs-on: [self-hosted, linux, fedora]
+    container:
+      image: docker.io/library/rust:1.100-slim-bookworm
     env:
       CARGO_BUILD_JOBS: "2"
       SCCACHE_BUCKET: sccache-tsukuyomi
