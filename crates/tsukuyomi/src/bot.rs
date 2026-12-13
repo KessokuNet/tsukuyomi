@@ -33,7 +33,7 @@ use rig_agent::run::RunSpec;
 use serde_json::Value;
 use stable_eyre::eyre::{Context, Result, bail, eyre};
 use tokio::task::JoinSet;
-use tsukuyomi_core::{Error, ToolDef, ToolHost};
+use tsukuyomi_core::{Error, RunStore, ToolDef, ToolHost};
 use tsukuyomi_store::{Memories, SurrealRunStore, TypedRunStore, typed};
 use tsukuyomi_toolhost::{Hello, SocketToolHost};
 
@@ -41,6 +41,7 @@ use crate::agent::Agent;
 use crate::channels::{Debounce, Hub, Inbox};
 use crate::clock::{Backend, Poster, Scheduler};
 use crate::config::{ApiType, Config, ExtractSetting, JudgeSetting, SchedulerBackend};
+use crate::context_tools::ContextTools;
 use crate::decision::DecisionTools;
 use crate::embed::{Embed, Embedder, sweep};
 use crate::extract::Extractor;
@@ -144,6 +145,10 @@ async fn run_bot(
     // source (what a click opens) and the `form` tool (what creates them).
     // Built before the platforms so Discord gets it folder or no folder.
     let forms = tsukuyomi_store::Forms::new(runs.client());
+    // The conversations as the loop keeps them, handed to two readers: the
+    // agent that runs a turn in one, and the `read_context` tool that reads
+    // another one. One store, so a read sees exactly what a turn saved.
+    let run_store: Arc<dyn RunStore> = Arc::new(runs.clone());
     let platforms = platforms(
         config,
         Arc::clone(&store),
@@ -262,6 +267,14 @@ async fn run_bot(
     // store handle Discord opens stored forms through, so a form the agent
     // puts is what the next `form:<name>` click opens.
     let tools = Arc::new(FormTools::new(forms, Arc::new(wake_tools)));
+    // Reading another conversation beside them: the `read_context` tool over
+    // the same run store the agent saves its turns to, labelled with the
+    // name the bot answers to in its prompt.
+    let tools = Arc::new(ContextTools::new(
+        Arc::clone(&run_store),
+        tools,
+        prompt.name().unwrap_or("the bot"),
+    ));
     // Calling another agent, beside them: the `a2a` tool over `[a2a.peers.*]`.
     // With no peer configured it advertises nothing (see `A2aTools`).
     let tools: Arc<dyn tsukuyomi_core::ToolHost> = Arc::new(
@@ -316,7 +329,7 @@ async fn run_bot(
     // before the conversation starts.
     let prefix = prefix_tokens(&prompt, &tools.definitions().await?);
     let model = model(config)?;
-    let mut agent = Agent::new(Arc::clone(&model), tools, Arc::new(runs), spec)
+    let mut agent = Agent::new(Arc::clone(&model), tools, run_store, spec)
         .await
         .map_err(|error| eyre!("the agent cannot start: {error}"))?
         .with_prompt(prompt);

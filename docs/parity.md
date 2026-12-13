@@ -203,7 +203,7 @@ And one working rule, in `AGENTS.md`: one cargo job at a time, through pueue.
 | Embedding pipeline | the sweep in `embed.rs`: every minute and after each memory write, the `text` of `memory`, of the bot's own tables and of user/assistant `entry` rows whose vector is missing or stale by hash, batched to `/embeddings`; vectors of deleted records pruned hourly (`tests/memory.rs`) | Runs — against a fake embedder in tests; no live endpoint tried yet |
 | Artifacts | bucket bytes + metadata rows (0029), artifact tools, `carried` linkage, A2A rendering (text/data/file parts, 256KiB inline cap) | Runs — published URLs absent |
 | Dreaming and pruning | dream sweep (`dreaming.rs` store+harness): finished traces and routine runs pruned by window, step payloads emptied with rows standing | Runs — live suite (`tests/dreaming.rs`) |
-| Reading another context as a tool | none | Absent |
+| Reading another context as a tool | `read_context` (`context_tools.rs`): a `place` address and optional `limit` (20 by default, clamped to 1–100) over `RunStore::load` keyed by that address, the most recent messages oldest first as `person:`/`<bot>:` lines reusing the judge's stored-line conversion (`agent.rs`); an 8,000-character bound drops the oldest shown, and an unknown or empty place is a tool error, not an empty answer | Runs — store-backed unit tests over a seeded `FileRunStore`; this is not the pots `context` tool of the Tools row below, which stays absent |
 
 ### Tools
 

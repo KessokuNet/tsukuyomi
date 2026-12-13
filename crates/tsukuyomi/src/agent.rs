@@ -812,7 +812,11 @@ fn arrival_line(arrival: &Message, at: chrono::DateTime<Utc>) -> Line {
 /// fields stay absent, and `at` is the read's time. A file arrived as a file
 /// part was rendered into that text (`[file: name (type) where]`), so a
 /// stored line carries no `files`.
-fn stored_line(message: &RigMessage, bot: &str, at: chrono::DateTime<Utc>) -> Option<Line> {
+pub(crate) fn stored_line(
+    message: &RigMessage,
+    bot: &str,
+    at: chrono::DateTime<Utc>,
+) -> Option<Line> {
     let words = |texts: Vec<&str>| texts.concat();
     match message {
         RigMessage::System { .. } => None,
