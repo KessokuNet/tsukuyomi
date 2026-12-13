@@ -633,7 +633,8 @@ async fn the_layer_persists_and_pushes_what_macros_emit_async() {
             target: "tsukuyomi::trace",
             "turn",
             trace.episode = true,
-            trace.conversation = "discord:#layer"
+            trace.conversation = "discord:#layer",
+            turn.outcome = tracing::field::Empty
         );
         span.in_scope(|| {
             tracing::event!(name: "model.delta", target: "tsukuyomi::trace", tracing::Level::DEBUG, trace.live_only = true, delta.kind = "reasoning", delta.text = "thinking");
@@ -681,6 +682,12 @@ async fn the_layer_persists_and_pushes_what_macros_emit_async() {
     assert_eq!(
         got[4].body["span"]["attributes"]["turn.answer"],
         json!("hi")
+    );
+    // Fields recorded on the open span after creation land on its
+    // finished frame (the SpanModel/SpanTools outcome-recording path).
+    assert_eq!(
+        got[5].body["span"]["attributes"]["turn.outcome"],
+        json!("done")
     );
     watchers.unregister(_id);
 }

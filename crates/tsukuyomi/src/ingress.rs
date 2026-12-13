@@ -684,7 +684,9 @@ impl Bus {
             target: crate::tracing::TRACE_TARGET,
             "ingress",
             trace.episode = true,
-            trace.conversation = envelope.context.as_str()
+            trace.conversation = envelope.context.as_str(),
+            ingress.message_id = tracing::field::Empty,
+            error = tracing::field::Empty
         );
         if let Some(id) = &envelope.message.message_id {
             ingress_span.record("ingress.message_id", id.as_str());

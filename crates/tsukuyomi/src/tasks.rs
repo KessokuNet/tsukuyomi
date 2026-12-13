@@ -181,7 +181,10 @@ impl TaskTools {
             trace.conversation = task.context.as_str(),
             task.id = task.id.as_str(),
             task.context = task.context.as_str(),
-            task.model = task.model.as_str()
+            task.model = task.model.as_str(),
+            task.parent = tracing::field::Empty,
+            task.profile = tracing::field::Empty,
+            error = tracing::field::Empty
         );
         if let Some(parent) = &task.parent {
             task_span.record("task.parent", parent.as_str());

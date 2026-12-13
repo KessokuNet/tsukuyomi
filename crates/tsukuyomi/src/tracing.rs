@@ -1234,7 +1234,7 @@ fn record_model_outcome(
 #[async_trait]
 impl Model for SpanModel {
     async fn complete(&self, request: CompletionRequest) -> Result<ModelReply> {
-        let span = tracing::debug_span!(target: TRACE_TARGET, "model.call");
+        let span = tracing::debug_span!(target: TRACE_TARGET, "model.call", model.ms = tracing::field::Empty, model.tokens.in = tracing::field::Empty, model.tokens.out = tracing::field::Empty, model.reply = tracing::field::Empty, model.reasoning = tracing::field::Empty, error = tracing::field::Empty);
         let started = Instant::now();
         let outcome = async { self.inner.complete(request).await }
             .instrument(span.clone())
@@ -1244,7 +1244,7 @@ impl Model for SpanModel {
     }
 
     async fn stream(&self, request: CompletionRequest, deltas: Sink<'_>) -> Result<ModelReply> {
-        let span = tracing::debug_span!(target: TRACE_TARGET, "model.call");
+        let span = tracing::debug_span!(target: TRACE_TARGET, "model.call", model.ms = tracing::field::Empty, model.tokens.in = tracing::field::Empty, model.tokens.out = tracing::field::Empty, model.reply = tracing::field::Empty, model.reasoning = tracing::field::Empty, error = tracing::field::Empty);
         let started = Instant::now();
         // The reasoning, aggregated from the fragments as they stream
         // (in order, whole) while every fragment still reaches the
@@ -1322,7 +1322,7 @@ impl ToolHost for SpanTools {
     }
 
     async fn execute(&self, name: &str, arguments: &Value) -> Result<Value> {
-        let span = tracing::debug_span!(target: TRACE_TARGET, "tool.call", tool.name = name);
+        let span = tracing::debug_span!(target: TRACE_TARGET, "tool.call", tool.name = name, tool.ms = tracing::field::Empty, tool.args = tracing::field::Empty, tool.bytes = tracing::field::Empty, tool.result = tracing::field::Empty, error = tracing::field::Empty);
         let started = Instant::now();
         let outcome = async { self.inner.execute(name, arguments).await }
             .instrument(span.clone())

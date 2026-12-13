@@ -1187,7 +1187,8 @@ impl Scheduler {
             routine.kind = routine.kind_of(),
             command.run = run.as_str(),
             command.timeout_ms = routine.timeout_ms,
-            command.has_place = place.is_some()
+            command.has_place = place.is_some(),
+            error = tracing::field::Empty
         );
         tracing::event!(name: "command.started", target: crate::tracing::TRACE_TARGET, parent: &command_span, tracing::Level::DEBUG, routine.outcome = "started", command.run = run.as_str(), command.timeout_ms = routine.timeout_ms, command.has_place = place.is_some(), error = "");
         let command_record = command_span.clone();
@@ -1296,7 +1297,8 @@ impl Scheduler {
             trace.episode = true,
             trace.conversation = wake.place.as_str(),
             wake.id = wake.id.as_str(),
-            wake.place = wake.place.as_str()
+            wake.place = wake.place.as_str(),
+            error = tracing::field::Empty
         );
         tracing::event!(name: "wake.fire", target: crate::tracing::TRACE_TARGET, parent: &wake_span, tracing::Level::DEBUG, wake.id = wake.id.as_str(), wake.place = wake.place.as_str(), wake.transition = "pending->running", error = "");
         let wake_record = wake_span.clone();

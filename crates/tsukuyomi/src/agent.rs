@@ -441,7 +441,9 @@ impl Turns for Agent {
             "turn",
             trace.episode = true,
             trace.conversation = context.as_str(),
-            turn.events = arrivals.len() as i64
+            turn.events = arrivals.len() as i64,
+            turn.outcome = tracing::field::Empty,
+            error = tracing::field::Empty
         );
         self.turn_inner(context, arrivals, watchers, steer, turn_span.clone())
             .instrument(turn_span)
@@ -469,7 +471,9 @@ impl Agent {
                 target: crate::tracing::TRACE_TARGET,
                 "wake",
                 trace.episode = true,
-                trace.conversation = context.as_str()
+                trace.conversation = context.as_str(),
+                wake.declined = tracing::field::Empty,
+                wake.events = tracing::field::Empty
             )
         } else {
             tracing::Span::none()
@@ -480,7 +484,14 @@ impl Agent {
             let judge_span = tracing::debug_span!(
                 target: crate::tracing::TRACE_TARGET,
                 parent: &wake_span,
-                "judge"
+                "judge",
+                judge.related_milli = tracing::field::Empty,
+                judge.respond_milli = tracing::field::Empty,
+                judge.threshold_milli = tracing::field::Empty,
+                judge.decision = tracing::field::Empty,
+                judge.kept_verdict = tracing::field::Empty,
+                judge.model = tracing::field::Empty,
+                error = tracing::field::Empty
             );
             if let Some(related) = gate.related {
                 judge_span.record("judge.related_milli", (related * 1000.0) as i64);

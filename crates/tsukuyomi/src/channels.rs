@@ -1157,7 +1157,10 @@ fn arrival_span(
     outcome: &str,
 ) -> tracing::Span {
     let span =
-        tracing::debug_span!(target: crate::tracing::TRACE_TARGET, parent: parent, "arrival");
+        tracing::debug_span!(target: crate::tracing::TRACE_TARGET, parent: parent, "arrival",
+        arrival.message_id = tracing::field::Empty, arrival.person = tracing::field::Empty, arrival.role = tracing::field::Empty,
+        arrival.addressed = tracing::field::Empty, arrival.parts = tracing::field::Empty, arrival.via = tracing::field::Empty,
+        arrival.outcome = tracing::field::Empty, arrival.text = tracing::field::Empty);
     if let Some(id) = &message.message_id {
         span.record("arrival.message_id", id.as_str());
     }
@@ -1235,7 +1238,10 @@ async fn serve<T: Turns>(
             "intake",
             trace.episode = true,
             trace.conversation = context.as_str(),
-            intake.pending = batch.len() as i64
+            intake.pending = batch.len() as i64,
+            intake.outcome = tracing::field::Empty,
+            intake.ms = tracing::field::Empty,
+            error = tracing::field::Empty
         );
         if let Some(debounce) = debounce {
             let started = tokio::time::Instant::now();
@@ -1314,7 +1320,9 @@ async fn serve<T: Turns>(
             }
         }
         {
-            let batch_span = tracing::debug_span!(target: crate::tracing::TRACE_TARGET, parent: &intake_span, "batch");
+            let batch_span = tracing::debug_span!(target: crate::tracing::TRACE_TARGET, parent: &intake_span, "batch",
+                batch.events = tracing::field::Empty, batch.pending = tracing::field::Empty, batch.addressed = tracing::field::Empty,
+                batch.waiters = tracing::field::Empty, batch.mode = tracing::field::Empty, batch.debounce_ms = tracing::field::Empty);
             batch_span.record("batch.events", arrivals.len() as i64);
             batch_span.record("batch.pending", pending_count as i64);
             batch_span.record(
@@ -1408,7 +1416,8 @@ async fn serve<T: Turns>(
                     "accepted",
                 ));
             }
-            let steer_span = tracing::debug_span!(target: crate::tracing::TRACE_TARGET, parent: &intake_span, "steer");
+            let steer_span = tracing::debug_span!(target: crate::tracing::TRACE_TARGET, parent: &intake_span, "steer",
+                steer.events = tracing::field::Empty, steer.addressed = tracing::field::Empty);
             steer_span.record("steer.events", taken.len() as i64);
             steer_span.record(
                 "steer.addressed",
