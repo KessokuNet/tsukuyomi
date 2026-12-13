@@ -237,10 +237,25 @@ jobs:
           for tag in "$primary" "$@"; do
             podman push "$tag"
           done
-          podman manifest inspect "$IMAGE:sha-$short" >/dev/null
+          # Verify against the registry API, not `podman manifest
+          # inspect`: this podman rejects single-image manifests
+          # ("Treating single images as manifest lists is not
+          # implemented", run 25 — reproduced locally against the
+          # pushed tag, which Zot serves fine). A tag the registry
+          # serves a manifest for is published; that is the check
+          # that matters.
+          registry=${IMAGE%%/*}
+          repo=${IMAGE#*/}
+          verify_tags="sha-$short"
           if [ "$PUSH_LATEST" = "true" ]; then
-            podman manifest inspect "$IMAGE:latest" >/dev/null
+            verify_tags="$verify_tags latest"
           fi
+          for tag in $verify_tags; do
+            curl -fsS -o /dev/null \
+              -H 'Accept: application/vnd.oci.image.manifest.v1+json' \
+              "https://$registry/v2/$repo/manifests/$tag"
+            echo "verified $IMAGE:$tag in $registry"
+          done
 
       - name: forget the credentials
         if: always()
