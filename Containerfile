@@ -110,6 +110,11 @@ ENV CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}
 # lock file fails rather than quietly upgrading a crate.
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
+# The workspace patches surrealkit from vendor/ (`[patch.crates-io]` in
+# Cargo.toml); without it the build fails with "patch location
+# /src/vendor/surrealkit does not contain packages matching surrealkit"
+# (run 23 — the copy predates the vendoring).
+COPY vendor ./vendor
 # The schema is compiled in (`surrealkit::embed_schema!` in crates/tsukuyomi/src/schema.rs), so
 # `migrate` works from an image with no checkout beside it. Without it the build fails.
 COPY database ./database
