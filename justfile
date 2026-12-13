@@ -24,3 +24,7 @@ gate:
 
 build:
     cargo build --workspace
+
+# Live-instance smoke loop: drives an already-running bot (nothing to build or queue, so this runs in the foreground, not through pueue).
+e2e:
+    bash scripts/e2e.sh
