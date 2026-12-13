@@ -5,7 +5,7 @@ when:
   header:
   - name: content-type
     value: application/json
-  body: '{"model":"jev-latest","questions":{"related":{"criteria":{"false":"x","true":"x"},"instructions":"x","type":"noul"},"respond":{"criteria":{"false":"x","true":"x"},"instructions":"x","type":"noul"}},"state":{"team_member":"Kaguya","what_this_team_member_is_responsible_for":"the deploys","now":"2026-12-11T00:00:00Z","place":{"address":"discord:#1"},"conversation":[{"author":"discord:@3","id":"discord:#1/2","new":true,"text":"is the deploy done?","time":"2026-12-11T00:00:00Z"}],"new_events":[{"author":"discord:@3","id":"discord:#1/2","text":"is the deploy done?"}]}}'
+  body: '{"model":"jev-latest","questions":{"related":{"criteria":{"false":"x","true":"x"},"instructions":"x","type":"noul"},"respond":{"criteria":{"false":"x","true":"x"},"instructions":"x","type":"noul"}},"state":{"team_member":"Kaguya","what_this_team_member_is_responsible_for":"the deploys","now":"2026-12-11T00:00:00Z","place":{"address":"discord:#1"},"conversation":[{"author":"discord:@3","id":"discord:#1/2","new":true,"text":"is the deploy done?","time":"2026-12-11T00:00:00Z"}],"new_events":[{"author":"discord:@3","id":"discord:#1/2","new":true,"text":"is the deploy done?","time":"2026-12-11T00:00:00Z"}]}}'
 then:
   status: 200
   header:

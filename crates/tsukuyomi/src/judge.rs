@@ -33,6 +33,18 @@ const SYSTEM: &str = "You judge events in a team chat for one team member. The u
 /// The `JUDGE_RETRY_MS`: a failed judgment is asked again after each of these.
 const RETRIES: [Duration; 2] = [Duration::from_secs(2), Duration::from_secs(8)];
 
+/// A file a line carries, as the judge is shown it: its name and type, when
+/// the surface that brought it said them (pots' judge `files`). Where the
+/// bytes live is not shown: the line's text already names the file as the
+/// turn is told it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LineFile {
+    /// The file's name.
+    pub name: Option<String>,
+    /// The file's media type.
+    pub mime_type: Option<String>,
+}
+
 /// One message of the conversation, as the judge is shown it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Line {
@@ -40,12 +52,17 @@ pub struct Line {
     pub id: Option<String>,
     /// Who wrote it: a person's address, or the bot's name for its own.
     pub author: Option<String>,
+    /// What kind of author it is, when that is known: `"me"` for the bot's
+    /// own lines, `"person"` for a person's (pots' `author_is`).
+    pub author_is: Option<String>,
     /// What it says.
     pub text: String,
     /// When it was seen.
     pub at: DateTime<Utc>,
     /// Whether it is one of the events being judged.
     pub new: bool,
+    /// The files it carries. Empty when it carries none, which is most lines.
+    pub files: Vec<LineFile>,
 }
 
 /// What the judge answered: two probabilities.
@@ -314,29 +331,54 @@ fn probabilities(related: f64, respond: f64) -> Result<Verdict> {
     }
 }
 
+/// One line as the judge is shown it: the fields it has, and no others —
+/// pots' spread, so an absent fact is absent rather than a null.
+fn line_json(line: &Line) -> Value {
+    let mut shown = json!({});
+    if let Some(id) = &line.id {
+        shown["id"] = json!(id);
+    }
+    if line.new {
+        shown["new"] = json!(true);
+    }
+    shown["time"] = json!(line.at.to_rfc3339_opts(SecondsFormat::Secs, true));
+    if let Some(author) = &line.author {
+        shown["author"] = json!(author);
+    }
+    if let Some(author_is) = &line.author_is {
+        shown["author_is"] = json!(author_is);
+    }
+    shown["text"] = json!(line.text);
+    if !line.files.is_empty() {
+        shown["files"] = json!(
+            line.files
+                .iter()
+                .map(|file| {
+                    let mut shown = json!({});
+                    if let Some(name) = &file.name {
+                        shown["name"] = json!(name);
+                    }
+                    if let Some(mime_type) = &file.mime_type {
+                        shown["type"] = json!(mime_type);
+                    }
+                    shown
+                })
+                .collect::<Vec<_>>()
+        );
+    }
+    shown
+}
+
 /// The `judgeState`: who the bot is, what it is responsible for, and the conversation.
 fn state(bot: &str, responsibilities: &str, place: &str, conversation: &[Line]) -> Value {
     let at = |time: &DateTime<Utc>| time.to_rfc3339_opts(SecondsFormat::Secs, true);
-    let lines: Vec<Value> = conversation
-        .iter()
-        .map(|line| {
-            let mut shown = json!({ "time": at(&line.at), "text": line.text });
-            if let Some(id) = &line.id {
-                shown["id"] = json!(id);
-            }
-            if let Some(author) = &line.author {
-                shown["author"] = json!(author);
-            }
-            if line.new {
-                shown["new"] = json!(true);
-            }
-            shown
-        })
-        .collect();
+    let lines: Vec<Value> = conversation.iter().map(line_json).collect();
+    // The new events are the new lines whole, as pots shows the events: the
+    // judge reads what arrived, not a subset of it.
     let new_events: Vec<Value> = conversation
         .iter()
         .filter(|line| line.new)
-        .map(|line| json!({ "id": line.id, "author": line.author, "text": line.text }))
+        .map(line_json)
         .collect();
     json!({
         "team_member": bot,
@@ -453,16 +495,29 @@ mod tests {
                 Line {
                     id: Some("discord:#1/1".into()),
                     author: Some("discord:@2".into()),
+                    author_is: None,
                     text: "earlier".into(),
                     at,
                     new: false,
+                    files: Vec::new(),
                 },
                 Line {
                     id: Some("discord:#1/2".into()),
                     author: Some("discord:@3".into()),
+                    author_is: Some("person".into()),
                     text: "is the deploy done?".into(),
                     at,
                     new: true,
+                    files: vec![
+                        LineFile {
+                            name: Some("deploy.log".into()),
+                            mime_type: Some("text/plain".into()),
+                        },
+                        LineFile {
+                            name: None,
+                            mime_type: Some("image/png".into()),
+                        },
+                    ],
                 },
             ],
         );
@@ -475,6 +530,22 @@ mod tests {
             value["state"]["new_events"][0]["text"],
             "is the deploy done?"
         );
+        // The enriched line, whole, in the conversation and among the new
+        // events; a file's absent half stays absent.
+        let shown = &value["state"]["conversation"][1];
+        assert_eq!(shown["author_is"], "person");
+        assert_eq!(shown["files"][0]["name"], "deploy.log");
+        assert_eq!(shown["files"][0]["type"], "text/plain");
+        assert!(shown["files"][1].get("name").is_none());
+        assert_eq!(shown["files"][1]["type"], "image/png");
+        let event = &value["state"]["new_events"][0];
+        assert_eq!(event["author_is"], "person");
+        assert_eq!(event["files"][0]["name"], "deploy.log");
+        assert!(event.get("time").is_some());
+        // And the plain line carries neither field.
+        let earlier = &value["state"]["conversation"][0];
+        assert!(earlier.get("author_is").is_none());
+        assert!(earlier.get("files").is_none());
         assert!(
             value["questions"]["respond"]["instructions"]
                 .as_str()

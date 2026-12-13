@@ -23,9 +23,11 @@ fn conversation() -> Vec<Line> {
     vec![Line {
         id: Some("discord:#1/2".into()),
         author: Some("discord:@3".into()),
+        author_is: None,
         text: "is the deploy done?".into(),
         at: Utc::now(),
         new: true,
+        files: Vec::new(),
     }]
 }
 

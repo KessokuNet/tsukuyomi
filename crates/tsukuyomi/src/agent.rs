@@ -14,7 +14,7 @@
 //!
 //! Before any of that, the gate: a batch with nothing in it addressed to the bot — every
 //! message only overheard in a channel — goes to the [`Judge`] when there is one, with the
-//! channel's last messages around it. A batch the judge declines runs no turn; its messages
+//! transcript's last messages around it. A batch the judge declines runs no turn; its messages
 //! wait as unread and go to the next turn that does run, as a person catching up reads what
 //! they did not answer. A judge that fails wakes the bot rather than swallowing the message.
 //! What arrives while a turn works skips the gate and joins that turn at its next tool batch.
@@ -27,18 +27,19 @@
 //!
 //! Concurrency is inherited, not managed here: one `Agent` is shared by every context's task.
 //! The run and the transcript are keyed by the context id in the store, which is why two chats
-//! can run at once through one `Agent`. What the gate keeps — a channel's last messages and
-//! its unread ones are held as rows (0016) — the rows are the hold, so a restart finds them again
+//! can run at once through one `Agent`. What the gate keeps — its unread ones are held as
+//! rows (0016) — the rows are the hold, so a restart finds them again
 //! (docs/parity.md, "Ingress").
 
-use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use chrono::Utc;
 use tracing::Instrument;
 
 use rig_agent::run::RunSpec;
 use rig_core::completion::Document;
+use rig_core::completion::message::{AssistantContent, Message as RigMessage, UserContent};
 use tsukuyomi_core::{
     Compacted, ContextBudget, Driver, Error as CoreError, Fragment, Model, RunConfig, RunStore,
     Stop, ToolDef, ToolHost,
@@ -46,13 +47,16 @@ use tsukuyomi_core::{
 use tsukuyomi_store::verdict::Kept;
 use tsukuyomi_store::{Held, Memories};
 
-use crate::channels::{CompactError, ContextId, Message, Steer, TurnError, Turns, Watchers};
-use crate::judge::{Judge, Line, Verdict};
+use crate::channels::{
+    CompactError, ContextId, Message, PartContent, Role, Steer, TurnError, Turns, Watchers,
+};
+use crate::judge::{Judge, Line, LineFile, Verdict};
 use crate::prompt::Prompt;
 use crate::recall::Recall;
 use crate::rules::Rules;
 
-/// How many of a channel's last messages the judge is shown, the `judgeContextMessages` count.
+/// How many of the transcript's last messages the judge is shown, the
+/// `judgeContextMessages` count.
 const RECENT: usize = 20;
 /// How many declined messages a channel keeps for its next turn.
 const UNREAD: usize = 50;
@@ -86,8 +90,6 @@ pub struct Agent {
     /// The standing rules the store keeps, composed into the prompt's prefix.
     /// `None` keeps the base prompt alone, as before they were data.
     rules: Option<Rules>,
-    /// Each channel's last messages, its own answers among them, as the judge is shown them.
-    recent: Mutex<HashMap<ContextId, VecDeque<Line>>>,
 }
 
 impl Agent {
@@ -112,7 +114,6 @@ impl Agent {
             verdicts: None,
             recall: None,
             rules: None,
-            recent: Mutex::new(HashMap::new()),
         })
     }
 
@@ -191,7 +192,7 @@ impl Agent {
     }
 
     /// The gate: whether `arrivals` wake the bot. Addressed, they do; overheard, the judge
-    /// says, shown the channel's last messages with these marked new.
+    /// says, shown the transcript's last messages with these marked new.
     async fn wakes(&self, context: &ContextId, arrivals: &[Message]) -> Gate {
         let Some(judge) = &self.judge else {
             return Gate::unjudged();
@@ -228,29 +229,32 @@ impl Agent {
             };
         }
         let now = Utc::now();
-        let mut conversation: Vec<Line> = lock(&self.recent)
-            .get(context)
-            .map(|lines| lines.iter().cloned().collect())
-            .unwrap_or_default();
-        conversation.extend(arrivals.iter().map(|arrival| Line {
-            id: arrival.message_id.clone(),
-            author: arrival.person().map(str::to_string),
-            text: arrival.text(),
-            at: now,
-            new: true,
-        }));
+        let bot = self.name();
+        // The context the judge reads is the durable transcript's tail, read
+        // the way the drive reads it (`RunStore::load`, through `Driver`):
+        // what a previous process saved is what this one judges against, so
+        // a restart costs the judge none of its context. A transcript that
+        // cannot be read costs the context, not the judgment — logged by
+        // name, the judge decides on the new events alone.
+        let stored = match self.store.load(context.as_str()).await {
+            Ok(stored) => stored.messages,
+            Err(error) => {
+                tracing::warn!(%context, %error, "the transcript could not be read for the judge; it decides on the new events alone");
+                Vec::new()
+            }
+        };
+        let stored: Vec<Line> = stored
+            .iter()
+            .filter_map(|message| stored_line(message, &bot, now))
+            .collect();
+        let conversation = assemble(stored, arrivals, now);
         let responsibilities = self
             .prompt
             .as_ref()
             .map(Prompt::responsibilities)
             .unwrap_or_default();
         match judge
-            .judge(
-                &self.name(),
-                &responsibilities,
-                context.as_str(),
-                &conversation,
-            )
+            .judge(&bot, &responsibilities, context.as_str(), &conversation)
             .await
         {
             Ok(verdict) => {
@@ -291,32 +295,6 @@ impl Agent {
                 }
             }
         }
-    }
-
-    /// Keep `lines` as `context`'s latest messages, for the judge.
-    fn remember(&self, context: &ContextId, lines: impl IntoIterator<Item = Line>) {
-        let mut recent = lock(&self.recent);
-        let kept = recent.entry(context.clone()).or_default();
-        for line in lines {
-            kept.push_back(Line { new: false, ..line });
-            while kept.len() > RECENT {
-                kept.pop_front();
-            }
-        }
-    }
-
-    fn heard(&self, context: &ContextId, arrivals: &[Message]) {
-        let now = Utc::now();
-        self.remember(
-            context,
-            arrivals.iter().map(|arrival| Line {
-                id: arrival.message_id.clone(),
-                author: arrival.person().map(str::to_string),
-                text: arrival.text(),
-                at: now,
-                new: false,
-            }),
-        );
     }
 
     /// The same bot, its system prompt built by `prompt` for every turn.
@@ -526,7 +504,6 @@ impl Agent {
             }
             drop(judge_span);
         }
-        self.heard(context, arrivals);
         if !woke {
             wake_span.record("wake.declined", true);
             wake_span.record("wake.events", arrivals.len() as i64);
@@ -690,7 +667,6 @@ impl Agent {
             if arrived.is_empty() {
                 return None;
             }
-            self.heard(context, &arrived);
             Some(Self::prompt(&arrived))
         };
         driver = driver.with_steer(&steer_hook);
@@ -775,25 +751,206 @@ impl Agent {
         {
             tracing::warn!(%context, %error, "held arrivals were read but not released; the next turn reads them again");
         }
-        if !answer.trim().is_empty() {
-            self.remember(
-                context,
-                [Line {
-                    id: None,
-                    author: Some(self.name()),
-                    text: answer.clone(),
-                    at: Utc::now(),
-                    new: false,
-                }],
-            );
-        }
+        // The bot's own answer reaches the judge through the transcript the
+        // drive saved, not a line remembered beside it.
         Ok(answer)
     }
 }
 
-/// `mutex`, poisoned or not: what it guards is a cache, not an invariant.
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+/// An arrival as a judge line: who said it, what it says, and the files it
+/// carries, from the parts as they arrived.
+fn arrival_line(arrival: &Message, at: chrono::DateTime<Utc>) -> Line {
+    Line {
+        id: arrival.message_id.clone(),
+        author: arrival.person().map(str::to_string),
+        // The role is the only kind a canonical message knows: its sender's
+        // for a person's, the bot's for its own. (Another bot's messages are
+        // dropped by the surfaces before they arrive, so `"bot"` is never
+        // said today.)
+        author_is: Some(
+            match arrival.role {
+                Role::Agent => "me",
+                Role::User => "person",
+            }
+            .to_string(),
+        ),
+        text: arrival.text(),
+        at,
+        new: true,
+        files: arrival
+            .parts
+            .iter()
+            .filter_map(|part| match &part.content {
+                PartContent::File(file) => Some(LineFile {
+                    name: file.name.clone(),
+                    mime_type: file.mime_type.clone(),
+                }),
+                _ => None,
+            })
+            .collect(),
+    }
+}
+
+/// A stored transcript message as a judge line, or `None` when it said
+/// nothing a person in the chat would see: a system preamble, a tool result
+/// on its own, a tool call with no words beside it.
+///
+/// What the transcript does not keep, the line does not invent: a rig
+/// message knows neither its platform id nor who sent it (its sender rides
+/// in the batch prompt's head, in the text), nor when it was said — those
+/// fields stay absent, and `at` is the read's time. A file arrived as a file
+/// part was rendered into that text (`[file: name (type) where]`), so a
+/// stored line carries no `files`.
+fn stored_line(message: &RigMessage, bot: &str, at: chrono::DateTime<Utc>) -> Option<Line> {
+    let words = |texts: Vec<&str>| texts.concat();
+    match message {
+        RigMessage::System { .. } => None,
+        RigMessage::User { content } => {
+            let text = words(
+                content
+                    .iter()
+                    .filter_map(|part| match part {
+                        UserContent::Text(text) => Some(text.text.as_str()),
+                        _ => None,
+                    })
+                    .collect(),
+            );
+            (!text.is_empty()).then(|| Line {
+                id: None,
+                author: None,
+                author_is: Some("person".to_string()),
+                text,
+                at,
+                new: false,
+                files: Vec::new(),
+            })
+        }
+        RigMessage::Assistant(assistant) => {
+            let text = words(
+                assistant
+                    .content
+                    .iter()
+                    .filter_map(|part| match part {
+                        AssistantContent::Text(text) => Some(text.text.as_str()),
+                        _ => None,
+                    })
+                    .collect(),
+            );
+            (!text.is_empty()).then(|| Line {
+                id: None,
+                author: Some(bot.to_string()),
+                author_is: Some("me".to_string()),
+                text,
+                at,
+                new: false,
+                files: Vec::new(),
+            })
+        }
+    }
+}
+
+/// The judge's conversation: the stored tail, then the new arrivals marked
+/// new. An arrival whose id the stored lines already carry is not shown
+/// twice — it stands once, as stored. The stored tail is the last [`RECENT`]
+/// lines; the batch follows whole.
+fn assemble(
+    stored: Vec<Line>,
+    arrivals: &[Message],
+    at: chrono::DateTime<Utc>,
+) -> Vec<Line> {
+    let mut lines: Vec<Line> = stored
+        .into_iter()
+        .map(|line| Line { new: false, ..line })
+        .collect();
+    let stale = lines.len().saturating_sub(RECENT);
+    lines.drain(..stale);
+    let known: HashSet<String> = lines
+        .iter()
+        .filter_map(|line| line.id.clone())
+        .collect();
+    for arrival in arrivals {
+        if arrival
+            .message_id
+            .as_deref()
+            .is_some_and(|id| known.contains(id))
+        {
+            continue;
+        }
+        lines.push(arrival_line(arrival, at));
+    }
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::channels::Part;
+
+    fn stored(id: &str, text: &str, at: chrono::DateTime<Utc>) -> Line {
+        Line {
+            id: Some(id.to_string()),
+            author: Some("discord:@2".to_string()),
+            author_is: Some("person".to_string()),
+            text: text.to_string(),
+            at,
+            new: false,
+            files: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn the_judges_conversation_is_the_stored_tail_then_the_new_arrivals() {
+        let at = Utc::now();
+        // A redelivery of `m1` and one new arrival carrying a file.
+        let mut again = Message::say("earlier").identified("m1").by("discord:@2");
+        let mut fresh = Message::say("is the deploy done?")
+            .identified("m2")
+            .by("discord:@3");
+        fresh.parts.push(Part::file_uri(
+            "https://example.invalid/deploy.log",
+            Some("deploy.log".to_string()),
+            Some("text/plain".to_string()),
+        ));
+        again = again.overheard();
+        let lines = assemble(vec![stored("m1", "earlier", at)], &[again, fresh], at);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].id.as_deref(), Some("m1"));
+        assert!(!lines[0].new);
+        assert_eq!(lines[1].id.as_deref(), Some("m2"));
+        assert!(lines[1].new);
+        assert_eq!(lines[1].author.as_deref(), Some("discord:@3"));
+        assert_eq!(lines[1].author_is.as_deref(), Some("person"));
+        assert_eq!(lines[1].files.len(), 1);
+        assert_eq!(lines[1].files[0].name.as_deref(), Some("deploy.log"));
+        assert_eq!(lines[1].files[0].mime_type.as_deref(), Some("text/plain"));
+    }
+
+    #[test]
+    fn a_stored_line_keeps_its_words_and_a_wordless_one_is_absent() {
+        let at = Utc::now();
+        let user = RigMessage::User {
+            content: vec![UserContent::text("is the deploy done?")],
+        };
+        let line = stored_line(&user, "Kaguya", at).expect("words a person said");
+        assert_eq!(line.text, "is the deploy done?");
+        assert_eq!(line.author_is.as_deref(), Some("person"));
+        assert!(line.id.is_none());
+        assert!(line.files.is_empty());
+        let system = RigMessage::System {
+            content: "you are Kaguya".to_string(),
+        };
+        assert!(stored_line(&system, "Kaguya", at).is_none());
+    }
+
+    #[test]
+    fn assistant_words_are_the_bots_own_line() {
+        let at = Utc::now();
+        let assistant = RigMessage::Assistant(rig_core::completion::AssistantMessage::new(vec![
+            AssistantContent::text("checking the deploy"),
+        ]));
+        let line = stored_line(&assistant, "Kaguya", at).expect("the bot's words");
+        assert_eq!(line.author.as_deref(), Some("Kaguya"));
+        assert_eq!(line.author_is.as_deref(), Some("me"));
+        assert_eq!(line.text, "checking the deploy");
+    }
 }
