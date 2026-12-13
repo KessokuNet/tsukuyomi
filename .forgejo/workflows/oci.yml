@@ -1,36 +1,33 @@
-# Build and push the OCI image to Zot (registry.chi1.cappuchino.xyz), gated by
-# a workspace cargo check. Deploying/rolling back remain host scripts
-# (docs/parity.md, Operations); this workflow only builds and pushes.
+# CI for the image: check the tree, then build the OCI image and publish it
+# to Zot (registry.chi1.cappuchino.xyz/kessokunet/tsukuyomi). Deploying and
+# rolling back remain host scripts (docs/parity.md, Operations).
 #
-# Runners: the self-hosted kit/pup runners serve [self-hosted, linux, fedora].
-# There is no ubuntu-latest runner on this instance — asking for one silently
-# queues forever. The check job runs in the forgejo-ci:fedora45 image
-# (which has node, so checkout works, but neither cargo nor podman —
-# verified by pulling it; runs 1974/1975 died on `cargo: command not
-# found`) and installs the Rust toolchain in-job when cargo is absent.
-# The image job runs on the host, which has podman, because
-# build-image.sh binds a host target directory into the build.
+# Runners: the cluster's self-hosted kit/pup (labels self-hosted/linux/
+# fedora, default job image forgejo-ci:fedora45). There is no ubuntu-latest
+# runner on this instance — asking for one silently queues forever. The
+# fedora45 image carries node (so checkout works) but neither cargo nor a
+# container client (verified by pulling it): the check job installs the
+# toolchain in-job, and the image job installs a docker client + buildx
+# against the pod's docker-in-docker daemon (the runner runs every job
+# privileged with docker_host automount).
 #
-# sccache: backed by the Garage bucket sccache-tsukuyomi, reached at
-# http://garage.garage.svc.cluster.local:3900 with Garage's own region name
-# ("garage" — SigV4 must use it or requests fail), path-style (never
-# virtual-host style), key prefix tsukuyomi. The credentials are repo secrets
-# SCCACHE_AWS_ACCESS_KEY_ID / SCCACHE_AWS_SECRET_ACCESS_KEY, referenced by
-# name only; the check job fails loudly if either is empty (compiling without
-# the cache times out), and the image job passes them to the build only as
-# the `sccache_env` build secret from a temp file that is removed in an
-# always() step — never ARGs, ENVs carried into layers, or labels.
+# sccache: backed by the Garage bucket sccache-tsukuyomi at
+# http://garage.garage.svc.cluster.local:3900, region "garage" (Garage signs
+# SigV4 with its own name or the signature fails), path-style (never set
+# SCCACHE_S3_ENABLE_VIRTUAL_HOST_STYLE), prefix tsukuyomi. Credentials are
+# the repo secrets SCCACHE_AWS_ACCESS_KEY_ID / SCCACHE_AWS_SECRET_ACCESS_KEY,
+# referenced by name only: check job fails loudly if either is empty, image
+# job passes them only as the `sccache_env` build secret from a temp file
+# removed in an always() step — never ARGs, layer ENVs, or labels.
 #
 # Gate: `cargo check --workspace --all-targets --locked`. The tree does not
-# pass fmt --check or clippy -D warnings today (pre-existing), so those are
-# not gates until the tree is clean.
+# pass fmt --check or clippy -D warnings today (pre-existing), so neither is
+# a gate until the tree is clean.
 #
-# Memory: CARGO_BUILD_JOBS stays 2 (sized for the runners' old 2 GiB cap;
-# the bump to 8 Gi is not yet verified from this side — revisit then; one
-# big rustc can eat most of any cap).
-#
-# Tags: sha-<short> always; X.Y.Z on a vX.Y.Z tag; latest only on main.
-# Layer cache rides the registry as :buildcache (mode=max).
+# Tags: sha-<7> always; X.Y.Z on a vX.Y.Z tag; latest only on main. Layer
+# cache rides the registry as :buildcache (mode=max). Memory: jobs stay
+# sized conservatively (CARGO_BUILD_JOBS=2 check / 4 image) for the
+# runners' limits — one big rustc can eat most of any cap.
 name: oci
 
 on:
@@ -41,121 +38,178 @@ on:
       - "v*"
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: oci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  RUST_TOOLCHAIN: "1.100"
+  SCCACHE_BUCKET: sccache-tsukuyomi
+  SCCACHE_ENDPOINT: http://garage.garage.svc.cluster.local:3900
+  SCCACHE_REGION: garage
+  SCCACHE_S3_USE_SSL: "false"
+  SCCACHE_S3_KEY_PREFIX: tsukuyomi
+
 jobs:
   check:
     runs-on: [self-hosted, linux, fedora]
-    container:
-      image: git.cappuchino.xyz/kessokunet/forgejo-ci:fedora45
+    timeout-minutes: 45
     env:
       CARGO_BUILD_JOBS: "2"
-      SCCACHE_BUCKET: sccache-tsukuyomi
-      SCCACHE_ENDPOINT: http://garage.garage.svc.cluster.local:3900
-      SCCACHE_REGION: garage
-      SCCACHE_S3_USE_SSL: "false"
-      SCCACHE_S3_KEY_PREFIX: tsukuyomi
     steps:
-      - uses: actions/checkout@v4
-      - name: Require the Garage sccache secrets and wire sccache
+      - uses: actions/checkout@v7
+
+      - name: rust toolchain
+        run: |
+          set -euo pipefail
+          command -v rustup >/dev/null || curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs |
+            sh -s -- -y --profile minimal --default-toolchain "$RUST_TOOLCHAIN"
+          . "$HOME/.cargo/env"
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy
+          rustup default "$RUST_TOOLCHAIN"
+          rustc --version
+
+      - name: a cargo cache between runs
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
+
+      - name: sccache
         env:
           SCCACHE_AWS_ACCESS_KEY_ID: ${{ secrets.SCCACHE_AWS_ACCESS_KEY_ID }}
           SCCACHE_AWS_SECRET_ACCESS_KEY: ${{ secrets.SCCACHE_AWS_SECRET_ACCESS_KEY }}
         run: |
-          set -eu
-          test -n "$SCCACHE_AWS_ACCESS_KEY_ID" || { echo "SCCACHE_AWS_ACCESS_KEY_ID secret is empty or missing"; exit 1; }
-          test -n "$SCCACHE_AWS_SECRET_ACCESS_KEY" || { echo "SCCACHE_AWS_SECRET_ACCESS_KEY secret is empty or missing"; exit 1; }
+          set -euo pipefail
+          version=0.21.0
+          if ! command -v sccache >/dev/null; then
+            curl -fsSL "https://github.com/mozilla/sccache/releases/download/v$version/sccache-v$version-x86_64-unknown-linux-musl.tar.gz" |
+              tar xz --strip-components=1 -C /usr/local/bin "sccache-v$version-x86_64-unknown-linux-musl/sccache"
+          fi
+          sccache --version
+          if [ -z "${SCCACHE_AWS_ACCESS_KEY_ID:-}" ] || [ -z "${SCCACHE_AWS_SECRET_ACCESS_KEY:-}" ]; then
+            echo "the sccache secrets are missing: compiling without a cache does not fit the cap."
+            echo "Set SCCACHE_AWS_ACCESS_KEY_ID and SCCACHE_AWS_SECRET_ACCESS_KEY on this repository."
+            exit 1
+          fi
           {
             echo "RUSTC_WRAPPER=sccache"
-            echo "SCCACHE_DIR=$GITHUB_WORKSPACE/.sccache"
-            echo "SCCACHE_BUCKET=$SCCACHE_BUCKET"
-            echo "SCCACHE_ENDPOINT=$SCCACHE_ENDPOINT"
-            echo "SCCACHE_REGION=$SCCACHE_REGION"
-            echo "SCCACHE_S3_USE_SSL=$SCCACHE_S3_USE_SSL"
-            echo "SCCACHE_S3_KEY_PREFIX=$SCCACHE_S3_KEY_PREFIX"
+            echo "SCCACHE_DIR=$RUNNER_TEMP/sccache"
             echo "AWS_ACCESS_KEY_ID=$SCCACHE_AWS_ACCESS_KEY_ID"
             echo "AWS_SECRET_ACCESS_KEY=$SCCACHE_AWS_SECRET_ACCESS_KEY"
           } >> "$GITHUB_ENV"
-      - name: Install the Rust toolchain if cargo is absent
+
+      - name: check
         run: |
-          set -eu
-          if ! command -v cargo >/dev/null 2>&1; then
-            curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
-          fi
-          export PATH="$HOME/.cargo/bin:$PATH"
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          cargo --version
-      - name: Install sccache 0.21.0
-        run: |
-          set -eu
-          mkdir -p "$HOME/.cargo/bin"
-          curl -fsSL https://github.com/mozilla/sccache/releases/download/v0.21.0/sccache-v0.21.0-x86_64-unknown-linux-musl.tar.gz \
-            | tar xz --strip-components=1 -C "$HOME/.cargo/bin" sccache-v0.21.0-x86_64-unknown-linux-musl/sccache
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          "$HOME/.cargo/bin/sccache" --version
-      - name: cargo check (gate)
-        run: cargo check --workspace --all-targets --locked
+          . "$HOME/.cargo/env"
+          cargo check --workspace --all-targets --locked
+
+      - name: sccache stats
+        if: always()
+        run: sccache --show-stats || true
 
   image:
     needs: check
     runs-on: [self-hosted, linux, fedora]
-    env:
-      IMAGE: registry.chi1.cappuchino.xyz/kessokunet/tsukuyomi
-      SCCACHE_BUCKET: sccache-tsukuyomi
-      SCCACHE_ENDPOINT: http://garage.garage.svc.cluster.local:3900
-      SCCACHE_REGION: garage
-      SCCACHE_S3_USE_SSL: "false"
-      SCCACHE_S3_KEY_PREFIX: tsukuyomi
-      TSUKUYOMI_BUILD_CACHE_REF: registry.chi1.cappuchino.xyz/kessokunet/tsukuyomi:buildcache
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
-      - name: Write the sccache credentials file (build secret only)
+      - uses: actions/checkout@v7
+
+      # The job image has no container client, and the runner runs every job
+      # privileged on the docker-in-docker daemon in the same pod
+      # (docker_host automount), so the client and buildx are the job's own
+      # two downloads and the build rides that daemon.
+      - name: docker client and buildx, for the runner's docker-in-docker daemon
+        run: |
+          set -euo pipefail
+          curl -fsSL https://download.docker.com/linux/static/stable/x86_64/docker-29.9.3.tgz |
+            tar -xz --strip-components=1 -C /usr/local/bin docker/docker
+          mkdir -p /usr/local/lib/docker/cli-plugins
+          curl -fsSL https://github.com/docker/buildx/releases/download/v0.39.1/buildx-v0.39.1.linux-amd64 \
+            -o /usr/local/lib/docker/cli-plugins/docker-buildx
+          chmod +x /usr/local/lib/docker/cli-plugins/docker-buildx
+          docker --version
+          docker buildx version
+
+      # The daemon's own builder (the `docker` driver) cannot export a
+      # cache. The container driver is a BuildKit of its own in the daemon,
+      # and it can both read and write the registry cache below.
+      - name: a builder that can keep a cache
+        run: |
+          set -euo pipefail
+          docker buildx create --name tsukuyomi --driver docker-container --bootstrap 2>/dev/null || true
+          docker buildx use tsukuyomi
+          docker buildx inspect --bootstrap
+
+      # The Containerfile reads the cache location from build args and its
+      # credentials from the `sccache_env` secret — never from an ARG/ENV.
+      - name: sccache credentials, as a build secret and nothing else
         env:
           SCCACHE_AWS_ACCESS_KEY_ID: ${{ secrets.SCCACHE_AWS_ACCESS_KEY_ID }}
           SCCACHE_AWS_SECRET_ACCESS_KEY: ${{ secrets.SCCACHE_AWS_SECRET_ACCESS_KEY }}
         run: |
-          set -eu
-          test -n "$SCCACHE_AWS_ACCESS_KEY_ID" || { echo "SCCACHE_AWS_ACCESS_KEY_ID secret is empty or missing"; exit 1; }
-          test -n "$SCCACHE_AWS_SECRET_ACCESS_KEY" || { echo "SCCACHE_AWS_SECRET_ACCESS_KEY secret is empty or missing"; exit 1; }
-          f=$(mktemp)
-          chmod 600 "$f"
-          {
-            printf 'AWS_ACCESS_KEY_ID=%s\n' "$SCCACHE_AWS_ACCESS_KEY_ID"
-            printf 'AWS_SECRET_ACCESS_KEY=%s\n' "$SCCACHE_AWS_SECRET_ACCESS_KEY"
-          } > "$f"
-          echo "SCCACHE_ENV_FILE=$f" >> "$GITHUB_ENV"
+          set -euo pipefail
+          umask 077
+          if [ -z "${SCCACHE_AWS_ACCESS_KEY_ID:-}" ] || [ -z "${SCCACHE_AWS_SECRET_ACCESS_KEY:-}" ]; then
+            echo "the sccache secrets are missing: the build falls back to the disk cache."
+            echo "Set SCCACHE_AWS_ACCESS_KEY_ID and SCCACHE_AWS_SECRET_ACCESS_KEY on this repository."
+            exit 1
+          fi
+          printf 'AWS_ACCESS_KEY_ID=%s\nAWS_SECRET_ACCESS_KEY=%s\n' \
+            "$SCCACHE_AWS_ACCESS_KEY_ID" "$SCCACHE_AWS_SECRET_ACCESS_KEY" > "$RUNNER_TEMP/sccache.env"
+
       - name: Build and push the image
+        env:
+          IMAGE: registry.chi1.cappuchino.xyz/kessokunet/tsukuyomi
+          PUSH_LATEST: ${{ github.ref == 'refs/heads/main' }}
         run: |
-          set -eu
-          short=$(printf '%.7s' "$GITHUB_SHA")
-          tags="$IMAGE:sha-$short"
+          set -euo pipefail
+          short=$(git rev-parse --short=7 HEAD)
+          long=$(git rev-parse HEAD)
+          tags=(--tag "$IMAGE:sha-$short")
           version=""
-          if [ "$GITHUB_REF_TYPE" = tag ]; then
+          if [ "${GITHUB_REF_TYPE:-}" = tag ]; then
             version=${GITHUB_REF_NAME#v}
-            tags="$tags $IMAGE:$version"
+            tags+=(--tag "$IMAGE:$version")
           fi
-          if [ "$GITHUB_REF_TYPE" = branch ] && [ "$GITHUB_REF_NAME" = main ]; then
-            tags="$tags $IMAGE:latest"
+          if [ "$PUSH_LATEST" = "true" ]; then
+            tags+=(--tag "$IMAGE:latest")
+            echo "Publishing $IMAGE:sha-$short and :latest"
+          else
+            echo "Publishing $IMAGE:sha-$short only: not main, so :latest stays where it is"
           fi
-          set -- $tags
-          primary=$1; shift
-          # If the host podman's storage driver is unusable here, fall back to
-          # vfs once, up front.
-          driver_args=""
-          driver=$(podman info --format '{{.Store.GraphDriverName}}' 2>/dev/null || true)
-          case "$driver" in
-            overlay|fuse-overlayfs) ;;
-            *) echo "storage driver '$driver' cannot build here; using vfs" >&2; driver_args="--storage-driver=vfs" ;;
-          esac
-          # shellcheck disable=SC2086 -- driver_args is intentionally one flag or empty
-          scripts/build-image.sh "$primary" $driver_args \
-            --build-arg GIT_SHA="$GITHUB_SHA" --build-arg VERSION="$version"
-          for tag in "$@"; do
-            # shellcheck disable=SC2086 -- same, one flag or empty
-            podman $driver_args tag "$primary" "$tag"
-          done
-          for tag in "$primary" "$@"; do
-            # shellcheck disable=SC2086 -- same, one flag or empty
-            podman $driver_args push "$tag"
-          done
-      - name: Remove the sccache credentials file
+          cache=(--cache-from "type=registry,ref=$IMAGE:buildcache")
+          cache+=(--cache-to "type=registry,ref=$IMAGE:buildcache,mode=max")
+          docker buildx build "${tags[@]}" "${cache[@]}" \
+            --file Containerfile \
+            --build-arg CARGO_BUILD_JOBS=4 \
+            --build-arg GIT_SHA="$long" \
+            --build-arg VERSION="$version" \
+            --build-arg SCCACHE_BUCKET=sccache-tsukuyomi \
+            --build-arg SCCACHE_ENDPOINT=http://garage.garage.svc.cluster.local:3900 \
+            --build-arg SCCACHE_REGION=garage \
+            --build-arg SCCACHE_S3_USE_SSL=false \
+            --build-arg SCCACHE_S3_KEY_PREFIX=tsukuyomi \
+            --secret "id=sccache_env,src=$RUNNER_TEMP/sccache.env" \
+            --label "org.opencontainers.image.revision=$long" \
+            --provenance=false --sbom=false \
+            --push .
+          docker buildx imagetools inspect "$IMAGE:sha-$short"
+          if [ "$PUSH_LATEST" = "true" ]; then
+            docker buildx imagetools inspect "$IMAGE:latest"
+          fi
+          if [ -n "$version" ]; then
+            docker buildx imagetools inspect "$IMAGE:$version"
+          fi
+
+      - name: forget the credentials
         if: always()
-        run: rm -f "$SCCACHE_ENV_FILE"
+        run: rm -f "$RUNNER_TEMP/sccache.env"
