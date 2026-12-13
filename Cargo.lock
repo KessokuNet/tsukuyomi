@@ -6011,7 +6011,6 @@ dependencies = [
  "rand 0.9.5",
  "rand_core 0.6.4",
  "rayon",
- "reqwest 0.13.5",
  "revision",
  "ring",
  "roaring",
@@ -6063,7 +6062,6 @@ dependencies = [
  "blake3",
  "bytes",
  "chrono",
- "jsonwebtoken",
  "parking_lot",
  "quick_cache",
  "rand 0.9.5",
@@ -6503,8 +6501,6 @@ dependencies = [
 [[package]]
 name = "surrealkit"
 version = "1.0.0-rc.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "75e4926c6ebfca0d7b98df42f9ddc99c0583791eaba108a5232ce1b7b6b570d5"
 dependencies = [
  "anyhow",
  "hex",
