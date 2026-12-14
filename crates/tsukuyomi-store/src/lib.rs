@@ -77,9 +77,11 @@ pub use typed::TypedStore;
 pub use trace::{TracedEpisode, TracedSpan, Traces};
 pub use dreaming::Dreaming;
 
-/// Where a store is when nothing says otherwise: the deployment's server. A checkout
-/// points elsewhere in `tsukuyomi.toml`; the environment still wins over both.
-pub const DEFAULT_URL: &str = "https://surreal.chi1.cappuchino.xyz";
+/// Where a store is when nothing says otherwise: the deployment's local
+/// server, over WebSocket. A checkout points elsewhere in `tsukuyomi.toml`;
+/// the environment still wins over both. No `/rpc` path is written: the
+/// SDK's any-engine joins that endpoint itself for `ws`/`wss` URLs.
+pub const DEFAULT_URL: &str = "ws://127.0.0.1:8000";
 
 /// The table a run in flight lives in.
 pub const RUN_TABLE: &str = "tsukuyomi_run";
@@ -139,7 +141,11 @@ impl fmt::Debug for Auth {
 /// Where the store is and who it is.
 #[derive(Debug, Clone)]
 pub struct SurrealConfig {
-    /// The server, such as `https://surreal.chi1.cappuchino.xyz`.
+    /// The server, such as `ws://127.0.0.1:8000`: the typed store's
+    /// transport, WebSocket. An `http://`/`https://` URL still works for
+    /// the typed store (the any-engine picks by scheme), and the pair
+    /// store derives its HTTP base from either form — see
+    /// [`SurrealConfig::http_url`].
     pub url: String,
     /// The namespace.
     pub namespace: String,
@@ -151,7 +157,7 @@ pub struct SurrealConfig {
 
 impl SurrealConfig {
     /// The configuration the legacy runtime itself uses, from the environment: `SURREAL_URL` (default
-    /// `https://surreal.chi1.cappuchino.xyz`), `SURREAL_NS` and `SURREAL_DB` (default
+    /// `ws://127.0.0.1:8000`), `SURREAL_NS` and `SURREAL_DB` (default
     /// `kaguya`), and `SURREALDB_AUTH` (or `SURREAL_AUTH`) for the credential — the same
     /// variable name `/var/lib/kaguya/.pots/secrets/surrealdb-kaguya.env` holds.
     pub fn from_env() -> Result<Self> {
@@ -167,6 +173,34 @@ impl SurrealConfig {
             database: get("SURREAL_DB").unwrap_or_else(|| "kaguya".to_string()),
             auth: Auth::from_secret(&auth),
         })
+    }
+
+    /// The HTTP base the pair store's `/sql` endpoint hangs off this URL.
+    ///
+    /// `url` is the typed store's WebSocket address; the pair store talks
+    /// reqwest (see [`SurrealRunStore`]), so the scheme maps `ws` ->
+    /// `http` and `wss` -> `https`, and a `/rpc` suffix — the path the SDK
+    /// joins for itself, written by hand in some deployment — comes off.
+    /// An `http://`/`https://` URL is its own base, unchanged apart from a
+    /// trailing slash, so a deployment that still configures HTTP needs
+    /// no second address. This is the one place that derivation is done:
+    /// nothing else in either store munges the URL.
+    pub fn http_url(&self) -> String {
+        let url = self.url.trim().trim_end_matches('/');
+        let Some((scheme, rest)) = url.split_once("://") else {
+            return url.to_string();
+        };
+        let http_scheme = match scheme {
+            "ws" => "http",
+            "wss" => "https",
+            other => other,
+        };
+        let rest = if matches!(scheme, "ws" | "wss") {
+            rest.strip_suffix("/rpc").unwrap_or(rest)
+        } else {
+            rest
+        };
+        format!("{http_scheme}://{rest}")
     }
 }
 
@@ -387,7 +421,7 @@ impl SurrealRunStore {
         vars: &[(String, String)],
         wait: Option<std::time::Duration>,
     ) -> Result<Vec<StatementResult>> {
-        let url = format!("{}/sql", self.config.url.trim_end_matches('/'));
+        let url = format!("{}/sql", self.config.http_url());
         let mut request = self
             .client
             .post(url)
@@ -540,6 +574,24 @@ mod tests {
             Auth::from_secret("kaguya:hunter2").header(),
             "Basic a2FndXlhOmh1bnRlcjI="
         );
+    }
+
+    #[test]
+    fn a_ws_url_derives_the_pair_stores_http_base() {
+        let base = |url: &str| {
+            SurrealConfig {
+                url: url.to_string(),
+                namespace: String::new(),
+                database: String::new(),
+                auth: Auth::BasicBase64(String::new()),
+            }
+            .http_url()
+        };
+        assert_eq!(base("ws://127.0.0.1:8000"), "http://127.0.0.1:8000");
+        assert_eq!(base("ws://127.0.0.1:8000/rpc"), "http://127.0.0.1:8000");
+        assert_eq!(base("wss://db.example/"), "https://db.example");
+        assert_eq!(base("http://127.0.0.1:8000"), "http://127.0.0.1:8000");
+        assert_eq!(base("https://db.example/"), "https://db.example");
     }
 
     #[test]

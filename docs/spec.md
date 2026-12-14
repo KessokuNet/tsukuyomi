@@ -659,7 +659,7 @@ today are not yet a complete bot-definition format:
 
 | setting | current source and qualification |
 | --- | --- |
-| SurrealDB server | `tsukuyomi.toml` `[store].url` (the checkout names the local stack), then `SURREAL_URL` over it; default `https://surreal.chi1.cappuchino.xyz` |
+| SurrealDB server | `tsukuyomi.toml` `[store].url` (the checkout names the local stack over WebSocket, `ws://127.0.0.1:8000` — the SDK joins `/rpc` itself), then `SURREAL_URL` over it; default `ws://127.0.0.1:8000`. The pair store derives its HTTP base from the same URL (`SurrealConfig::http_url`); an `http://` URL still works for both |
 | namespace/database | `[store].namespace` / `[store].database`, default `tsukuyomi`/`kaguya`, with `SURREAL_NS` / `SURREAL_DB` winning; the old pair store still defaults to `kaguya`/`kaguya` |
 | configuration precedence | environment, then `tsukuyomi.toml` (or `TSUKUYOMI_CONFIG`), then the default — one order for every setting; a key the file does not know is refused rather than ignored |
 | model endpoint | `[provider.<name>]` with `endpoint` and `api_type` (`openai_chat`, `openai_completions`, `anthropic_messages`, `dummy`); nothing configured is the dummy |
