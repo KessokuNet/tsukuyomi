@@ -444,7 +444,10 @@ impl<'a> Driver<'a> {
         }
         let mut answered_ids: HashSet<String> = HashSet::new();
         // The transcript, whole: what the store keeps and what this turn is appended to.
-        let history = stored.messages;
+        // Leaked tool markup in already-stored answers is stripped on the way
+        // in, so it neither reaches the model again nor survives the next save.
+        let mut history = stored.messages;
+        clean_assistant_texts(&mut history);
         let (resumed, mut run, compaction, summary, summary_error) = match stored.run {
             Some(checkpoint) => {
                 // The resuming process's tier, re-applied like every other
@@ -770,6 +773,13 @@ impl<'a> Driver<'a> {
                     // turn is appended, because either alone is a bug — a cleared run with
                     // no messages loses the turn, and messages without a cleared run
                     // replay it.
+                    let mut response = *response;
+                    clean_assistant_texts(&mut response.messages);
+                    for part in &mut response.content {
+                        if let AssistantContent::Text(text) = part {
+                            text.text = strip_leaked_tool_markup(&text.text);
+                        }
+                    }
                     let mut messages = history.clone();
                     messages.extend(response.messages.iter().cloned());
                     self.store
@@ -780,7 +790,7 @@ impl<'a> Driver<'a> {
                         status: Status::Done,
                         model_calls,
                         tool_batches,
-                        response: Some(*response),
+                        response: Some(response),
                         pending: Vec::new(),
                         compaction,
                         summary,
@@ -827,4 +837,73 @@ fn loop_warning(name: &str, prior: usize) -> String {
          {prior} times in this turn, and it will not be run again — repeating it will \
          not change the result. Try something different, change the arguments, or answer."
     )
+}
+
+/// Tool-call markup a provider can leak into plain assistant text: the model
+/// emits its call in a markup dialect, the harness takes the structured
+/// calls, and an orphan closing tag is left at the end of the text
+/// (`</rfl:parameter>` in prod, 2026-12-14 — ~35% of turns, self-perpetuating
+/// once stored because the next turn reads it back and mimics it). Stripped
+/// only from the *end* of a text part: a mention mid-text is the model's own
+/// words and stays.
+fn strip_leaked_tool_markup(text: &str) -> String {
+    const LEAKED: [&str; 5] = [
+        "</rfl:parameter>",
+        "</parameter>",
+        "</invoke>",
+        "</function_calls>",
+        "</tool_call>",
+    ];
+    let mut rest = text;
+    let mut stripped = false;
+    loop {
+        let trimmed = rest.trim_end();
+        let Some(tag) = LEAKED.iter().find(|tag| trimmed.ends_with(**tag)) else {
+            // Nothing (more) leaked at the end: hand back the trimmed text
+            // if we stripped, else the original untouched.
+            return if stripped {
+                trimmed.to_owned()
+            } else {
+                rest.to_owned()
+            };
+        };
+        stripped = true;
+        rest = &trimmed[..trimmed.len() - tag.len()];
+    }
+}
+
+/// [`strip_leaked_tool_markup`] over every assistant text part in `messages`.
+fn clean_assistant_texts(messages: &mut [Message]) {
+    for message in messages {
+        if let Message::Assistant(assistant) = message {
+            for part in &mut assistant.content {
+                if let AssistantContent::Text(text) = part {
+                    text.text = strip_leaked_tool_markup(&text.text);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod leakage_tests {
+    use super::strip_leaked_tool_markup;
+
+    #[test]
+    fn leaked_tool_markup_is_stripped_from_the_end_only() {
+        // Regression pin (prod, 2026-12-14): answers ended with a stray
+        // `</rfl:parameter>` line, persisted, and were mimicked back.
+        assert_eq!(strip_leaked_tool_markup("done\n</rfl:parameter>"), "done");
+        assert_eq!(strip_leaked_tool_markup("done</rfl:parameter>"), "done");
+        assert_eq!(strip_leaked_tool_markup("done\n</rfl:parameter>\n"), "done");
+        assert_eq!(
+            strip_leaked_tool_markup("done\n</invoke></function_calls>"),
+            "done"
+        );
+        // Mentions mid-text are the model's own words and stay.
+        let mention = "the tag </rfl:parameter> appears in logs\nnext line";
+        assert_eq!(strip_leaked_tool_markup(mention), mention);
+        // Nothing leaked: the text is returned byte-for-byte.
+        assert_eq!(strip_leaked_tool_markup("plain answer\n\n"), "plain answer\n\n");
+    }
 }
