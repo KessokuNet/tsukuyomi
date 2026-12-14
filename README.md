@@ -32,7 +32,7 @@ agents call. The bot serves that wire only when `[a2a] listen` is set in `tsukuy
 ```sh
 cargo run -p tsk -- check                 # the agent card: name, skills, interfaces
 cargo run -p tsk -- ask say hello         # one message (context $USER), answer printed
-cargo run -p tsk -- trace                 # the bot's trace stream, one line per event
+cargo run -p tsk -- trace                 # the bot's trace stream: TUI on a TTY, lines piped
 cargo run -p tsk -- acp                   # ACP on stdio for an editor, over A2A
 ```
 

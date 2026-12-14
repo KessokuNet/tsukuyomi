@@ -77,7 +77,7 @@ workspace; it does not reserve names for unwritten ones.
 | `tsukuyomi-toolserver` | the other end of that wire, built-in tools, gateway-compatible environment RPC and host-local MCP connections | conversations, model calls, or agent permissions/approvals |
 | `tsukuyomi-codemode` | the intended JavaScript-to-tools seam; currently a definition and a wrapper that refuses `codemode` execution | a working QuickJS runtime today |
 | `tsukuyomi-acp` | ACP on stdio, translating an editor's session into a bot session through HTTP and SSE | its own prompt, model, transcript store, or tool execution in an ACP turn today |
-| `tsk` | a terminal client for the A2A wire: the card (`check`), one `SendMessage` in a caller context (`ask`), the `/trace` tail (`trace`), and an ACP shim over A2A (`acp`); hand-rolled JSON-RPC over reqwest, no tsukuyomi crate | bot state, prompt, model, or transcript: it speaks the wire only, and the bot must have `[a2a] listen` set for there to be a wire |
+| `tsk` | a terminal client for the A2A wire: the card (`check`), one `SendMessage` in a caller context (`ask`), the `/trace` stream (`trace`: a TUI on a TTY, one line per event piped, `--raw` payloads untouched), and an ACP shim over A2A (`acp`); hand-rolled JSON-RPC over reqwest, no tsukuyomi crate | bot state, prompt, model, or transcript: it speaks the wire only, and the bot must have `[a2a] listen` set for there to be a wire |
 
 `tsukuyomi-core` depends on no other tsukuyomi crate. Rig's `AgentRun` is the sans-I/O,
 serialisable step machine; `prepare_request` builds the request. The driver decides when to

@@ -3,7 +3,8 @@
 //! ```text
 //! tsk check                 print the bot's agent card, and stop
 //! tsk ask [--context ID] TEXT…   send one message over A2A, print the answer
-//! tsk trace [--raw]         follow the bot's /trace stream, one line per event
+//! tsk trace [--tui|--raw]  follow the bot's /trace stream: a TUI on a TTY,
+//!                            one line per event when piped (or `--raw` payloads)
 //! tsk acp                   speak ACP on stdin/stdout, over A2A (for an editor)
 //! ```
 //!
@@ -33,8 +34,10 @@
 mod acp;
 mod client;
 mod trace;
+mod trace_state;
+mod trace_tui;
 
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
@@ -98,14 +101,24 @@ enum Command {
         text: Vec<String>,
     },
 
-    /// Follow the bot's trace stream: one line per event, as it arrives.
+    /// Follow the bot's trace stream: a TUI on a terminal, lines otherwise.
     ///
-    /// Replays recent episodes first, then tails live ones. `--raw` prints
-    /// each event's data payload untouched, instead of the one-line fold.
+    /// Replays recent episodes first, then tails live ones. On a TTY the
+    /// default is the TUI (episodes, span tree, and span detail in panes;
+    /// select with the arrow keys or j/k, expand with Enter, Tab cycles
+    /// panes, PgUp/PgDn page or scroll, space pauses the stream, q or
+    /// Ctrl-C quits). `--raw` prints each event's data payload untouched;
+    /// `--tui` forces the TUI even when stdout is piped. Piped stdout
+    /// without either flag is the one-line-per-event mode, so the stream
+    /// can be filtered and saved like any other command's output.
     Trace {
-        /// Print SSE data payloads untouched, instead of one line per event.
-        #[arg(long)]
+        /// Print SSE data payloads untouched, instead of the TUI or lines.
+        #[arg(long, conflicts_with = "tui")]
         raw: bool,
+
+        /// Force the trace TUI, even when stdout is not a terminal.
+        #[arg(long)]
+        tui: bool,
 
         /// Replay episodes that started at or after this RFC3339 instant,
         /// instead of the endpoint's recent-history default.
@@ -140,7 +153,7 @@ async fn main() -> Result<()> {
     match arguments.command {
         Command::Check { json } => check(&client, json).await,
         Command::Ask { context, text } => ask(&client, context.as_deref(), &text.join(" ")).await,
-        Command::Trace { raw, after } => trace(&client, raw, after.as_deref()).await,
+        Command::Trace { raw, tui, after } => trace(&client, raw, tui, after.as_deref()).await,
         Command::Acp {
             context,
             turn_timeout,
@@ -278,10 +291,21 @@ async fn ask(client: &Client, context: Option<&str>, text: &str) -> Result<()> {
     Ok(())
 }
 
+/// Follow `/trace` in the mode the flags and the terminal pick: the TUI
+/// on a TTY (or under `--tui`), lines otherwise — `--raw` is always lines
+/// with the payloads untouched. A piped stdout is never a TUI by default:
+/// the stream has to stay filterable.
+async fn trace(client: &Client, raw: bool, tui: bool, after: Option<&str>) -> Result<()> {
+    if !raw && (tui || std::io::stdout().is_terminal()) {
+        return trace_tui::run(client, after).await;
+    }
+    trace_lines(client, raw, after).await
+}
+
 /// Follow `/trace` in line mode: replay, then live, until the stream ends
 /// or Ctrl-C. Each event is printed as it arrives and flushed, so a pipe
 /// sees it when it happens, not when the buffer fills.
-async fn trace(client: &Client, raw: bool, after: Option<&str>) -> Result<()> {
+async fn trace_lines(client: &Client, raw: bool, after: Option<&str>) -> Result<()> {
     let mut response = client
         .trace_response(after)
         .await

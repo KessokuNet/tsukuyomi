@@ -17,7 +17,10 @@ path = "src/main.rs"
 # tsukuyomi crate at all — `tsk` is a client of the wire, not part of the bot.
 agent-client-protocol = { version = "5.7.0", features = ["stdio"] }
 clap.workspace = true
-reqwest = { workspace = true, features = ["stream"] }
+crossterm = { version = "0.29", features = ["event-stream"] }
+futures-util = "0.3"
+ratatui = "0.30"
+reqwest.workspace = true
 serde_json.workspace = true
 stable-eyre.workspace = true
 tokio = { workspace = true, features = ["io-std", "signal"] }
