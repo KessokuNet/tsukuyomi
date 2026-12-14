@@ -8,8 +8,9 @@
 //! bot publishes the URL; this binary is what answers it.
 //!
 //! Read-only, by construction rather than by policy: the handlers call only
-//! [`Artifacts::list`] and [`Artifacts::get`] on the shared store, and there is no
-//! write or delete route to add one to — the router below is the whole surface.
+//! [`Artifacts::list_listed`], [`Artifacts::record`] and [`Artifacts::get`] on the
+//! shared store, and there is no write or delete route to add one to — the router
+//! below is the whole surface.
 //! The store credential is typed-store root sign-in, the same one the bot uses;
 //! this code never writes with it, but a least-privilege database user for the
 //! viewer is worth having when the deployment can mint one.
@@ -22,16 +23,22 @@
 //!
 //! | `GET /healthz` | `200 ok`, plain — the probe a deploy points at. Open even when a viewer token is set, and answered without touching the store. |
 //!
-//! | `GET /api/artifacts?about=&limit=` | the artifact list as JSON, newest first: `about` and the clamped `limit` (1–100, default 100) pass straight to the store's `list`. Fields: `id`, `name`, `about`, `size`, `content_type`, `source`, `by`, `sha256`, `kept_at`. |
+//! | `GET /api/artifacts?about=&limit=` | the artifact list as JSON, newest first: `about` and the clamped `limit` (1–100, default 100), over the store's `list_listed` — **`visibility = listed` only** (`0031`): an `unlisted` or `private` artifact is absent here and on `/`, but fully reachable by direct link, and the bot's `artifact_list` still sees it (the filter is viewer-side; `Artifacts::list` is unfiltered). Fields: `id`, `name`, `about`, `size`, `content_type`, `source`, `by`, `sha256`, `kept_at`, `visibility` (always `"listed"` in this list; the field rides along so a list row and the metadata route spell one shape). |
 //!
-//! | `GET /api/artifacts/{id}` and `GET /{id}` | one artifact's bytes, inline, under its stored content type, `Content-Disposition: inline` with a sanitized filename, and `X-Content-Type-Options: nosniff`. The bare `/{id}` is the published-URL target, so a bot-rendered link lands on the bytes with no path in between. Unknown or malformed id (not 16 hex characters) is a 404; an artifact that is indexed but whose bytes are gone is a 404 that says so. Error bodies for the API are `{"error": "…"}` JSON. |
+//! | `GET /api/artifacts/{id}` | one artifact's **metadata** as JSON — the same fields as a list row — or a 404 `{"error": "…"}`. Bytes are *not* served here: they live only at `/{id}` (and, for HTML, at `/view/{id}` below). This route is the metadata page's read (`/artifact/{id}`), and it answers from the row alone, so an artifact indexed but whose bytes are gone still has metadata while its bytes routes 404. |
 //!
-//! | everything else | the built frontend, embedded (below), with SPA fallback: a path that is not a built file is a client-side route (`/`, `/view/{id}`) and gets `index.html`. |
+//! | `GET /view/{id}` | the user-facing display URL (what `[web].url_template` should publish). An **HTML artifact is served directly here, with its stored content type** — the document itself at this URL, no SPA chrome around it, scripts running same-origin at top level. Every other artifact gets the SPA viewer (`index.html`), which renders it in place. See `view_dispatch` for why serving beats an iframe. |
 //!
-//! The list page links each artifact's raw bytes at `/{id}` on this origin; its
-//! viewer page (`/view/{id}`) renders images, video and audio in their native
-//! elements, text in a scrollable block, and offers everything else as a
-//! download. There is no live tail here: an artifact list changes when a put
+//! | `GET /{id}` | one artifact's bytes, inline, under its stored content type, `Content-Disposition: inline` with a sanitized filename, and `X-Content-Type-Options: nosniff`. The bare `/{id}` is the raw/download target (the metadata page's actions land here), unchanged by the metadata move beside it. Unknown or malformed id (not 16 hex characters) is a 404; an artifact that is indexed but whose bytes are gone is a 404 that says so. Error bodies for the API are `{"error": "…"}` JSON. |
+//!
+//! | everything else | the built frontend, embedded (below), with SPA fallback: a path that is not a built file is a client-side route (`/`, `/artifact/{id}`, `/view/{id}` for non-HTML) and gets `index.html`. |
+//!
+//! The list page links each artifact's title to its display at `/view/{id}`, a
+//! details affordance to its metadata at `/artifact/{id}`, and raw bytes to
+//! `/{id}`. The display at `/view/{id}` carries no metadata summary: HTML is
+//! served as itself, Markdown and LaTeX render (KaTeX math), image/video/audio
+//! play natively full-bleed, other text sits in a readable block, and anything
+//! else is a download. The summary lives at `/artifact/{id}`. There is no live tail here: an artifact list changes when a put
 //! happens, not in a stream this binary can see, so — unlike the pots web
 //! channel this follows — there is no SSE in this slice.
 //!
@@ -308,7 +315,8 @@ fn app(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/api/artifacts", get(api_list))
-        .route("/api/artifacts/{id}", get(artifact_bytes))
+        .route("/api/artifacts/{id}", get(api_artifact))
+        .route("/view/{id}", get(view_dispatch))
         .route("/{id}", get(artifact_bytes))
         .fallback(get(spa))
         .with_state(state)
@@ -517,6 +525,7 @@ struct ArtifactJson {
     by: Option<String>,
     sha256: String,
     kept_at: String,
+    visibility: String,
 }
 
 impl From<&tsukuyomi_store::model::Artifact> for ArtifactJson {
@@ -535,6 +544,12 @@ impl From<&tsukuyomi_store::model::Artifact> for ArtifactJson {
             by: artifact.by.clone(),
             sha256: artifact.sha256.clone(),
             kept_at: artifact.at.to_string(),
+            visibility: match artifact.visibility {
+                tsukuyomi_store::model::ArtifactVisibility::Listed => "listed",
+                tsukuyomi_store::model::ArtifactVisibility::Unlisted => "unlisted",
+                tsukuyomi_store::model::ArtifactVisibility::Private => "private",
+            }
+            .to_string(),
         }
     }
 }
@@ -548,7 +563,10 @@ fn bare_key(id: &RecordId) -> Option<String> {
 }
 
 /// `GET /api/artifacts`: the list, newest first, `about` and `limit` passed
-/// through to the store. Rows only — no bytes are fetched to make a list.
+/// through to the store's `visibility = listed` read (`0031`): unlisted and
+/// private artifacts are absent here and on the list page, reachable only by
+/// direct link. Rows
+/// only — no bytes are fetched to make a list.
 async fn api_list(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -563,7 +581,7 @@ async fn api_list(
         .map(String::as_str)
         .filter(|about| !about.trim().is_empty());
     let limit = parse_limit(params.get("limit").map(String::as_str));
-    let response = match state.artifacts.list(about, None, limit).await {
+    let response = match state.artifacts.list_listed(about, limit).await {
         Ok(rows) => Json(rows.iter().map(ArtifactJson::from).collect::<Vec<_>>()).into_response(),
         Err(error) => {
             tracing::warn!(%error, "the artifact list could not be read");
@@ -577,9 +595,141 @@ async fn api_list(
     with_cookie(response, &state, access)
 }
 
-/// `GET /{id}` and `GET /api/artifacts/{id}`: the bytes, inline. One handler
-/// for both spellings, so the published URL and the API can never disagree
-/// about what an artifact is.
+/// `GET /api/artifacts/{id}`: one artifact's metadata as JSON (the list
+/// row's shape), from its record only — no bytes fetched. This is the
+/// metadata page's read (`/artifact/{id}`) and the SPA viewer's type/name
+/// lookup, replacing the old arrangement where this route duplicated the
+/// bytes at `/{id}` and the viewer recovered metadata by scanning the list.
+/// A row whose bytes are gone still answers here; the bytes routes are the
+/// ones that 404 for those. Malformed or unknown id is a JSON 404.
+async fn api_artifact(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let access = match authorize(&state, &headers, params.get("token").map(String::as_str)) {
+        Ok(access) => access,
+        Err(response) => return response,
+    };
+    let response = match normalize_id(&id) {
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("no artifact {id}") })),
+        )
+            .into_response(),
+        Some(key) => match state.artifacts.record(&key).await {
+            Ok(Some(row)) => Json(ArtifactJson::from(&row)).into_response(),
+            Ok(None) => (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": format!("no artifact {key}") })),
+            )
+                .into_response(),
+            Err(error) => {
+                tracing::warn!(%error, artifact = %key, "an artifact could not be read");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": "the artifact could not be read" })),
+                )
+                    .into_response()
+            }
+        },
+    };
+    with_cookie(response, &state, access)
+}
+
+/// `GET /view/{id}`: the user-facing display URL — the address a person is
+/// given, and the one `[web].url_template` publishes.
+///
+/// An HTML artifact is served **itself, here, with its stored content type**,
+/// deliberately not the SPA wrapping it in a same-origin iframe to `/{id}`.
+/// Serving the document at this URL means the address bar, a bookmark and
+/// `curl` all land on the page itself — no JS shell, no metadata probe to
+/// learn the type, no flash of viewer chrome around a page that is supposed
+/// to be the page. Its scripts run same-origin at top level: the planned
+/// `tsukuyomi.js` kit library relies on that (it derives the artifact id
+/// from this URL and POSTs same-origin to wake the bot). An unsandboxed
+/// iframe would also be same-origin, but nested under a viewer page the
+/// artifact could read or navigate, and the type decision would still have
+/// to be made — in JS, after a fetch — for exactly this branch. Relative
+/// references in a single-file artifact are self-contained (inline styles,
+/// scripts, data URIs) and keep working; a multi-file page's relative
+/// references would resolve under `/view/` and are not served, because one
+/// artifact is one file here.
+///
+/// Every other artifact — and an id with no artifact behind it, whose
+/// not-found the SPA viewer presents better than this handler could — gets
+/// the SPA (`index.html`): the viewer fetches the metadata at
+/// `/api/artifacts/{id}` and the bytes at `/{id}` and renders in place.
+/// A malformed id is a plain 404, as on the bytes route.
+async fn view_dispatch(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let access = match authorize(&state, &headers, params.get("token").map(String::as_str)) {
+        Ok(access) => access,
+        Err(response) => return response,
+    };
+    let response = match normalize_id(&id) {
+        None => not_found(&format!("no artifact {id}\n")),
+        Some(key) => match state.artifacts.record(&key).await {
+            // The row decides (cheap, no bytes yet); only HTML pays for the
+            // bytes fetch, and then they are the response.
+            Ok(Some(row)) if is_html_artifact(row.content_type.as_deref(), row.name.as_deref()) => {
+                match state.artifacts.get(&key).await {
+                    Ok(Some(got)) => bytes_response(got, &key),
+                    Ok(None) => not_found(&format!("no artifact {key}\n")),
+                    Err(error) if is_missing_bytes(&error.to_string()) => not_found(&format!(
+                        "artifact {key} is indexed but its bytes are missing\n"
+                    )),
+                    Err(error) => {
+                        tracing::warn!(%error, artifact = %key, "an artifact could not be read");
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "the artifact could not be read\n",
+                        )
+                            .into_response()
+                    }
+                }
+            }
+            _ => frontend_response("index.html"),
+        },
+    };
+    with_cookie(response, &state, access)
+}
+
+/// Whether an artifact *is* HTML for the `/view/{id}` decision: its stored
+/// type says so (`text/html`, parameters aside), or the type is generic
+/// (absent or the opaque default a nameless put gets) and its name ends
+/// `.html`/`.htm`. An explicit non-HTML type wins over an `.html` name —
+/// as explicit text is a text artifact whatever it was called. The SPA
+/// viewer's `html` kind asks the same question the same way
+/// (`api.ts` `artifactKind`), and its iframe branch is only the fallback if
+/// the two ever disagree.
+fn is_html_artifact(content_type: Option<&str>, name: Option<&str>) -> bool {
+    let kind = content_type
+        .unwrap_or("")
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if kind == "text/html" {
+        return true;
+    }
+    let generic = kind.is_empty() || kind == "application/octet-stream";
+    generic
+        && name.map(str::trim).is_some_and(|name| {
+            let lower = name.to_ascii_lowercase();
+            lower.ends_with(".html") || lower.ends_with(".htm")
+        })
+}
+
+/// `GET /{id}`: the bytes, inline — the one bytes route, unchanged. The raw
+/// target of the metadata page's actions and of any published `/{id}` link;
+/// `/view/{id}` serves these same bytes itself only for HTML.
 async fn artifact_bytes(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -763,7 +913,15 @@ async fn spa(
     let relative = resolve_static(uri.path(), &|candidate| {
         FRONTEND.get_file(candidate).is_some()
     });
-    let response = match FRONTEND.get_file(&relative) {
+    let response = frontend_response(&relative);
+    with_cookie(response, &state, access)
+}
+
+/// One embedded frontend file as a response, or the 500 the unbuilt frontend
+/// answers. Shared by the SPA fallback and `view_dispatch`'s non-HTML
+/// branch, which serves `index.html` the same way.
+fn frontend_response(relative: &str) -> Response {
+    let response = match FRONTEND.get_file(relative) {
         Some(file) => {
             // The page itself is never cached — a deploy must reach a reload —
             // while the hashed assets under it may be.
@@ -788,7 +946,7 @@ async fn spa(
         )
             .into_response(),
     };
-    with_cookie(response, &state, access)
+    response
 }
 
 /// Log to stderr, at `RUST_LOG`, or `info` — stdout carries nothing here.
@@ -1045,6 +1203,35 @@ mod tests {
         );
         assert_eq!(mime_for("index.html"), "text/html; charset=utf-8");
         assert_eq!(mime_for("data.bin"), "application/octet-stream");
+    }
+
+    #[test]
+    fn html_is_the_stored_type_or_an_html_name_under_a_generic_one() {
+        // The type says so, parameters and case aside — the name is not consulted.
+        assert!(is_html_artifact(Some("text/html"), None));
+        assert!(is_html_artifact(
+            Some("text/html; charset=utf-8"),
+            Some("x.txt")
+        ));
+        assert!(is_html_artifact(Some("TEXT/HTML"), None));
+        // A generic type (absent, or the opaque default) defers to the name.
+        assert!(is_html_artifact(None, Some("page.html")));
+        assert!(is_html_artifact(
+            Some("application/octet-stream"),
+            Some("page.HTM")
+        ));
+        // An explicit non-HTML type wins over an .html name, and a generic
+        // type with an ordinary name is not HTML.
+        assert!(!is_html_artifact(Some("text/plain"), Some("page.html")));
+        assert!(!is_html_artifact(
+            Some("application/json"),
+            Some("page.html")
+        ));
+        assert!(!is_html_artifact(
+            Some("application/octet-stream"),
+            Some("page.md")
+        ));
+        assert!(!is_html_artifact(None, None));
     }
 
     #[test]

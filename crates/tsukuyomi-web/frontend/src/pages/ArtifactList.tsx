@@ -1,5 +1,5 @@
 import * as React from "react";
-import { FileDown, Search } from "lucide-react";
+import { FileDown, Info, Search } from "lucide-react";
 
 import {
   type Artifact,
@@ -24,7 +24,12 @@ import { Link } from "@/router";
 
 const LIST_LIMIT = 100;
 
-/** The artifact list: newest first, searchable by `?about=` passthrough. */
+/**
+ * The artifact list: newest first, searchable by `?about=` passthrough.
+ * Listed artifacts only — the server's `/api/artifacts` already filters
+ * (`0031`), so an unlisted artifact simply never arrives here; it stays
+ * reachable by its direct links.
+ */
 export function ArtifactList() {
   const [searchInput, setSearchInput] = React.useState(
     () => new URLSearchParams(window.location.search).get("about") ?? "",
@@ -124,7 +129,7 @@ export function ArtifactList() {
                   <TableHead>Source</TableHead>
                   <TableHead>Type</TableHead>
                   <TableHead>
-                    <span className="sr-only">Raw bytes</span>
+                    <span className="sr-only">Details and raw bytes</span>
                   </TableHead>
                 </TableRow>
               </TableHeader>
@@ -132,12 +137,15 @@ export function ArtifactList() {
                 {artifacts.map((artifact) => (
                   <TableRow key={artifact.id}>
                     <TableCell>
-                      <Link
-                        to={`/view/${artifact.id}`}
+                      {/* A plain anchor, not the SPA Link: at /view/{id} the
+                          server serves an HTML artifact itself, and that only
+                          happens on a real navigation. */}
+                      <a
+                        href={`/view/${artifact.id}`}
                         className="font-medium hover:underline"
                       >
                         {artifact.name ?? artifact.id}
-                      </Link>
+                      </a>
                       <div className="font-mono text-xs text-muted-foreground">
                         {artifact.id}
                       </div>
@@ -159,16 +167,28 @@ export function ArtifactList() {
                       </Badge>
                     </TableCell>
                     <TableCell>
-                      <a
-                        href={`/${artifact.id}`}
-                        className={cn(
-                          buttonVariants({ variant: "ghost", size: "sm" }),
-                        )}
-                        title="The raw bytes at /{id}"
-                      >
-                        <FileDown />
-                        raw
-                      </a>
+                      <span className="flex gap-1">
+                        <Link
+                          to={`/artifact/${artifact.id}`}
+                          className={cn(
+                            buttonVariants({ variant: "ghost", size: "sm" }),
+                          )}
+                          title="Artifact metadata at /artifact/{id}"
+                        >
+                          <Info />
+                          details
+                        </Link>
+                        <a
+                          href={`/${artifact.id}`}
+                          className={cn(
+                            buttonVariants({ variant: "ghost", size: "sm" }),
+                          )}
+                          title="The raw bytes at /{id}"
+                        >
+                          <FileDown />
+                          raw
+                        </a>
+                      </span>
                     </TableCell>
                   </TableRow>
                 ))}

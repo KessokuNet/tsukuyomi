@@ -1,13 +1,12 @@
 import * as React from "react";
-import { ArrowLeft, FileQuestion, FileDown } from "lucide-react";
+import { ArrowLeft, FileDown, FileQuestion, Info } from "lucide-react";
 
 import {
   type Artifact,
   artifactKind,
-  formatKept,
   formatSize,
+  getArtifact,
   isArtifactId,
-  listArtifacts,
 } from "@/api";
 import { Badge } from "@/components/ui/badge";
 import { buttonVariants } from "@/components/ui/button";
@@ -18,23 +17,26 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
+import { MarkdownView, texToMarkdown } from "@/components/Markdown";
 import { cn } from "@/lib/utils";
 import { Link } from "@/router";
 
 /** Text over this is offered as a download, not fetched into the page. */
 const INLINE_TEXT_MAX = 2 * 1024 * 1024;
+/** The kinds whose bytes are fetched and rendered as text here. */
+const TEXTUAL = new Set(["text", "markdown", "latex"]);
 
 /**
- * One artifact, rendered the way its type asks: images natively, video and
- * audio in their players (over `/api/artifacts/{id}`, the bytes handler),
- * text in a scrollable block, everything else as a download. The metadata
- * comes from the same list endpoint the list page reads; the bytes'
- * existence and type are probed with a HEAD, so a direct link to a viewer
- * for a gone artifact says so instead of rendering an empty page.
+ * `/view/{id}`: the artifact itself, directly — no metadata summary on this
+ * page (that is `/artifact/{id}`). HTML never reaches this component on the
+ * normal path: the server serves HTML bytes at `/view/{id}` itself (the
+ * binary's `view_dispatch`), so the iframe branch below is only the fallback
+ * for a type/name disagreement between the server's decision and
+ * `artifactKind` here. Metadata comes from `/api/artifacts/{id}`; every byte
+ * this page renders or plays comes from `/{id}`.
  */
 export function ArtifactView({ id }: { id: string }) {
   const [artifact, setArtifact] = React.useState<Artifact | null>(null);
-  const [probeType, setProbeType] = React.useState<string | null>(null);
   const [textBody, setTextBody] = React.useState<string | null>(null);
   const [error, setError] = React.useState<string | null>(null);
 
@@ -45,55 +47,38 @@ export function ArtifactView({ id }: { id: string }) {
     }
     const controller = new AbortController();
     setArtifact(null);
-    setProbeType(null);
     setTextBody(null);
     setError(null);
-
-    const load = async () => {
-      const probe = await fetch(`/api/artifacts/${id}`, {
-        method: "HEAD",
-        signal: controller.signal,
-      }).catch((reason: unknown) => {
-        throw reason instanceof Error ? reason : new Error(String(reason));
+    getArtifact(id, controller.signal)
+      .then(setArtifact)
+      .catch((reason: unknown) => {
+        if (!controller.signal.aborted) {
+          setError(reason instanceof Error ? reason.message : String(reason));
+        }
       });
-      if (probe.status === 404) {
-        throw new Error(`There is no artifact ${id}.`);
-      }
-      if (!probe.ok) {
-        throw new Error(`${probe.status} ${probe.statusText}`);
-      }
-      setProbeType(probe.headers.get("content-type"));
-
-      try {
-        const listed = await listArtifacts(undefined, 100, controller.signal);
-        setArtifact(listed.find((row) => row.id === id) ?? null);
-      } catch {
-        // The bytes answered; the metadata is a nicety on this path.
-      }
-    };
-
-    load().catch((reason: unknown) => {
-      if (!controller.signal.aborted) {
-        setError(reason instanceof Error ? reason.message : String(reason));
-      }
-    });
     return () => controller.abort();
   }, [id]);
 
-  const contentType = artifact?.content_type ?? probeType;
-  const kind = artifactKind(contentType, artifact?.name);
+  const kind =
+    artifact !== null
+      ? artifactKind(artifact.content_type, artifact.name)
+      : null;
   const tooLargeForInline =
-    kind === "text" &&
+    kind !== null &&
+    TEXTUAL.has(kind) &&
     artifact !== null &&
     artifact.size > INLINE_TEXT_MAX;
 
   React.useEffect(() => {
-    if (kind !== "text" || tooLargeForInline || error !== null) return;
-    if (artifact === null && probeType === null) return;
+    if (kind === null || !TEXTUAL.has(kind) || tooLargeForInline || error !== null) {
+      return;
+    }
     const controller = new AbortController();
-    fetch(`/api/artifacts/${id}`, { signal: controller.signal })
+    fetch(`/${id}`, { signal: controller.signal })
       .then((response) => {
-        if (!response.ok) throw new Error(`${response.status} ${response.statusText}`);
+        if (!response.ok) {
+          throw new Error(`${response.status} ${response.statusText}`);
+        }
         return response.text();
       })
       .then(setTextBody)
@@ -103,11 +88,11 @@ export function ArtifactView({ id }: { id: string }) {
         }
       });
     return () => controller.abort();
-  }, [id, kind, tooLargeForInline, error, artifact, probeType]);
+  }, [id, kind, tooLargeForInline, error]);
 
   const title = artifact?.name ?? id;
-  const bytesUrl = `/api/artifacts/${id}`;
   const rawUrl = `/${id}`;
+  const downloadName = artifact?.name ?? id;
 
   return (
     <main className="mx-auto w-full max-w-5xl space-y-4 px-4 py-6">
@@ -125,12 +110,16 @@ export function ArtifactView({ id }: { id: string }) {
           {id}
         </Badge>
         <span className="ml-auto flex gap-2">
-          <a href={rawUrl} className={cn(buttonVariants({ variant: "outline" }))}>
-            Open raw
-          </a>
+          <Link
+            to={`/artifact/${id}`}
+            className={cn(buttonVariants({ variant: "outline" }))}
+          >
+            <Info />
+            Details
+          </Link>
           <a
             href={rawUrl}
-            download={artifact?.name ?? id}
+            download={downloadName}
             className={cn(buttonVariants())}
           >
             <FileDown />
@@ -148,112 +137,105 @@ export function ArtifactView({ id }: { id: string }) {
         </Card>
       )}
 
-      {error === null && (
-        <>
-          <Card>
-            <CardContent className="space-y-2 text-sm">
-              <Row label="Type">
-                {artifact ? (
-                  <Badge variant="outline">
-                    {artifact.content_type ?? "unknown"}
-                  </Badge>
-                ) : (
-                  (probeType ?? "…")
-                )}
-              </Row>
-              {artifact && (
-                <>
-                  <Row label="Size">{formatSize(artifact.size)}</Row>
-                  <Row label="Kept">{formatKept(artifact.kept_at)}</Row>
-                  <Row label="By">{artifact.by ?? "—"}</Row>
-                  <Row label="Source">{artifact.source ?? "—"}</Row>
-                  {artifact.about && <Row label="About">{artifact.about}</Row>}
-                  <Row label="sha256">
-                    <span className="break-all font-mono text-xs">
-                      {artifact.sha256}
-                    </span>
-                  </Row>
-                </>
-              )}
-            </CardContent>
-          </Card>
-
-          <Card>
-            <CardContent>
-              {kind === "image" && (
-                <div className="flex justify-center">
-                  <img
-                    src={bytesUrl}
-                    alt={title}
-                    className="max-h-[70vh] w-auto rounded-md"
-                  />
-                </div>
-              )}
-              {kind === "video" && (
-                <video
-                  controls
-                  preload="metadata"
-                  src={bytesUrl}
-                  className="max-h-[70vh] w-full rounded-md bg-black"
-                />
-              )}
-              {kind === "audio" && (
-                <audio controls src={bytesUrl} className="w-full" />
-              )}
-              {kind === "text" && tooLargeForInline && (
-                <p className="py-4 text-center text-sm text-muted-foreground">
-                  {formatSize(artifact?.size ?? 0)} of text — too large to show
-                  inline; download it instead.
-                </p>
-              )}
-              {kind === "text" && !tooLargeForInline &&
-                (textBody === null ? (
-                  <p className="py-4 text-sm text-muted-foreground">Loading…</p>
-                ) : (
-                  <pre className="max-h-[65vh] overflow-auto rounded-md bg-muted/50 p-4 font-mono text-sm whitespace-pre">
-                    {textBody}
-                  </pre>
-                ))}
-              {kind === "other" && (
-                <div className="flex flex-col items-center gap-3 py-8 text-center">
-                  <FileQuestion className="size-10 text-muted-foreground" />
-                  <p className="text-sm text-muted-foreground">
-                    This type has no inline rendering here — download the bytes.
-                  </p>
-                  <a
-                    href={rawUrl}
-                    download={artifact?.name ?? id}
-                    className={cn(buttonVariants())}
-                  >
-                    <FileDown />
-                    Download
-                  </a>
-                </div>
-              )}
-            </CardContent>
-          </Card>
-        </>
-      )}
-
-      {error === null && artifact === null && probeType === null && (
+      {error === null && artifact === null && (
         <p className="text-sm text-muted-foreground">Loading artifact…</p>
       )}
 
+      {error === null && artifact !== null && kind !== null && (
+        <>
+          {kind === "html" && (
+            // Fallback only: the server serves HTML at /view/{id} directly,
+            // so this SPA normally never renders a page. If its decision and
+            // `artifactKind` here ever disagree, a full-viewport same-origin
+            // iframe to the bytes still shows the page at this URL.
+            <iframe
+              src={rawUrl}
+              title={title}
+              className="h-[calc(100svh-9rem)] w-full rounded-md border bg-white"
+            />
+          )}
+          {kind === "image" && (
+            <div className="flex justify-center">
+              <img
+                src={rawUrl}
+                alt={title}
+                className="max-h-[calc(100svh-9rem)] w-auto rounded-md"
+              />
+            </div>
+          )}
+          {kind === "video" && (
+            <video
+              controls
+              preload="metadata"
+              src={rawUrl}
+              className="max-h-[calc(100svh-9rem)] w-full rounded-md bg-black"
+            />
+          )}
+          {kind === "audio" && (
+            <div className="mx-auto w-full max-w-2xl py-10">
+              <audio controls src={rawUrl} className="w-full" />
+            </div>
+          )}
+          {TEXTUAL.has(kind) && tooLargeForInline && (
+            <p className="py-8 text-center text-sm text-muted-foreground">
+              {formatSize(artifact.size)} of text — too large to show inline;
+              download it instead.
+            </p>
+          )}
+          {kind === "markdown" && !tooLargeForInline && (
+            <Card>
+              <CardContent className="py-6">
+                {textBody === null ? (
+                  <p className="text-sm text-muted-foreground">Loading…</p>
+                ) : (
+                  <MarkdownView
+                    source={textBody}
+                    className="mx-auto max-w-3xl leading-7"
+                  />
+                )}
+              </CardContent>
+            </Card>
+          )}
+          {kind === "latex" && !tooLargeForInline && (
+            <Card>
+              <CardContent className="py-6">
+                {textBody === null ? (
+                  <p className="text-sm text-muted-foreground">Loading…</p>
+                ) : (
+                  <MarkdownView
+                    source={texToMarkdown(textBody)}
+                    className="mx-auto max-w-3xl leading-7"
+                  />
+                )}
+              </CardContent>
+            </Card>
+          )}
+          {kind === "text" && !tooLargeForInline &&
+            (textBody === null ? (
+              <p className="py-4 text-sm text-muted-foreground">Loading…</p>
+            ) : (
+              <pre className="max-h-[65vh] overflow-auto rounded-md bg-muted/50 p-4 font-mono text-sm whitespace-pre">
+                {textBody}
+              </pre>
+            ))}
+          {kind === "other" && (
+            <div className="flex flex-col items-center gap-3 py-8 text-center">
+              <FileQuestion className="size-10 text-muted-foreground" />
+              <p className="text-sm text-muted-foreground">
+                This type has no inline rendering here — download the bytes.
+              </p>
+              <a
+                href={rawUrl}
+                download={downloadName}
+                className={cn(buttonVariants())}
+              >
+                <FileDown />
+                Download
+              </a>
+            </div>
+          )}
+        </>
+      )}
     </main>
-  );
-}
-
-function Row({
-  label,
-  children,
-}: {
-  label: string;
-  children: React.ReactNode;
-}) {
-  return (
-    <div className="flex gap-3">
-      <span className="w-20 shrink-0 text-muted-foreground">{label}</span>
-      <span className="min-w-0">{children}</span>
-    </div>
   );
 }

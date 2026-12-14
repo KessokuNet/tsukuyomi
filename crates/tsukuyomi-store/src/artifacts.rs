@@ -14,9 +14,15 @@
 //!   [`Artifacts::delete`] is the mirror image, record first, then the object.
 //! * **The record is the index.** [`Artifacts::list`] reads rows only and fetches no
 //!   bytes. Rows carry metadata — name, content type, size, digest, `about`, `source`,
-//!   `by` — and, for a text artifact, its text, which is what the fulltext index and
-//!   the embedding sweep read (see `embedding.rs`); the bytes themselves are never in
-//!   a row.
+//!   `by`, `visibility` — and, for a text artifact, its text, which is what the fulltext
+//!   index and the embedding sweep read (see `embedding.rs`); the bytes themselves are
+//!   never in a row.
+//! * **`visibility` is viewer-side (for now).** An artifact is `unlisted` by default
+//!   (`0031`): absent from `tsukuyomi-web`'s list — [`Artifacts::list_listed`] reads
+//!   only `visibility = listed` — but fully reachable by id and link, and
+//!   [`Artifacts::list`] (the bot's `artifact_list`) still sees everything. `private`
+//!   is reserved for owner-only access the OIDC slice will enforce; until then it
+//!   behaves exactly as `unlisted`.
 //! * **Nothing is deleted by age.** There is no lifecycle rule here: what a memory
 //!   points at stays until `delete`.
 //!
@@ -47,7 +53,7 @@ use surrealdb::engine::any::Any;
 use surrealdb::types::{Bytes, Datetime, RecordId, Value};
 use tsukuyomi_core::{Error, Result};
 
-use crate::model::Artifact;
+use crate::model::{Artifact, ArtifactVisibility};
 use crate::typed::TypedStore;
 
 /// The bucket the schema defines (`0029_artifact_bucket.surql`) and every file call
@@ -74,6 +80,12 @@ pub struct Put<'a> {
     pub source: Option<&'a str>,
     /// Who put it: a person address, a task, or the bot itself.
     pub by: Option<&'a str>,
+    /// Its visibility tag. `Unlisted` by default: reachable by link/id,
+    /// absent from the viewer list, still visible to the bot's
+    /// `artifact_list`. `Listed` also publishes it into the viewer list;
+    /// `Private` is reserved for owner-only access (OIDC follow-up) and
+    /// behaves as `Unlisted` until then.
+    pub visibility: ArtifactVisibility,
 }
 
 /// A [`Put`](Artifacts::put) the store kept, or found already kept.
@@ -167,6 +179,7 @@ impl Artifacts {
                      about = about ?? $about, \
                      source = source ?? $source, \
                      by = by ?? $by, \
+                     visibility = visibility ?? $visibility, \
                      text = text ?? $text \
                  RETURN AFTER;",
             )
@@ -178,6 +191,7 @@ impl Artifacts {
             .bind(("about", given(input.about)))
             .bind(("source", given(input.source)))
             .bind(("by", given(input.by)))
+            .bind(("visibility", visibility_tag(input.visibility)))
             .bind(("text", text))
             .await
             .map_err(store_err("keeping the artifact"))?;
@@ -215,6 +229,18 @@ impl Artifacts {
         Ok(Some(Got { artifact, bytes }))
     }
 
+    /// One artifact's record only — no bytes fetched, no hash checked — or
+    /// `None` when no artifact has this id. What the viewer's metadata route
+    /// and its HTML-at-`/view/{id}` decision read: both need the row (type,
+    /// name, `visibility`) and neither should pay for the bytes to learn it. A
+    /// record whose bytes are gone still answers here; [`Artifacts::get`] is
+    /// the read that refuses that.
+    pub async fn record(&self, id: &str) -> Result<Option<Artifact>> {
+        let key = key_of(id)?;
+        let record = RecordId::new(Artifact::TABLE, key);
+        self.store.select::<Artifact>(record).await
+    }
+
     /// What artifacts exist, newest first, without fetching any bytes: `about`
     /// keeps only those whose name or description contains it (case-insensitive),
     /// `since` only those first kept on or after it. `limit` is held to 1..=100 here.
@@ -222,6 +248,30 @@ impl Artifacts {
         &self,
         about: Option<&str>,
         since: Option<DateTime<Utc>>,
+        limit: usize,
+    ) -> Result<Vec<Artifact>> {
+        self.list_filtered(about, since, None, limit).await
+    }
+
+    /// The viewer-side list: only artifacts with `visibility = listed`
+    /// (`0031`) — `unlisted` and `private` never appear — newest first,
+    /// `about` as [`Artifacts::list`] reads it. They are absent here and
+    /// nowhere else — the bot's
+    /// [`Artifacts::list`] above is unfiltered, deliberately: this filter
+    /// exists so the public viewer does not become a catalogue of everything
+    /// the bot kept, not so the bot forgets any of it.
+    pub async fn list_listed(&self, about: Option<&str>, limit: usize) -> Result<Vec<Artifact>> {
+        self.list_filtered(about, None, Some(ArtifactVisibility::Listed), limit)
+            .await
+    }
+
+    /// [`Artifacts::list`]'s query, with the `visibility` filter the viewer
+    /// adds: `None` reads every artifact (the bot), `Some(tag)` only that tag.
+    async fn list_filtered(
+        &self,
+        about: Option<&str>,
+        since: Option<DateTime<Utc>>,
+        visibility: Option<ArtifactVisibility>,
         limit: usize,
     ) -> Result<Vec<Artifact>> {
         let mut response = self
@@ -232,10 +282,12 @@ impl Artifacts {
                  WHERE ($about = NONE OR string::lowercase(about ?? \"\") CONTAINS $about \
                         OR string::lowercase(name ?? \"\") CONTAINS $about) \
                    AND ($since = NONE OR at >= $since) \
+                   AND ($visibility = NONE OR visibility = $visibility) \
                  ORDER BY at DESC LIMIT $limit;",
             )
             .bind(("about", given(about).map(|text| text.to_lowercase())))
             .bind(("since", since.map(Datetime::from)))
+            .bind(("visibility", visibility.map(visibility_tag)))
             .bind(("limit", limit.clamp(1, 100) as i64))
             .await
             .map_err(store_err("listing artifacts"))?;
@@ -504,6 +556,16 @@ fn given(value: Option<&str>) -> Option<String> {
         .map(str::to_string)
 }
 
+/// A visibility tag as the schema spells it (`0031`'s literal union), for
+/// binding: the enum the caller holds, the string the row stores.
+fn visibility_tag(visibility: ArtifactVisibility) -> &'static str {
+    match visibility {
+        ArtifactVisibility::Listed => "listed",
+        ArtifactVisibility::Unlisted => "unlisted",
+        ArtifactVisibility::Private => "private",
+    }
+}
+
 /// A content type from a file's extension, for the common ones; the rest is opaque
 /// bytes, typed as such.
 fn content_type_of(name: &str) -> &'static str {
@@ -511,6 +573,7 @@ fn content_type_of(name: &str) -> &'static str {
     match extension.as_str() {
         "txt" => "text/plain",
         "md" | "markdown" => "text/markdown",
+        "tex" => "text/x-latex",
         "json" => "application/json",
         "csv" => "text/csv",
         "html" | "htm" => "text/html",

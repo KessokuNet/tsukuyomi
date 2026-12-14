@@ -8,22 +8,27 @@ import {
 } from "@/components/ui/card";
 import { cn } from "@/lib/utils";
 import { ArtifactList } from "@/pages/ArtifactList";
+import { ArtifactMeta } from "@/pages/ArtifactMeta";
 import { ArtifactView } from "@/pages/ArtifactView";
 import { Link, usePathname } from "@/router";
 
 const VIEW_ROUTE = /^\/view\/([0-9a-fA-F]{16})$/;
+const META_ROUTE = /^\/artifact\/([0-9a-fA-F]{16})$/;
 const RAW_ROUTE = /^\/([0-9a-fA-F]{16})$/;
 
 /**
  * The shell, in the old pots page's spirit: a bar with the mark and where you
- * are, then the page. The routes are the list (`/`) and one artifact's viewer
- * (`/view/{id}`) — the raw bytes live at `/{id}` on the server, so a bare
+ * are, then the page. The routes are the list (`/`), the display
+ * (`/view/{id}` — the artifact itself, no summary; the server serves HTML
+ * there directly and never loads this shell for it) and the metadata
+ * (`/artifact/{id}`). The raw bytes live at `/{id}` on the server, so a bare
  * `/{id}` path reaching this shell (it should not: the server answers it)
  * points straight at them.
  */
 export function App() {
   const pathname = usePathname();
   const view = VIEW_ROUTE.exec(pathname);
+  const meta = META_ROUTE.exec(pathname);
   const raw = RAW_ROUTE.exec(pathname);
 
   return (
@@ -34,7 +39,7 @@ export function App() {
             tsukuyomi
           </Link>
           <h1 className="text-sm text-muted-foreground">
-            {view ? "artifact" : "artifacts"}
+            {meta ? "artifact details" : view ? "artifact" : "artifacts"}
           </h1>
           <span className="ml-auto flex items-center gap-2">
             <Badge variant="outline" className="hidden sm:inline-flex">
@@ -49,6 +54,8 @@ export function App() {
         <ArtifactList />
       ) : view ? (
         <ArtifactView id={view[1].toLowerCase()} />
+      ) : meta ? (
+        <ArtifactMeta id={meta[1].toLowerCase()} />
       ) : raw ? (
         <main className="mx-auto w-full max-w-5xl px-4 py-6">
           <Card>

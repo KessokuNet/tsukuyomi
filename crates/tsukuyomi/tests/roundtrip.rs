@@ -629,6 +629,7 @@ async fn every_table_round_trips_through_its_type() {
                 about: Some("a plan".to_string()),
                 source: Some("discord:#1472633405316268043/1579891869838610633".to_string()),
                 by: Some("discord:@you".to_string()),
+                visibility: tsukuyomi_store::model::ArtifactVisibility::Unlisted,
                 text: Some("# plan for the laundry forecast".to_string()),
                 at: now(),
             },

@@ -1,8 +1,12 @@
-// The viewer's whole conversation with its server: the artifact list as JSON,
-// and one artifact's bytes at `/api/artifacts/{id}` (the same handler as the
-// published `/{id}`). The server's errors are `{"error": "…"}` or a plain
-// sentence; either way the reader here surfaces the sentence, like the pots
-// web page's ask() did.
+// The viewer's whole conversation with its server: the listed-artifact list
+// and one artifact's metadata as JSON at `/api/artifacts` and
+// `/api/artifacts/{id}` (bytes live only at `/{id}`, plus HTML at
+// `/view/{id}` — see the server's module docs). The server's errors are
+// `{"error": "…"}` or a plain sentence; either way the reader here surfaces
+// the sentence, like the pots web page's ask() did.
+
+/** `0031`'s tag: only `listed` is in the viewer list; `private` is reserved. */
+export type ArtifactVisibility = "listed" | "unlisted" | "private";
 
 export interface Artifact {
   id: string;
@@ -14,6 +18,8 @@ export interface Artifact {
   by: string | null;
   sha256: string;
   kept_at: string;
+  /** Viewer-side only (`0031`): absent from the list pages unless `listed`. */
+  visibility: ArtifactVisibility;
 }
 
 async function errorMessage(response: Response): Promise<string> {
@@ -52,6 +58,21 @@ export async function listArtifacts(
   return (await response.json()) as Artifact[];
 }
 
+/** One artifact's metadata (not its bytes) from `/api/artifacts/{id}`. */
+export async function getArtifact(
+  id: string,
+  signal?: AbortSignal,
+): Promise<Artifact> {
+  const response = await fetch(`/api/artifacts/${id}`, {
+    headers: { accept: "application/json" },
+    signal,
+  });
+  if (!response.ok) {
+    throw new Error(await errorMessage(response));
+  }
+  return (await response.json()) as Artifact;
+}
+
 /** A byte count as a person reads it: the bot's own `size_of`, in miniature. */
 export function formatSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -68,7 +89,15 @@ export function isArtifactId(value: string): boolean {
   return /^[0-9a-fA-F]{16}$/.test(value);
 }
 
-export type ArtifactKind = "image" | "video" | "audio" | "text" | "other";
+export type ArtifactKind =
+  | "image"
+  | "video"
+  | "audio"
+  | "html"
+  | "markdown"
+  | "latex"
+  | "text"
+  | "other";
 
 const TEXT_TYPES = new Set([
   "application/json",
@@ -106,10 +135,15 @@ const EXTENSION_KINDS: Record<string, ArtifactKind> = {
 };
 
 /**
- * How the viewer renders an artifact, from its stored type, falling back to
- * its name's extension when the type is the opaque default. A text
- * `text/html` artifact is shown as text, not frames: this is a file viewer,
- * and an artifact's markup is data here, not a page to execute.
+ * How the viewer renders an artifact, from its stored type. HTML, Markdown
+ * and LaTeX are recognised by type first; under a *generic* type (absent, or
+ * the opaque `application/octet-stream` default) the name's extension falls
+ * back in the same way — `.html`, `.md`/`.markdown`, `.tex` — mirroring the
+ * server's `/view/{id}` HTML decision and the pots artifact page's markdown
+ * check (there scoped to any type; here an explicit type is a statement the
+ * name does not override, so `text/plain` named `x.html` stays text). An
+ * explicit type otherwise wins, with the extension kinds as the generic
+ * type's last resort (`photo` put as opaque bytes still renders as an image).
  */
 export function artifactKind(
   contentType: string | null | undefined,
@@ -119,6 +153,16 @@ export function artifactKind(
   if (type.startsWith("image/")) return "image";
   if (type.startsWith("video/")) return "video";
   if (type.startsWith("audio/")) return "audio";
+  if (type === "text/html") return "html";
+  if (type === "text/markdown" || type === "text/x-markdown") return "markdown";
+  if (type === "text/x-latex" || type === "application/x-latex") return "latex";
+  const generic = type === "" || type === "application/octet-stream";
+  if (generic) {
+    const ext = extensionOf(name);
+    if (ext === "html" || ext === "htm") return "html";
+    if (ext === "md" || ext === "markdown") return "markdown";
+    if (ext === "tex") return "latex";
+  }
   if (
     type.startsWith("text/") ||
     TEXT_TYPES.has(type) ||
@@ -127,9 +171,14 @@ export function artifactKind(
   ) {
     return "text";
   }
-  if (type === "" || type === "application/octet-stream") {
-    const ext = (name ?? "").split(".").pop()?.toLowerCase() ?? "";
-    return EXTENSION_KINDS[ext] ?? "other";
+  if (generic) {
+    return EXTENSION_KINDS[extensionOf(name)] ?? "other";
   }
   return "other";
+}
+
+/** A name's final extension, lowercased, or "" when it has none. */
+function extensionOf(name: string | null | undefined): string {
+  if (!name || !name.includes(".")) return "";
+  return name.split(".").pop()?.toLowerCase() ?? "";
 }
