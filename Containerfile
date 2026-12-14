@@ -136,8 +136,12 @@ COPY crates/tsk/Cargo.toml ./crates/tsk/Cargo.toml
 COPY vendor ./vendor
 
 # No `--mount=type=cache` on the registry here, deliberately (see above): the fetched crates
-# are the layer.
-RUN cargo fetch --locked
+# are the layer. `cargo fetch` still validates that every member manifest has a target, so
+# empty lib.rs/main.rs dummies stand in for the sources fetch does not read; they are removed
+# in this same layer, before the real sources are copied over them.
+RUN for d in crates/*/; do mkdir -p "$d/src"; : > "$d/src/lib.rs"; : > "$d/src/main.rs"; done; \
+    cargo fetch --locked; \
+    rm -rf crates/*/src
 
 # The whole workspace now, because a crate's build depends on its siblings' sources, not only on
 # their manifests. This COPY overlays the manifests copied above with the full trees.
