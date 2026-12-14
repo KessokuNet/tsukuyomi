@@ -139,7 +139,7 @@ async fn ask(rig: &Rig, context: &str) -> Result<String, String> {
         .map_err(|_| "the turn timed out".to_string())?
         .map_err(|_| "the context ended under the ask".to_string())?
         .map_err(|error| error.to_string())?;
-    Ok(answer.text)
+    Ok(answer.text.clone())
 }
 
 /// One agent over a fresh file store, asked `hello` in `context`; the turn's
