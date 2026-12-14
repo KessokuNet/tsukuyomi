@@ -623,6 +623,19 @@ pub trait Turns: Send + Sync + 'static {
         let _ = context;
         std::future::ready(false)
     }
+
+    /// The newest stored arrival id of each conversation whose key starts
+    /// with `prefix`, as `(conversation, message_id)` pairs: where a
+    /// platform that was down resumes from when it reconnects. The default
+    /// knows none — a turns with no store behind it has no stored arrivals
+    /// to resume from.
+    fn newest_arrivals(
+        &self,
+        prefix: &str,
+    ) -> impl Future<Output = Vec<(String, String)>> + Send {
+        let _ = prefix;
+        std::future::ready(Vec::new())
+    }
 }
 
 /// A manual compaction that did not happen, and which kind of refusal it was:
@@ -682,6 +695,12 @@ pub trait Inbox: Send + Sync + 'static {
         let _ = context;
         false
     }
+
+    /// [`Hub::newest_arrivals`]. The default knows none, for doors with no
+    /// store behind them to resume from.
+    async fn newest_arrivals(&self, _prefix: &str) -> Vec<(String, String)> {
+        Vec::new()
+    }
 }
 
 #[async_trait]
@@ -712,6 +731,10 @@ impl<T: Turns> Inbox for Hub<T> {
 
     async fn cancel(&self, context: ContextId) -> bool {
         Hub::cancel(self, &context).await
+    }
+
+    async fn newest_arrivals(&self, prefix: &str) -> Vec<(String, String)> {
+        Hub::newest_arrivals(self, prefix).await
     }
 }
 
@@ -838,6 +861,13 @@ impl<T: Turns> Hub<T> {
         let cleared = self.turns.cancel(context).await;
         tracing::event!(name: "cancel", target: crate::tracing::TRACE_TARGET, tracing::Level::DEBUG, trace.episode_name = "intake", trace.conversation = context.as_str(), cancel.flagged_running = false, cancel.cleared_waiting = cleared);
         cleared
+    }
+
+    /// The newest stored arrival id of each conversation whose key starts
+    /// with `prefix`, through the turns behind this hub: where a reconnecting
+    /// platform resumes from. Empty when the turns keep no store.
+    pub async fn newest_arrivals(&self, prefix: &str) -> Vec<(String, String)> {
+        self.turns.newest_arrivals(prefix).await
     }
 
     /// How many contexts have a task now.

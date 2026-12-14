@@ -354,6 +354,9 @@ async fn run_bot(
     // redeploy. Read every turn in `Agent::turn`, throttled and never fatal.
     tracing::info!("each turn reads the standing rules from the store");
     agent = agent.with_rules(Rules::new(memories.clone()));
+    // A reconnecting platform (Discord) resumes from where the stored
+    // arrivals end, so the bot can always say that — judge or no judge.
+    agent = agent.with_arrivals(memories.clone());
     let memory = config.memory()?;
     if memory.auto_recall {
         tracing::info!(

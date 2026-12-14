@@ -98,6 +98,10 @@ pub struct Agent {
     judge: Option<Judge>,
     /// Where the judge's verdicts are kept, one per message. `None` keeps none.
     verdicts: Option<Memories>,
+    /// The store's arrival rows, asked for their newest ids when a platform
+    /// reconnects after downtime. `None` knows none, and a platform behind
+    /// such a bot backfills nothing.
+    arrivals: Option<Memories>,
     /// What the store says bears on a turn, put into its prompt. `None` asks nothing.
     recall: Option<Recall>,
     /// The standing rules the store keeps, composed into the prompt's prefix.
@@ -125,6 +129,7 @@ impl Agent {
             tools,
             judge: None,
             verdicts: None,
+            arrivals: None,
             recall: None,
             rules: None,
         })
@@ -139,6 +144,13 @@ impl Agent {
     /// The same bot, keeping the judge's verdicts in `store`.
     pub fn with_verdicts(mut self, store: Memories) -> Self {
         self.verdicts = Some(store);
+        self
+    }
+
+    /// The same bot, able to say where each conversation's stored arrivals
+    /// end, in `store`: what a reconnecting platform resumes from.
+    pub fn with_arrivals(mut self, store: Memories) -> Self {
+        self.arrivals = Some(store);
         self
     }
 
@@ -485,6 +497,23 @@ impl Turns for Agent {
             Err(error) => {
                 tracing::warn!(%context, %error, "a waiting run could not be cleared on cancel");
                 false
+            }
+        }
+    }
+
+    /// Where the stored arrivals end, per conversation under `prefix`.
+    /// Read from the store this agent was handed; a store that cannot be
+    /// read is logged by name and answers none — a reconnecting platform
+    /// then backfills nothing rather than resuming from a guess.
+    async fn newest_arrivals(&self, prefix: &str) -> Vec<(String, String)> {
+        let Some(store) = &self.arrivals else {
+            return Vec::new();
+        };
+        match store.newest_arrivals(prefix).await {
+            Ok(newest) => newest,
+            Err(error) => {
+                tracing::warn!(%error, %prefix, "the newest stored arrivals could not be read; a reconnecting platform backfills nothing");
+                Vec::new()
             }
         }
     }

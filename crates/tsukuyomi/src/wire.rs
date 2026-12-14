@@ -227,6 +227,18 @@ impl Wire {
         Ok(self.hub.cancel(context).await)
     }
 
+    /// The newest stored arrival id of each conversation on this wire, as
+    /// `(conversation, message_id)` pairs, asked through the hub: where a
+    /// reconnecting platform resumes from. Scoped to this wire's namespace,
+    /// so a platform can only ever resume its own conversations. Empty when
+    /// nothing is stored yet (a first run) or no store stands behind the
+    /// hub.
+    pub async fn newest_arrivals(&self) -> Vec<(String, String)> {
+        self.hub
+            .newest_arrivals(&format!("{}:", self.namespace))
+            .await
+    }
+
     /// A send's SDK message as the canonical internal message, checked: what
     /// `message/send` and `message/stream` both start from. The conversion is
     /// field-by-field (`role`, `parts`, ids, extension metadata); everything
