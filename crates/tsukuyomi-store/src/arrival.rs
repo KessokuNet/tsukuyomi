@@ -184,6 +184,62 @@ impl Memories {
         Ok(held)
     }
 
+    /// The newest stored arrival id of each conversation whose key starts
+    /// with `prefix`, one per table that keeps arrivals.
+    ///
+    /// Two tables keep a platform arrival's id beside its conversation: the
+    /// bus record (`ingress`, 0019 — every arrival, when the bus carries
+    /// them) and the held declined arrivals (`arrival`, 0016). The newest
+    /// row of each, per conversation, is what a platform restarting after
+    /// downtime resumes from: everything that came after the newest stored
+    /// id is what it missed while it was down. A conversation can stand in
+    /// both tables (a declined arrival the bus also recorded), so a
+    /// conversation may answer twice — ids from different tables order by
+    /// the platform's own rule, not by row time, and choosing between them
+    /// is the caller's. Ordered `at` DESC within a table, so the first row
+    /// seen for a conversation is its newest there.
+    pub async fn newest_arrivals(&self, prefix: &str) -> Result<Vec<(String, String)>> {
+        let mut newest = Vec::new();
+        for table in ["ingress", "arrival"] {
+            let query = format!(
+                "SELECT context, message_id FROM {table} \
+                 WHERE string::starts_with(context, $p) \
+                 AND message_id IS NOT NONE ORDER BY at DESC;"
+            );
+            let answers = self
+                .sql(&query, &[("p".into(), Value::String(prefix.to_string()))])
+                .await?;
+            let answer = answers
+                .last()
+                .ok_or_else(|| Error::Tool("the store answered nothing".into()))?;
+            if !answer.ok() {
+                return Err(Error::Tool(format!(
+                    "the newest arrivals were not read from {table}: {}",
+                    reason(answer)
+                )));
+            }
+            let mut seen = std::collections::HashSet::new();
+            for row in answer
+                .result
+                .as_array()
+                .map(|rows| rows.iter())
+                .into_iter()
+                .flatten()
+            {
+                let (Some(context), Some(message_id)) = (
+                    row.get("context").and_then(Value::as_str),
+                    row.get("message_id").and_then(Value::as_str),
+                ) else {
+                    continue;
+                };
+                if seen.insert(context.to_string()) {
+                    newest.push((context.to_string(), message_id.to_string()));
+                }
+            }
+        }
+        Ok(newest)
+    }
+
     /// Release the held arrivals `keys` stand for: the turn that read them
     /// has saved, so they stand down. Keys are the values `hold_arrivals`
     /// used — `[conversation, message_id]` pairs, or the ULID a no-id

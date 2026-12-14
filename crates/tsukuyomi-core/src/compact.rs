@@ -331,6 +331,12 @@ pub fn serialize(messages: &[Message]) -> Vec<String> {
                             for part in &result.content {
                                 match part {
                                     ToolResultContent::Text(text) => body.push_str(&text.text),
+                                    // A tool-result image is named like a user
+                                    // image below: a summary cannot carry pixels,
+                                    // and its base64 is never the summarizer's.
+                                    ToolResultContent::Image(image) => body.push_str(
+                                        &format!("[image: {}]", image_line(image)),
+                                    ),
                                     other => {
                                         body.push_str(
                                             &serde_json::to_string(other).unwrap_or_default(),
@@ -808,6 +814,32 @@ mod tests {
         assert_eq!(lines[1], "[User]: [image: unknown type, url]");
         assert!(!lines.join("\n").contains("aGk="));
         assert!(!lines.join("\n").contains("example.invalid"));
+    }
+
+    /// A tool-result image is named in a summary's reading of the transcript,
+    /// never dumped: its base64 must not ride into the summarizer either.
+    #[test]
+    fn serialization_names_a_tool_result_image_without_its_payload() {
+        use rig_core::completion::message::ImageMediaType;
+        let messages = vec![Message::User {
+            content: vec![UserContent::ToolResult(ToolResult {
+                call: CallId::from_wire("call_0"),
+                name: ToolName::new("read").expect("a tool name"),
+                content: vec![ToolResultContent::Image(Image {
+                    data: DocumentSourceKind::base64("aGk="),
+                    media_type: Some(ImageMediaType::PNG),
+                    detail: None,
+                    native: None,
+                })],
+                is_error: false,
+            })],
+        }];
+        let lines = serialize(&messages);
+        assert_eq!(
+            lines,
+            vec!["[Tool result read]: [image: image/png, base64 4 chars]".to_string()]
+        );
+        assert!(!lines.join("\n").contains("aGk="));
     }
 
     #[test]

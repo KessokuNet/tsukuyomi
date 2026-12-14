@@ -44,6 +44,9 @@ use rig_agent::run::{
 use rig_core::completion::{
     CompletionRequest, Message, ProviderCapabilities, ToolDefinition, Usage,
 };
+use rig_core::completion::message::{
+    DocumentSourceKind, Image, ImageMediaType, ToolResultContent,
+};
 use rig_core::tool::{ToolExecutionError, ToolOutput, ToolResult};
 
 use crate::compact::ContextBudget;
@@ -299,6 +302,68 @@ impl std::fmt::Debug for Step {
     }
 }
 
+/// The largest decoded image a tool result may carry as vision content, in bytes: 20 MiB.
+///
+/// The twin of the arrival bound in the `tsukuyomi` crate
+/// (`channels::MAX_INLINE_FILE_BYTES`, re-exported there as `agent::MAX_IMAGE_BYTES`):
+/// this crate depends on no other tsukuyomi crate, so the number is restated here
+/// rather than imported. The check is on the base64 length, so an absurd payload is
+/// refused by measuring the string it arrived in, never by decoding it.
+const MAX_TOOL_IMAGE_BYTES: usize = 20 * 1024 * 1024;
+
+/// The base64 length [`MAX_TOOL_IMAGE_BYTES`] encodes to: four characters per
+/// three decoded bytes, padding included.
+const MAX_TOOL_IMAGE_BASE64_CHARS: usize = (MAX_TOOL_IMAGE_BYTES + 2) / 3 * 4;
+
+/// A tool result as vision content, when it is exactly the image contract
+/// `read` answers with: an object of exactly `type`/`data`/`mimeType`,
+/// `type` `"image"`, `data` a non-empty base64 string within
+/// [`MAX_TOOL_IMAGE_BASE64_CHARS`], and `mimeType` an image type this
+/// conversion carries (see [`image_media_type`]).
+///
+/// Anything else — a different object, a malformed image-ish one, an
+/// oversized payload — is `None`, and the caller answers it as text exactly
+/// as before: falling back to the old rendering is never an error here.
+/// The shape check is local to this module so core stays free of any
+/// dependency on the crate that serves the tools.
+fn image_tool_output(value: &serde_json::Value) -> Option<ToolOutput> {
+    let object = value.as_object()?;
+    if object.len() != 3 || object.get("type")?.as_str()? != "image" {
+        return None;
+    }
+    let data = object.get("data")?.as_str()?;
+    if data.is_empty() || data.len() > MAX_TOOL_IMAGE_BASE64_CHARS {
+        return None;
+    }
+    let media_type = image_media_type(object.get("mimeType")?.as_str()?)?;
+    Some(ToolOutput::one(ToolResultContent::Image(Image {
+        data: DocumentSourceKind::base64(data.to_string()),
+        media_type,
+        detail: None,
+        native: None,
+    })))
+}
+
+/// Rig's media type for a `mimeType` string: the outer `None` when the type
+/// is not one this conversion carries, the inner `None` when rig has no
+/// variant for it (BMP — the image still rides, typed by its source alone,
+/// as an arrival image rig has no variant for does in `agent.rs`).
+/// Parameters aside.
+fn image_media_type(mime: &str) -> Option<Option<ImageMediaType>> {
+    let mime = mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    Some(match mime.as_str() {
+        "image/jpeg" | "image/jpg" => Some(ImageMediaType::JPEG),
+        "image/png" => Some(ImageMediaType::PNG),
+        "image/gif" => Some(ImageMediaType::GIF),
+        "image/webp" => Some(ImageMediaType::WEBP),
+        "image/heic" => Some(ImageMediaType::HEIC),
+        "image/heif" => Some(ImageMediaType::HEIF),
+        "image/svg+xml" => Some(ImageMediaType::SVG),
+        "image/bmp" | "image/x-bmp" => None,
+        _ => return None,
+    })
+}
+
 /// The tool calls of one `CallTools` step, and their answers.
 ///
 /// Not `Clone`, not `Serialize`, and no way back to a [`Checkpoint`] but [`settle`]
@@ -374,17 +439,28 @@ impl ToolBatch {
     }
 
     /// Answer call `index` with a JSON result.
+    ///
+    /// A result that is exactly the `read` image contract (see
+    /// [`image_tool_output`]) is answered as an image the model can see;
+    /// everything else is answered as the JSON text it has always been.
     pub fn answer(&mut self, index: usize, result: serde_json::Value) -> Result<()> {
-        self.answer_text(index, result.to_string())
+        match image_tool_output(&result) {
+            Some(output) => self.answer_output(index, output),
+            None => self.answer_text(index, result.to_string()),
+        }
     }
 
     /// Answer call `index` with text.
     pub fn answer_text(&mut self, index: usize, text: impl Into<String>) -> Result<()> {
+        self.answer_output(index, ToolOutput::text(text.into()))
+    }
+
+    fn answer_output(&mut self, index: usize, output: ToolOutput) -> Result<()> {
         let call = self.take(index, "answer_text")?;
         match call {
             PendingToolCall::Execute(call) => self
                 .answers
-                .push(call.answer(ToolResult::success(ToolOutput::text(text.into())))),
+                .push(call.answer(ToolResult::success(output))),
             PendingToolCall::Malformed(call) => {
                 // A malformed call is answered by the invalid-call hook, not by a result.
                 self.answers.push(call.answer(None))
@@ -516,5 +592,62 @@ impl Checkpoint {
     /// Whether the checkpointed run had already finished.
     pub fn is_done(&self) -> bool {
         self.inner.is_done()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::{MAX_TOOL_IMAGE_BASE64_CHARS, image_tool_output};
+    use rig_core::completion::message::{ImageMediaType, ToolResultContent};
+
+    fn image_of(
+        output: &rig_core::tool::ToolOutput,
+    ) -> Option<&rig_core::completion::message::Image> {
+        match output.as_content() {
+            [ToolResultContent::Image(image)] => Some(image),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn the_read_image_contract_becomes_image_content() {
+        let output = image_tool_output(&json!({
+            "type": "image", "data": "aGVsbG8=", "mimeType": "image/png"
+        }))
+        .expect("the contract");
+        let image = image_of(&output).expect("exactly one image block");
+        assert_eq!(image.media_type, Some(ImageMediaType::PNG));
+        // BMP has no rig variant: the image rides with no media type.
+        let bmp = image_tool_output(&json!({
+            "type": "image", "data": "aGVsbG8=", "mimeType": "image/bmp"
+        }))
+        .expect("bmp rides untyped");
+        assert_eq!(image_of(&bmp).expect("an image").media_type, None);
+    }
+
+    #[test]
+    fn anything_but_the_exact_contract_stays_text() {
+        // A non-image object, and image-ish objects that are malformed or
+        // carry a type this conversion does not carry, are not images: the
+        // caller answers them as text, byte-identical to before.
+        for value in [
+            json!({"ok": true}),
+            json!({"type": "image", "mimeType": "image/png"}),
+            json!({"type": "image", "data": "", "mimeType": "image/png"}),
+            json!({"type": "image", "data": "aGVsbG8=", "mimeType": "image/tiff"}),
+            json!({"type": "image", "data": "aGVsbG8=", "mimeType": "image/png", "extra": 1}),
+            json!({"type": "image", "data": 7, "mimeType": "image/png"}),
+            json!("image/png"),
+        ] {
+            assert!(image_tool_output(&value).is_none(), "{value} stays text");
+        }
+        let oversized = json!({
+            "type": "image",
+            "data": "a".repeat(MAX_TOOL_IMAGE_BASE64_CHARS + 4),
+            "mimeType": "image/png"
+        });
+        assert!(image_tool_output(&oversized).is_none(), "oversized stays text");
     }
 }

@@ -8,7 +8,7 @@
 //!
 //! | tool | kept as established | deliberately different |
 //! |------|------------------|------------------------|
-//! | `read` | `path`/`offset` (1-indexed)/`limit`, 2000 lines or 50 KB truncated from the head, the same continuation notices, images as an `{type, data, mimeType}` block | no image resizing (images are resized for the model before sending); a BOM is dropped instead of shown |
+//! | `read` | `path`/`offset` (1-indexed)/`limit`, 2000 lines or 50 KB truncated from the head, the same continuation notices, images as an `{type, data, mimeType}` block, by file or by http(s) URL (20 MiB cap, non-image URLs refused) | no image resizing; a BOM is dropped instead of shown |
 //! | `write` | creates parents, overwrites, `Successfully wrote to <path>` | — |
 //! | `edit` | exact text only, every `oldText` unique and non-overlapping, the error wording verbatim | no fuzzy fallback (a retry with normalized quotes, dashes and trailing space is absent); no diff in the answer |
 //! | `grep` | runs `rg --json` with the established flags, its output format `path:line: text`, the match limit, context window and truncation notices | — |

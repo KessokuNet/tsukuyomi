@@ -8,6 +8,7 @@
 //! * a batch with a call unanswered has no way to become a checkpoint.
 
 use async_trait::async_trait;
+use rig_core::completion::message::{Message, ToolResultContent, UserContent};
 use rig_core::completion::CompletionRequest;
 use tsukuyomi_core::model::has_tool_result;
 use tsukuyomi_core::{
@@ -166,6 +167,90 @@ async fn what_arrives_during_a_run_is_read_with_the_next_tool_result_and_kept() 
             .contains("arrived while you worked"),
         "the transcript keeps it"
     );
+}
+
+/// A host answering every call with one fixed value.
+struct Returns(serde_json::Value);
+
+#[async_trait]
+impl ToolHost for Returns {
+    async fn definitions(&self) -> tsukuyomi_core::Result<Vec<ToolDef>> {
+        Ok(vec![ToolDef::new("say", "say it", serde_json::json!({}))])
+    }
+
+    async fn execute(
+        &self,
+        _name: &str,
+        _arguments: &serde_json::Value,
+    ) -> tsukuyomi_core::Result<serde_json::Value> {
+        Ok(self.0.clone())
+    }
+}
+
+/// Answers with whether the tool result it was handed carried an image.
+struct ReportsImage;
+
+#[async_trait]
+impl Model for ReportsImage {
+    async fn complete(&self, request: CompletionRequest) -> tsukuyomi_core::Result<ModelReply> {
+        if !has_tool_result(&request) {
+            return ModelReply::tool_calls(vec![(
+                "call-a",
+                "say",
+                serde_json::json!({ "text": "x" }),
+            )]);
+        }
+        let saw_image = request.chat_history.iter().any(|message| {
+            matches!(
+                message.as_ref(),
+                Message::User { content }
+                    if content.iter().any(|part| matches!(
+                        part,
+                        UserContent::ToolResult(result)
+                            if result.content.iter().any(|content| matches!(content, ToolResultContent::Image(_)))
+                    ))
+            )
+        });
+        Ok(ModelReply::text(if saw_image {
+            "saw image"
+        } else {
+            "saw text"
+        }))
+    }
+}
+
+#[tokio::test]
+async fn a_read_image_result_reaches_the_model_as_an_image() {
+    let scratch = tempfile::tempdir().expect("a scratch directory");
+    let store = FileRunStore::new(scratch.path().join("store"));
+    let host = Returns(serde_json::json!({
+        "type": "image", "data": "aGVsbG8=", "mimeType": "image/png"
+    }));
+    let outcome = Driver::new(&ReportsImage, &host, &store)
+        .drive(CONVERSATION, &config(), "look", Stop::AtDone)
+        .await
+        .expect("the turn");
+    assert_eq!(
+        outcome.response.expect("done").output(),
+        "saw image",
+        "the model was handed the picture, not its base64 as text"
+    );
+}
+
+#[tokio::test]
+async fn a_malformed_image_result_stays_text_for_the_model() {
+    let scratch = tempfile::tempdir().expect("a scratch directory");
+    let store = FileRunStore::new(scratch.path().join("store"));
+    // Image-shaped, but a type this conversion does not carry (and a payload
+    // that is not base64 at all): the model gets the JSON text, as before.
+    let host = Returns(serde_json::json!({
+        "type": "image", "data": "not base64 at all!", "mimeType": "image/tiff"
+    }));
+    let outcome = Driver::new(&ReportsImage, &host, &store)
+        .drive(CONVERSATION, &config(), "look", Stop::AtDone)
+        .await
+        .expect("the turn");
+    assert_eq!(outcome.response.expect("done").output(), "saw text");
 }
 
 /// Calls a tool only the caller answers, then answers once it is answered.
