@@ -357,8 +357,13 @@ Recall is also what a turn starts with, as the auto-recall card does: before a r
 — and the best few go into the prompt as a document rig places after the preamble. It
 asks what the bot knows, not what it overheard: the conversation log is left out, so
 another channel's lines are never pushed into this one's prompt, while the `recall` tool
-still searches it, because the bot may ask what was said. The turn waits 2.5 s at most
-for the answer; a store that is slow or down costs that wait and a line, not the turn.
+still searches it, because the bot may ask what was said. The answer is served
+stale-while-revalidate: a turn never waits on it — it reads the section cached for its
+conversation at once, and a background search for this batch's question (bounded by 2.5 s,
+single-flight per conversation) replaces the cache when it lands, so in a continuing
+conversation the card is at most one turn stale. A first turn in a conversation goes
+without one and kicks off the fill; a store that is slow or down costs a background
+failure and a line at most, not the turn, and the previous card stands.
 It is on unless `[memory].auto_recall` turns it off. The backstop on the other side is
 `[memory].extract`: a model named there reads each answered turn back and files the
 facts the bot did not save itself, one schema-constrained call (`extract.rs`), off by
