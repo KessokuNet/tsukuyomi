@@ -54,11 +54,30 @@ use crate::error::{Error, Result};
 use crate::model::ModelReply;
 use crate::tool::{OpenCall, ToolDef};
 
-/// How many model calls a run gets unless it says otherwise.
+/// How many model calls a chat run gets unless it says otherwise.
 ///
 /// rig's own default is one, which is right for a single prompt and wrong for an agent:
-/// a run is a turn, and a turn is a few tool round trips.
-pub const DEFAULT_MAX_TURNS: usize = 16;
+/// a run is a turn, and a legitimate multi-tool turn — read several files, edit, run the
+/// tests, read what failed — routinely needs more model calls than a handful of round
+/// trips. The cap is runaway protection, not a design budget: the loop breaker in the
+/// driver is the runaway defense (a call repeated identically is answered once, warned
+/// about, and never re-run), and this number is the backstop behind it for a model that
+/// varies its calls without ever finishing. 16 proved too small on 2026-12-14, when a
+/// looping turn burned it on repeats and died invisibly; 32 leaves room for real work
+/// while still bounding a turn that only varies.
+pub const DEFAULT_MAX_TURNS: usize = 32;
+
+/// How many model calls a *task* run gets: a subagent working a brief
+/// ("fix this and run the tests") legitimately needs dozens of calls, so a
+/// task conversation must not share the chat tier's cap.
+///
+/// rig has no "unbounded" budget — `max_turns(0)` emits no model calls at
+/// all — so this tier is a large finite backstop, not infinity: the loop
+/// breaker stops a task repeating itself long before it, and a task that
+/// somehow spends 256 calls has the same visible step-limit ending as a
+/// chat turn. Nothing about the number is tuned to rig; it is "effectively
+/// unbounded for real work, still finite for a runaway".
+pub const TASK_MAX_TURNS: usize = 256;
 
 /// Marker: the run is at a persistable boundary.
 #[derive(Debug, Clone, Copy)]
@@ -89,6 +108,15 @@ pub struct RunConfig {
     /// `None` sends the conversation as it stands, which is what a test wants and what a
     /// profile that names no window gets.
     pub budget: Option<ContextBudget>,
+    /// The model-call budget for the run, when the caller picks a tier.
+    ///
+    /// `None` is the chat tier ([`DEFAULT_MAX_TURNS`]). The caller that owns
+    /// the conversation picks — a task conversation gets
+    /// [`TASK_MAX_TURNS`] — because only it can tell a chat turn from a
+    /// subagent's. Applied to a fresh run at its start and re-applied to a
+    /// resumed one (configuration is supplied on resume, never frozen in
+    /// the checkpoint), so a tier change between processes takes effect.
+    pub max_turns: Option<usize>,
 }
 
 impl RunConfig {
@@ -98,6 +126,14 @@ impl RunConfig {
             spec,
             ..Self::default()
         }
+    }
+
+    /// The same configuration budgeting the run `max_turns` model calls:
+    /// [`TASK_MAX_TURNS`] for a task conversation, nothing for a chat turn
+    /// (which keeps [`DEFAULT_MAX_TURNS`]).
+    pub fn with_max_turns(mut self, max_turns: usize) -> Self {
+        self.max_turns = Some(max_turns);
+        self
     }
 
     /// The same configuration advertising `tools`.
@@ -195,6 +231,16 @@ impl Run<Settled> {
 }
 
 impl Run<Unsettled> {
+    /// The most model calls this run may make, set on a run already in
+    /// flight — a resumed checkpoint whose budget was baked in by the
+    /// process that started it. The driver re-applies the resuming
+    /// process's tier here, so the budget follows the configuration of
+    /// whoever drives, like every other setting on resume.
+    pub fn max_turns(mut self, max_turns: usize) -> Self {
+        self.inner = self.inner.max_turns(max_turns);
+        self
+    }
+
     /// Ask the run what it wants next.
     ///
     /// For a model call this prepares the request (rig's pure `prepare_request`) and

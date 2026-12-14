@@ -5,13 +5,32 @@
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
-    /// rig refused the step: a protocol violation in the driver, an exhausted turn
-    /// budget, a prepared request the provider could not be asked for.
+    /// rig refused the step: a protocol violation in the driver, a prepared
+    /// request the provider could not be asked for. Budget exhaustion is
+    /// *not* here: it is typed as [`Error::StepLimit`], so a caller can tell
+    /// "the run was stopped for spending its steps" from every other refusal
+    /// without matching rig's message text.
     ///
     /// Boxed because it is much larger than the other variants, and an error that every
     /// `Result` in the loop carries should not be two hundred bytes wide.
     #[error("rig refused the step: {0}")]
     Rig(Box<rig_agent::run::PromptError>),
+
+    /// The run spent its whole model-call budget without finishing.
+    ///
+    /// Typed, not rig's refusal text: the one place rig's
+    /// `PromptError::MaxTurns` becomes this is the `From` impl below, mapping
+    /// rig's typed variant by variant — never by matching its message.
+    ///
+    /// A drive that returns this has already settled the run (see the
+    /// driver): the checkpoint is cleared and the partial turn abandoned,
+    /// exactly as a cancelled drive leaves the transcript. Resuming such a
+    /// run would only refuse again, so it is never left in flight.
+    #[error("the step limit was reached ({max_turns} model calls) without the run finishing")]
+    StepLimit {
+        /// The budget that was exhausted, in model calls.
+        max_turns: usize,
+    },
 
     /// rig refused to prepare a request: the provider cannot be asked this.
     #[error("the request could not be prepared: {0}")]
@@ -66,7 +85,16 @@ pub enum Error {
 
 impl From<rig_agent::run::PromptError> for Error {
     fn from(error: rig_agent::run::PromptError) -> Self {
-        Self::Rig(Box::new(error))
+        // The one place rig's step-budget exhaustion becomes the loop's own
+        // typed outcome (see [`Error::StepLimit`]): matched on rig's typed
+        // `MaxTurns` variant, whose history this loop does not keep — the
+        // driver settles from the transcript it already holds.
+        match error {
+            rig_agent::run::PromptError::MaxTurns { max_turns, .. } => {
+                Self::StepLimit { max_turns }
+            }
+            other => Self::Rig(Box::new(other)),
+        }
     }
 }
 

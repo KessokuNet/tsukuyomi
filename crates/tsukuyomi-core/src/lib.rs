@@ -55,6 +55,9 @@ pub use error::{Error, Result};
 pub use host::ToolHost;
 pub use model::{Delta, Model, ModelReply, Sink};
 pub use rig_agent::run::RunSpec;
-pub use run::{Checkpoint, Run, RunConfig, Settled, Step, ToolBatch, Unsettled};
+pub use run::{
+    Checkpoint, DEFAULT_MAX_TURNS, Run, RunConfig, Settled, Step, TASK_MAX_TURNS, ToolBatch,
+    Unsettled,
+};
 pub use store::{FileRunStore, RunStore, Stored, TurnState};
 pub use tool::{OpenCall, ToolDef};

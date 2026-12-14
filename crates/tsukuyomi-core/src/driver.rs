@@ -29,6 +29,25 @@
 //! the checkpoint is cleared and the turn is ended without its partial
 //! messages, because a cancelled turn is not resumed by whoever speaks next.
 //!
+//! A call repeated *identically* is not re-run. Within one drive the driver counts the
+//! calls it executes by (tool, arguments); the third identical call is answered with a
+//! warning the model can read — it has already called that tool with those exact
+//! arguments, the result will not change, try something different or answer — instead
+//! of executing again, and the drive goes on. Distinct arguments are never counted
+//! together, malformed calls are skipped before they count, and a call only its caller
+//! answers never reaches the host, so none of those count either. The blindness is
+//! deliberate: a tool whose legitimate repeat should see a changed world (polling a
+//! `bash curl` until an answer flips) is blocked at its third identical call all the
+//! same, because the driver cannot tell polling from looping — the warning says so to
+//! the model, which can vary its call (a cache-busting argument, a pause inside one
+//! call) or stop. Counting is per drive: a run resumed after a restart counts its new
+//! calls again, and the step budget behind the breaker still bounds the whole run.
+//!
+//! Spending the model-call budget ([`Error::StepLimit`]) ends a drive like a cancel
+//! does: the checkpoint is cleared and the partial turn abandoned rather than left to
+//! be resumed into the same refusal, and the typed error is returned for the caller to
+//! surface or settle by its own lights.
+//!
 //! A run that stops anywhere else resumes from the last saved boundary. rig re-issues the
 //! model call (safe: it costs tokens), never a tool that already ran (not safe: it is a
 //! side effect) — and because the save is per call, that holds inside a batch too: a
@@ -42,7 +61,7 @@
 //! carries the history it started with, so a resumed run is not compacted, and the next turn
 //! picks it up instead.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use rig_agent::run::{ModelTurnOutcome, response::PromptResponse};
 use rig_core::completion::{AssistantContent, CompletionRequest, Message, Usage};
@@ -427,7 +446,18 @@ impl<'a> Driver<'a> {
         // The transcript, whole: what the store keeps and what this turn is appended to.
         let history = stored.messages;
         let (resumed, mut run, compaction, summary, summary_error) = match stored.run {
-            Some(checkpoint) => (true, checkpoint.into_unsettled(), None, None, None),
+            Some(checkpoint) => {
+                // The resuming process's tier, re-applied like every other
+                // setting on resume: the budget baked into the checkpoint was
+                // the starter's choice, and either process may be the one
+                // that changed the tier since.
+                let run = checkpoint.into_unsettled();
+                let run = match config.max_turns {
+                    Some(max_turns) => run.max_turns(max_turns),
+                    None => run,
+                };
+                (true, run, None, None, None)
+            }
             None => {
                 // What the model reads: the same conversation, shaped to fit the window —
                 // a summary in force first, then soft trimming of what it kept. The
@@ -470,6 +500,10 @@ impl<'a> Driver<'a> {
                     (None, None)
                 };
                 let settled = Run::start(prompt).with_history(projected);
+                let settled = match config.max_turns {
+                    Some(max_turns) => settled.max_turns(max_turns),
+                    None => settled,
+                };
                 let checkpoint = settled.checkpoint();
                 // The boundary before the first model call: a run exists, nothing has been
                 // asked, and nothing has been done.
@@ -488,6 +522,10 @@ impl<'a> Driver<'a> {
 
         let mut model_calls = 0;
         let mut tool_batches = 0;
+        // Calls this drive has attempted, by (tool, canonical arguments):
+        // the loop breaker's memory (see the module docs). Fresh per drive —
+        // a resumed run counts only what this process executes.
+        let mut attempted: HashMap<(String, String), usize> = HashMap::new();
         loop {
             if self.cancel.is_some_and(|check| check()) {
                 let error = run.cancel("cancelled by the client");
@@ -496,7 +534,32 @@ impl<'a> Driver<'a> {
                     .await?;
                 return Err(error);
             }
-            match run.step(config)? {
+            let step = match run.step(config) {
+                Ok(step) => step,
+                Err(error @ Error::StepLimit { .. }) => {
+                    // Budget spent: settle, don't dangle. No batch is open
+                    // here — rig refuses the *next model call*, after the
+                    // last batch settled and saved — so what is abandoned is
+                    // the partial turn, exactly as a cancel abandons it: the
+                    // checkpoint is cleared and the transcript stands as it
+                    // was before the turn, never resumed into the same
+                    // refusal. (Left open at the spent budget — as happened
+                    // live on 2026-12-14 — the checkpoint's own budget
+                    // refuses every later turn in this conversation forever
+                    // until someone marks the run done by hand; the budget
+                    // is baked into the checkpoint, so no resumed run can
+                    // ever proceed. This is the one terminal error that
+                    // must settle finished rather than stay resumable.)
+                    // The typed error still reaches the caller, whose
+                    // problem it now is to say so.
+                    self.store
+                        .save(conversation, TurnState::finished(&history))
+                        .await?;
+                    return Err(error);
+                }
+                Err(error) => return Err(error),
+            };
+            match step {
                 Step::Model { turn: _, request } => {
                     model_calls += 1;
                     let reply = match self.events {
@@ -573,27 +636,64 @@ impl<'a> Driver<'a> {
                                 }
                             }
                         } else {
-                            // A tool that fails is a fact the model should see, not a dead
-                            // run: the failure becomes the call's result.
-                            let result = self.host.execute(&call.name, &call.arguments).await;
-                            // What arrived while the tools ran rides on the last result.
-                            let arrived = if position + 1 == total {
-                                self.steer.map(|steer| steer())
+                            // The loop breaker: the third identical call in
+                            // this drive is answered, not executed. Counting
+                            // attempts (executed or blocked) makes the warning
+                            // tell the truth on every repeat: N is how many
+                            // times the model already made this exact call.
+                            // Blind by design — a legitimate repeat that
+                            // should re-execute because the world changed
+                            // (polling `bash curl`) is blocked here too; the
+                            // warning is the model's way out, and varying the
+                            // call is always available to it.
+                            let key = tool_call_key(&call.name, &call.arguments);
+                            let prior = attempted.get(&key).copied().unwrap_or(0);
+                            attempted.insert(key, prior + 1);
+                            if prior >= 2 {
+                                let warning = loop_warning(&call.name, prior);
+                                // What arrived while the tools ran rides on
+                                // the last result, blocked or not.
+                                let arrived = if position + 1 == total {
+                                    self.steer.map(|steer| steer()).flatten()
+                                } else {
+                                    None
+                                };
+                                match arrived {
+                                    None => batch.answer_text(call.index, warning)?,
+                                    Some(arrived) => batch.answer_text(
+                                        call.index,
+                                        format!(
+                                            "{warning}\n\n[arrived while you worked]\n{arrived}"
+                                        ),
+                                    )?,
+                                }
                             } else {
-                                None
-                            };
-                            let arrived = arrived.flatten();
-                            match (result, arrived) {
-                                (Ok(result), None) => batch.answer(call.index, result)?,
-                                (Err(error), None) => batch.fail(call.index, error.to_string())?,
-                                (Ok(result), Some(arrived)) => batch.answer_text(
-                                    call.index,
-                                    format!("{result}\n\n[arrived while you worked]\n{arrived}"),
-                                )?,
-                                (Err(error), Some(arrived)) => batch.fail(
-                                    call.index,
-                                    format!("{error}\n\n[arrived while you worked]\n{arrived}"),
-                                )?,
+                                // A tool that fails is a fact the model should see, not a dead
+                                // run: the failure becomes the call's result.
+                                let result = self.host.execute(&call.name, &call.arguments).await;
+                                // What arrived while the tools ran rides on the last result.
+                                let arrived = if position + 1 == total {
+                                    self.steer.map(|steer| steer())
+                                } else {
+                                    None
+                                };
+                                let arrived = arrived.flatten();
+                                match (result, arrived) {
+                                    (Ok(result), None) => batch.answer(call.index, result)?,
+                                    (Err(error), None) => {
+                                        batch.fail(call.index, error.to_string())?
+                                    }
+                                    (Ok(result), Some(arrived)) => batch.answer_text(
+                                        call.index,
+                                        format!(
+                                            "{result}\n\n[arrived while you worked]\n{arrived}"
+                                        ),
+                                    )?,
+                                    (Err(error), Some(arrived)) => batch.fail(
+                                        call.index,
+                                        format!("{error}\n\n[arrived while you worked]\n{arrived}"),
+                                    )?,
+                                }
                             }
                         }
                         // Answer in rig, then save — after this call, before the next.
@@ -690,4 +790,41 @@ impl<'a> Driver<'a> {
             }
         }
     }
+}
+
+/// The loop breaker's identity for one call: the tool's name and its arguments
+/// canonicalized, so the same call written with its object keys in another
+/// order is still the same call. Array order is the model's meaning, kept.
+fn tool_call_key(name: &str, arguments: &serde_json::Value) -> (String, String) {
+    (name.to_string(), normalized(arguments).to_string())
+}
+
+/// `value` with every object's keys in sorted order, recursively.
+fn normalized(value: &serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            serde_json::Value::Object(
+                keys.into_iter()
+                    .map(|key| (key.clone(), normalized(&map[key])))
+                    .collect(),
+            )
+        }
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.iter().map(normalized).collect())
+        }
+        other => other.clone(),
+    }
+}
+
+/// What a blocked call is answered with (`prior` identical calls came before it
+/// in this drive). Text the model reads as the call's result, indistinguishable
+/// in shape from a tool returning it — only the words are the driver's.
+fn loop_warning(name: &str, prior: usize) -> String {
+    format!(
+        "Loop detected: you have already called `{name}` with exactly these arguments \
+         {prior} times in this turn, and it will not be run again — repeating it will \
+         not change the result. Try something different, change the arguments, or answer."
+    )
 }
