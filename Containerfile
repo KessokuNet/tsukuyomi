@@ -91,9 +91,14 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 # bind a host directory there instead (`scripts/build-image.sh` does), so the cache survives
 # and does not count against the container.
 ARG SCCACHE_DIR=/sccache
+# NO_DAEMON: the server must not outlive this build. Buildah's chroot isolation shares the
+# host pid/net namespaces, so a daemonized sccache escapes into a mount namespace that is
+# deleted at teardown; the next build's clients then reach that zombie server (loopback
+# 4226) and it fails to spawn `cc` in its dead namespace (ENOENT, exit 254 in cc crates).
 ENV RUSTC_WRAPPER=sccache \
     SCCACHE_DIR=${SCCACHE_DIR} \
     SCCACHE_CACHE_SIZE=6G \
+    SCCACHE_NO_DAEMON=1 \
     SCCACHE_IDLE_TIMEOUT=0
 
 WORKDIR /src
