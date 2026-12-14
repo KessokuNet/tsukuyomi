@@ -3,8 +3,9 @@
 //! One process, one hub, one task per conversation. The pieces the turn needs are shared and
 //! stateless ([`Agent`]); every platform reaches them through a [`Wire`] of its own — an A2A
 //! session onto the same hub, named after the platform. The terminal is always plugged in;
-//! the HTTP endpoint other agents call is when `[a2a]` says where it listens, and Discord when
-//! `[discord]` names its token.
+//! the HTTP endpoint other agents call is when `[a2a]` says where it listens, Discord when
+//! `[discord]` names its token, and the webhook wake endpoint when `[webhook]` says where
+//! it listens.
 //!
 //! The turn's tools are the host's plus the channel actions — `send`, `react` and `call`
 //! ([`Actions`]) — so the agent speaks where it judges it should, and uses each platform's own
@@ -53,6 +54,7 @@ use crate::platforms::a2a::A2a;
 use crate::platforms::delta::{DeltaPlatform, DeltaThread, SOURCE as DELTA_SOURCE};
 use crate::platforms::discord::Discord;
 use crate::platforms::terminal::Terminal;
+use crate::platforms::webhook::Webhook;
 use crate::platforms::{Actions, Platform};
 use crate::provider::Provider;
 use crate::recall::Recall;
@@ -149,12 +151,17 @@ async fn run_bot(
     // agent that runs a turn in one, and the `read_context` tool that reads
     // another one. One store, so a read sees exactly what a turn saved.
     let run_store: Arc<dyn RunStore> = Arc::new(runs.clone());
+    // The timetable, built before the platforms so the webhook endpoint gets
+    // the same `Schedule` the clock and routines use below: it only inserts
+    // wakes, and the clock is what runs them.
+    let schedule = tsukuyomi_store::Schedule::new(store.as_ref().clone());
     let platforms = platforms(
         config,
         Arc::clone(&store),
         traces.clone(),
         forms.clone(),
         trace_watchers.clone(),
+        schedule.clone(),
     )
     .await?;
     // The bot always has its database, so it always has its memory: the prompt says so, and
@@ -179,7 +186,6 @@ async fn run_bot(
         tools(config).await?,
         sending.clone(),
     ));
-    let schedule = tsukuyomi_store::Schedule::new(store.as_ref().clone());
     let written = Arc::new(tokio::sync::Notify::new());
     let embedder = embedder(config)?;
     // The bucket store the artifact tools keep files on, over the same typed
@@ -528,6 +534,7 @@ async fn platforms(
     traces: tsukuyomi_store::Traces,
     forms: tsukuyomi_store::Forms,
     trace_watchers: Arc<crate::tracing::TraceWatchers>,
+    schedule: tsukuyomi_store::Schedule,
 ) -> Result<Vec<Arc<dyn Platform>>> {
     let user = std::env::var("USER").unwrap_or_else(|_| "you".to_string());
     let mut platforms: Vec<Arc<dyn Platform>> = vec![Arc::new(Terminal::new(user))];
@@ -542,6 +549,13 @@ async fn platforms(
                 .await?
                 .with_traces(source)
                 .with_trace_watchers(trace_watchers),
+        ));
+    }
+    if let Some(listener) = config.webhook()? {
+        platforms.push(Arc::new(
+            Webhook::bind(listener)
+                .await?
+                .with_wake_sink(Arc::new(schedule)),
         ));
     }
     if let Some(token) = config.discord()? {
@@ -785,6 +799,21 @@ impl crate::platforms::FormSource for StoredForms {
             .get(name)
             .await
             .map(|form| form.map(|form| form.modal))
+            .map_err(|error| -> crate::platforms::Error { error.to_string().into() })
+    }
+}
+
+/// The webhook endpoint's wake sink over the store's timetable: the glue
+/// between the platform seam (`platforms::webhook::WakeSink`) and the same
+/// `Schedule` the clock runs pending wakes from, keeping the platform
+/// itself store-free. The reason is fixed `webhook`; a store refusal is
+/// the sink not answering, said as such.
+#[async_trait]
+impl crate::platforms::webhook::WakeSink for tsukuyomi_store::Schedule {
+    async fn wake(&self, place: &str, text: &str) -> Result<String, crate::platforms::Error> {
+        // The inherent `Schedule::wake` — this trait method is only the seam.
+        tsukuyomi_store::Schedule::wake(self, place, text, "webhook", None)
+            .await
             .map_err(|error| -> crate::platforms::Error { error.to_string().into() })
     }
 }

@@ -440,6 +440,17 @@ is never stored and is no child; `GetTask` on its id says not found, and `messag
 unchanged. Unsolicited speech later is an `Outbound` into a known
 conversation/place, not a continuation of an old A2A request or an A2A push notification.
 
+The inbound webhook wake is that `Outbound`'s doorbell, not a wire exchange:
+`POST /wake` (`platforms/webhook.rs`, behind `[webhook]`'s bearer token) with
+`{place, text}` inserts a pending `wake` row (reason `webhook`) for the conversation
+at `place` — a full conversation key, so a task's `<parent>/<ULID>` conversation is
+addressable — and answers `202` with the wake id. No turn runs in the request and no
+answer comes back in it: the clock polls pending wakes every second, runs the turn
+there like a routine wake, and the owning platform posts the answer at the place.
+Known v1 limitation: that post uses the raw place, so a task-conversation place's
+answer is dropped with a warning (Discord rejects the ULID suffix) until a
+parent-place normalizer lands for wake answers.
+
 ### `/v1`: the model's stream, not a transcript approximation
 
 The OpenAI-compatible surface is a requirement from 2026-12-10. Chat Completions and
@@ -628,6 +639,7 @@ today are not yet a complete bot-definition format:
 | model profile | `[profiles.<name>]` with `provider` and `model`, chosen by `[agent].profile`; a profile whose provider is missing is refused with both names |
 | bot folder | `[agent].folder`, relative to the config file: `AGENTS.md` (the persona) and `skills/`, both read again for every turn, `forms/` (the Discord modals a `form:<name>` button opens), and an optional `prompt.md.tera` replacing the built-in template; `[agent].name` is the prompt's first line. `[agent].admins` names people (a person address, or a platform's bare user id) who may use components meant for someone else. A folder that is not there, or a template that does not render, is refused at start. Nothing is searched for upward from the working directory |
 | A2A wire | `[a2a]` with `listen` (or `TSUKUYOMI_A2A_LISTEN`), optional `url` for the card, and a bearer token named by `env` or `file`; absent `listen`, no HTTP wire; a non-loopback address with no token is refused. A wire's contexts live under its namespace (`a2a:`, `terminal:`) |
+| webhook wake | `[webhook]` with `listen` (or `TSUKUYOMI_WEBHOOK_LISTEN`) and a bearer token named by `env` or `file`; absent `listen`, no endpoint; a non-loopback address with no token is refused (the `[a2a]` rule). `POST /wake` inserts a `webhook`-reason wake for the named place and answers `202` with its id |
 | provider token | where the token is, never the token: `env = "VAR"` for a variable, `file = "/path"` for a file another program keeps it in — one of the two, never both, and a provider that reaches an endpoint and names neither is refused rather than guessed at |
 | database auth | `SURREALDB_AUTH` or `SURREAL_AUTH`, and never the config file: the file is committed; the HTTP path accepts Basic/Bearer forms, the typed root-sign-in path does not yet accept Bearer tokens |
 | toolserver settings | `--config`, or `$XDG_CONFIG_HOME/tsukuyomi/toolserver.toml` (falling back under `~/.config`), with host name, socket and host-local MCP definitions |
@@ -661,9 +673,10 @@ Missing foundations above are still required work; “not implemented” is not 
 
 Approvals and `input-required` wait because a real version needs structured questions,
 owner-only answers, grants and a person-input surface. Advertising the state without that
-machinery would lie. A2A push notifications, webhooks, relays, Mesh/SLIM, contacts and
+machinery would lie. A2A push notifications, relays, Mesh/SLIM, contacts and
 outbound calls to other agents wait too: speaking into a known chat conversation already
-covers unsolicited replies. gRPC/protobuf, advanced task listing and artifact chunk
+covers unsolicited replies, and the inbound webhook wake (`POST /wake`, above) is that
+doorbell — not an A2A push notification. gRPC/protobuf, advanced task listing and artifact chunk
 coalescing are not necessary to prove the child-backed task mapping.
 
 Pairing/sign-in, per-listener policies, tenants, scoped row permissions, per-caller

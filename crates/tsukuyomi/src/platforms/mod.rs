@@ -30,6 +30,8 @@
 //!   the `a2a` tool that hands the model that reach.
 //! * [`openai`] — OpenAI's `/v1` on that same endpoint: models, Chat Completions and Responses,
 //!   streamed as the model writes.
+//! * [`webhook`] — an authenticated `POST /wake` that inserts a wake for a named
+//!   place; the clock runs it and the owning platform posts the answer there.
 //!
 //! # The platform's own API
 //!
@@ -51,6 +53,7 @@ pub mod discord;
 pub mod openai;
 pub mod trace;
 pub mod terminal;
+pub mod webhook;
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::Arc;
