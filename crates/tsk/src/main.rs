@@ -3,6 +3,8 @@
 //! ```text
 //! tsk check                 print the bot's agent card, and stop
 //! tsk ask [--context ID] TEXT…   send one message over A2A, print the answer
+//! tsk steer TASK TEXT…      send a message to a running task: it reads it at
+//!                            its next step boundary and keeps working
 //! tsk trace [--tui|--raw]  follow the bot's /trace stream as one scroll:
 //!                            the latest episodes replay, then live tails
 //!                            (ratatui transcript on a TTY; `--raw` payloads)
@@ -102,6 +104,20 @@ enum Command {
         text: Vec<String>,
     },
 
+    /// Steer a running task with a message: the task reads it at its next
+    /// step boundary and keeps working on the same conversation and work,
+    /// instead of stopping it and starting fresh.
+    ///
+    /// The text is every word after the task id, joined with spaces.
+    Steer {
+        /// The running task's id, as the bot named it.
+        task: String,
+
+        /// What to say to the task, in as many words as the shell hands over.
+        #[arg(required = true, trailing_var_arg = true)]
+        text: Vec<String>,
+    },
+
     /// Follow the bot's trace stream as one continuous transcript,
     /// like a tail: the latest episodes replay first (20 by default),
     /// then live ones stream in as they happen.
@@ -164,6 +180,7 @@ async fn main() -> Result<()> {
     match arguments.command {
         Command::Check { json } => check(&client, json).await,
         Command::Ask { context, text } => ask(&client, context.as_deref(), &text.join(" ")).await,
+        Command::Steer { task, text } => steer(&client, &task, &text.join(" ")).await,
         Command::Trace {
             raw,
             tui,
@@ -304,6 +321,34 @@ async fn ask(client: &Client, context: Option<&str>, text: &str) -> Result<()> {
         }
     }
     println!("{}", answer.text);
+    Ok(())
+}
+
+/// Send `text` to the running task `task` and say it was steered: the task
+/// reads it at its next step boundary and keeps working, so there is no
+/// answer to print — only the task, still working, that the bot answered with.
+async fn steer(client: &Client, task: &str, text: &str) -> Result<()> {
+    let answer = client
+        .steer(task, text)
+        .await
+        .map_err(|error| eyre!(error))?;
+    if answer.failed() {
+        let state = answer.state.as_deref().unwrap_or("unknown");
+        let reason = if answer.text.trim().is_empty() {
+            format!("task {task} could not be steered (state `{state}` with no reason given)")
+        } else {
+            format!(
+                "task {task} could not be steered (state `{state}`): {}",
+                answer.text
+            )
+        };
+        bail!("{reason}");
+    }
+    println!(
+        "task {} steered ({}): it reads the message at its next step boundary and keeps working",
+        answer.task_id.as_deref().unwrap_or(task),
+        answer.state.as_deref().unwrap_or("working")
+    );
     Ok(())
 }
 

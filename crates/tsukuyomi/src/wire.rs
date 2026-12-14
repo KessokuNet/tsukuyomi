@@ -24,14 +24,15 @@
 //!
 //! # A message is not a task
 //!
-//! `docs/a2a-native.md` decided it and this is where it holds: a `message/send` is one turn
-//! and is answered with a `Message`, never a `Task`. That is why this is a [`RequestHandler`]
-//! of its own and not the SDK's `DefaultRequestHandler`, which writes a `submitted` task for
-//! every send before its executor runs — a task row per chat message that never leaves
-//! `submitted`, the exact shape the design rejects. Tasks are spawned
-//! subagent sessions ([`crate::tasks`]): a wire with tasks serves
-//! `tasks/get`, `tasks/cancel` and push configs over the same rows; a wire
-//! without answers not-found, as before.
+//! `docs/a2a-native.md` decided it and this is where it holds: a `message/send` without a
+//! `taskId` is one turn and is answered with a `Message`, never a `Task`. That is why this is a
+//! [`RequestHandler`] of its own and not the SDK's `DefaultRequestHandler`, which writes a
+//! `submitted` task for every send before its executor runs — a task row per chat message that
+//! never leaves `submitted`, the exact shape the design rejects. Tasks are spawned
+//! subagent sessions ([`crate::tasks`]): a wire with tasks serves `tasks/get`, `tasks/cancel`
+//! and push configs over the same rows, and a `message/send` carrying a `taskId` steers that
+//! running task instead of running a turn — answered with the task itself, refused when it has
+//! ended. A wire without tasks answers not-found, as before.
 //!
 //! The reply is the turn's [`Answer`]. A batch is one turn, so two sends that waited
 //! together resolve with the same `Message` and the same `messageId` — a messenger that
@@ -44,8 +45,9 @@
 //! tool-argument fragments — and A2A lets a stream carry more than one event only as a task
 //! and its updates: a `Message` answer is exactly one `Message`, and then the stream closes.
 //! So a streamed turn is framed as a task that exists for that stream alone ([`framed`]):
-//! never stored, never a child, gone when the stream ends. A `message/send` is untouched by
-//! this and still answers with the `Message`.
+//! never stored, never a child, gone when the stream ends. A plain `message/send` is
+//! untouched by this and still answers with the `Message`; a streamed send carrying a
+//! `taskId` is refused (steering is send-only, see [`Wire::stream`]).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -92,8 +94,8 @@ pub struct Wire {
     /// one is wired in (see [`Wire::with_bus`]). `None` asks the hub
     /// directly — the open wires, and every test without a bus.
     bus: Option<Arc<crate::ingress::Bus>>,
-    /// The task runner behind the task methods, when this wire has one:
-    /// a wire without tasks answers not-found, as before.
+    /// The task runner behind the task methods and send-steering, when
+    /// this wire has one: a wire without tasks answers not-found, as before.
     tasks: Option<Arc<crate::tasks::TaskTools>>,
 }
 
@@ -162,8 +164,10 @@ impl Wire {
         self
     }
 
-    /// Serve tasks on this wire: `tasks/get`, `tasks/cancel` and the push
-    /// config methods read and stop the same rows the `task` tool drives.
+    /// Serve tasks on this wire: `tasks/get`, `tasks/cancel`, a
+    /// `message/send` carrying a `taskId` (steering, see [`Wire::answer`])
+    /// and the push config methods read, steer and stop the same rows the
+    /// `task` tool drives.
     pub fn with_tasks(mut self, tasks: Arc<crate::tasks::TaskTools>) -> Self {
         self.tasks = Some(tasks);
         self
@@ -257,17 +261,17 @@ impl Wire {
     /// A send's SDK message as the canonical internal message, checked: what
     /// `message/send` and `message/stream` both start from. The conversion is
     /// field-by-field (`role`, `parts`, ids, extension metadata); everything
-    /// else about the SDK message is dropped, as before.
-    fn canonical(&self, message: Message) -> Result<(String, Canonical), A2AError> {
+    /// else about the SDK message is dropped, as before. A `taskId` is
+    /// carried through, beside the wire context: which door it opens
+    /// (steering, in [`Wire::answer`]; refused, in [`Wire::stream`]) is the
+    /// caller's to decide, not the conversion's.
+    fn canonical(&self, message: Message) -> Result<(String, Canonical, Option<String>), A2AError> {
         if message.role != Role::User {
             return Err(A2AError::invalid_params(
                 "a message sent to the agent has role ROLE_USER",
             ));
         }
-        if let Some(task) = message.task_id.as_deref() {
-            // Tasks are spawned sessions ([`crate::tasks`]); no message continues one.
-            return Err(A2AError::task_not_found(task));
-        }
+        let task_id = message.task_id.clone();
         if message.message_id.trim().is_empty() {
             return Err(A2AError::invalid_params(
                 "a message has a messageId: it is the dedupe key",
@@ -286,7 +290,7 @@ impl Wire {
             // to it, and two wires' ids never collide.
             message_id: Some(format!("{}:{}", self.namespace, message.message_id)),
             context_id: Some(self.context(&wire_context)?),
-            task_id: None,
+            task_id: task_id.clone(),
             reference_task_ids: message.reference_task_ids.clone().unwrap_or_default(),
             metadata: Default::default(),
             extensions: message.extensions.clone().unwrap_or_default(),
@@ -310,7 +314,7 @@ impl Wire {
                 canonical = canonical.overheard();
             }
         }
-        Ok((wire_context, canonical))
+        Ok((wire_context, canonical, task_id))
     }
 
     /// One `message/stream`: the same turn, watched, framed the way A2A lets a stream carry
@@ -321,18 +325,62 @@ impl Wire {
     ) -> Result<BoxStream<'static, Result<StreamResponse, A2AError>>, A2AError> {
         output_modes(&request)?;
         let asked = request.message.clone();
-        let (wire_context, canonical) = self.canonical(request.message)?;
+        let (wire_context, canonical, task_id) = self.canonical(request.message)?;
+        if let Some(task) = &task_id {
+            // Steering is `message/send`-only: a stream cannot hand a
+            // message to a task already working and then watch it answer
+            // in the same breath. Follow the task instead.
+            return Err(A2AError::unsupported_operation(format!(
+                "steering task {task} is message/send only; follow it with tasks/get or tasks/subscribe, or the parent's task wait, for its end"
+            )));
+        }
         let watch = self.watch(&wire_context, canonical).await?;
         Ok(framed(watch, wire_context, asked))
     }
 
-    /// One `message/send`: the message becomes an arrival in its context, and the turn that
-    /// consumes it is the answer.
-    async fn answer(&self, request: SendMessageRequest) -> Result<Message, A2AError> {
+    /// One `message/send`: without a `taskId`, the message becomes an arrival in its
+    /// context and the turn that consumes it is the answer, a `Message`. With one, it
+    /// steers that running task — the task's own conversation is the destination, so a
+    /// `contextId` on the same message names nothing and reroutes nothing — and the
+    /// answer is the task itself, re-read after the steer lands.
+    async fn answer(&self, request: SendMessageRequest) -> Result<SendMessageResponse, A2AError> {
         output_modes(&request)?;
-        let (wire_context, canonical) = self.canonical(request.message)?;
+        let (wire_context, canonical, task_id) = self.canonical(request.message)?;
+        if let Some(id) = &task_id {
+            let Some(tasks) = &self.tasks else {
+                return Err(A2AError::task_not_found(id));
+            };
+            let row = tasks
+                .task_row(id)
+                .await
+                .map_err(|error| A2AError::internal(error.to_string()))?
+                .ok_or_else(|| A2AError::task_not_found(id))?;
+            if task_state(&row.state).is_terminal() {
+                // As `subscribe_to_task` refuses a terminal task: a message
+                // sent to a finished task gets no continuation, and no
+                // silent one either — steering it would start an orphan
+                // turn in its conversation.
+                return Err(A2AError::unsupported_operation(format!(
+                    "task {id} has ended ({}): a message cannot continue it; start a new task",
+                    row.state
+                )));
+            }
+            tasks
+                .steer(id, canonical)
+                .await
+                .map_err(|error| A2AError::unsupported_operation(error.to_string()))?;
+            let row = tasks
+                .task_row(id)
+                .await
+                .map_err(|error| A2AError::internal(error.to_string()))?
+                .ok_or_else(|| A2AError::task_not_found(id))?;
+            let bucket = tasks.bucket_artifacts(&row).await;
+            return Ok(SendMessageResponse::Task(render_task(
+                &row, None, true, bucket,
+            )));
+        }
         let answer = self.run_turn(&wire_context, canonical).await?;
-        Ok(reply(&answer, wire_context))
+        Ok(SendMessageResponse::Message(reply(&answer, wire_context)))
     }
 
     /// Hand a canonical message built in-process (a chat platform's) to the
@@ -376,6 +424,9 @@ impl Wire {
             ));
         }
         if let Some(task) = &message.task_id {
+            // In-process chat deliveries never continue a task: steering
+            // is the wire's `message/send` door (`answer`, above), and a
+            // chat platform handing over here carries no task to steer.
             return Err(A2AError::task_not_found(task));
         }
         if message.text().trim().is_empty() {
@@ -953,7 +1004,7 @@ impl RequestHandler for Wire {
         _params: &ServiceParams,
         request: SendMessageRequest,
     ) -> Result<SendMessageResponse, A2AError> {
-        self.answer(request).await.map(SendMessageResponse::Message)
+        self.answer(request).await
     }
 
     /// The same turn, watched: its fragments as the model produces them, then its answer,

@@ -300,8 +300,10 @@ pub struct Message {
     /// handed the context beside the message; this is the message's own copy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_id: Option<ContextId>,
-    /// The task it belongs to, when it continues one. No message may continue
-    /// a spawned task today (the wire refuses one carrying a task id).
+    /// The task it belongs to, when it continues one. For a spawned task
+    /// this is a steer (`TaskTools::steer`): the running turn reads it at
+    /// its next step boundary, or the runner awaits it as a continuation
+    /// turn; an ended task is refused one, never silently continued.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,
     /// Tasks whose earlier work this message builds on.

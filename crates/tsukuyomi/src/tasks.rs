@@ -29,12 +29,13 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use surrealdb::types::RecordIdKey;
+use tokio::sync::oneshot;
 use tracing::Instrument;
 use tsukuyomi_core::{Error, Result, ToolDef, ToolHost};
 use tsukuyomi_store::schedule::Schedule;
 use tsukuyomi_store::tasks::{Push, Task, Tasks as Store};
 
-use crate::channels::{ContextId, Inbox, Message};
+use crate::channels::{ContextId, Inbox, Message, Part, Reply};
 
 /// How long a `wait` may block one tool call. Omitted `seconds` caps at
 /// [`WAIT_DEFAULT`]: tasks are async by default — a task's end wakes the
@@ -71,6 +72,16 @@ pub struct TaskTools {
     /// stopping it settles its row — its run, resumed by no one, ends
     /// stopped rather than working forever.
     running: Arc<Mutex<HashMap<String, tokio::task::AbortHandle>>>,
+    /// Steers handed to the tasks running in this process, by id: the reply
+    /// slots of the messages [`steer`](TaskTools::steer) asked the hub with.
+    /// An entry exists only while the runner loop may still accept steers
+    /// for that task — created in `run`, before the runner spawns, and
+    /// removed when the runner's turns end (the final drain in
+    /// `next_steer_slot` takes this lock, which is what closes the
+    /// end-of-task race) and in `stop_tree`. A slot that resolved was
+    /// taken by a turn that has finished; a pending one is a continuation
+    /// the runner awaits instead of settling.
+    steers: Arc<tokio::sync::Mutex<HashMap<String, Vec<oneshot::Receiver<Reply>>>>>,
 }
 
 /// The root place of a conversation: every trailing `/<ulid>` segment of a
@@ -120,6 +131,7 @@ impl TaskTools {
                 .build()
                 .unwrap_or_else(|_| reqwest::Client::new()),
             running: Arc::new(Mutex::new(HashMap::new())),
+            steers: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         }
     }
 
@@ -166,19 +178,24 @@ impl TaskTools {
              end wakes this conversation. Wait only when you cannot speak \
              again without the result. \
              stop: stops a task and everything it started. \
+             steer: sends a message to a running task (message: what to say); it \
+             reads it at its next step boundary and keeps working on the same \
+             conversation and work, instead of stopping it and starting fresh — \
+             only a running task can be steered. \
              A task's end wakes its parent conversation with one line naming it. \
              All tasks share the cap. A task is model work with a brief; a long \
              shell command (a build, a test suite) is `background`, not a task.",
             json!({
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["start", "list", "result", "wait", "stop"] },
+                    "action": { "type": "string", "enum": ["start", "list", "result", "wait", "stop", "steer"] },
                     "title": { "type": "string" },
                     "brief": { "type": "string" },
                     "place": { "type": "string" },
                     "profile": { "type": "string" },
                     "model": { "type": "string" },
                     "task": { "type": "string" },
+                    "message": { "type": "string" },
                     "tasks": { "type": "array", "items": { "type": "string" } },
                     "any": { "type": "boolean" },
                     "seconds": { "type": "number" }
@@ -237,7 +254,8 @@ impl TaskTools {
             task_span.record("task.profile", profile.as_str());
         }
         tracing::event!(name: "task.started", target: crate::tracing::TRACE_TARGET, parent: &task_span, tracing::Level::DEBUG, task.id = task.id.as_str(), error = "");
-        self.run(task.id.clone(), context, brief.to_string(), task_span);
+        self.run(task.id.clone(), context, brief.to_string(), task_span)
+            .await;
         Ok(task)
     }
 
@@ -267,7 +285,14 @@ impl TaskTools {
     /// Run one started task to its end: ask the hub in its own context,
     /// settle its row, push its transitions, and wake its parent when
     /// nobody was waiting.
-    fn run(&self, id: String, context: String, brief: String, span: tracing::Span) {
+    ///
+    /// Async only for the steers entry: it is created here, before the
+    /// runner spawns (the entry lives under a tokio mutex, whose lock is
+    /// an await), so a runner that finishes at once removes it at its end
+    /// instead of leaving an entry created for a settled task behind —
+    /// and a steer sent the moment `start` returns already finds it.
+    async fn run(&self, id: String, context: String, brief: String, span: tracing::Span) {
+        self.steers.lock().await.insert(id.clone(), Vec::new());
         let me = self.clone_shallow();
         let key = id.clone();
         let record = span.clone();
@@ -287,19 +312,47 @@ impl TaskTools {
             self.push(&id).await;
             let from = format!("restart: the task {id} was started with this brief");
             let arrival = Message::say(format!("[brief from {from}]\n{brief}"));
-            let slot = inbox
+            let mut slot = inbox
                 .ask(ContextId::from(context.clone()), arrival)
                 .await
                 .map_err(|error| Error::Tool(error.to_string()))?;
-            let reply = slot
-                .await
-                .map_err(|_| Error::Tool("the task's turn ended without answering".into()))?;
-            match reply {
-                Ok(answer) => Ok(answer.text.clone()),
-                Err(reason) => Err(Error::Tool(reason.to_string())),
+            // One turn, then any steer its turn did not take as a
+            // continuation: a steer the running turn read mid-way resolves
+            // its slot with that turn's answer and is dropped by the drain;
+            // a pending one is awaited as the next turn instead of settling
+            // over it. `last` is the last real answer, kept so a
+            // continuation that disconnects settles with it rather than
+            // failing a task that had already answered.
+            let mut last: Option<String> = None;
+            loop {
+                let text = match slot.await {
+                    Err(_) => match last {
+                        Some(text) => break Ok(text),
+                        None => {
+                            break Err(Error::Tool(
+                                "the task's turn ended without answering".into(),
+                            ));
+                        }
+                    },
+                    Ok(Err(reason)) => break Err(Error::Tool(reason.to_string())),
+                    Ok(Ok(answer)) => answer.text.clone(),
+                };
+                match self.next_steer_slot(&id).await {
+                    Some(next) => {
+                        last = Some(text);
+                        slot = next;
+                    }
+                    None => break Ok(text),
+                }
             }
         }
         .await;
+        // No steer may register past the last turn: the entry goes before
+        // the row settles, so a steer racing the settle finds no entry and
+        // is refused rather than enqueued into a finished task's
+        // conversation. (A successful drain already removed it; an error
+        // path, which never drains, is closed here.)
+        self.steers.lock().await.remove(&id);
         let settled = match result {
             Ok(text) => self.store.finish_answered(&id, &text).await,
             Err(error) => self.store.finish_failed(&id, &error.to_string()).await,
@@ -324,6 +377,27 @@ impl TaskTools {
             }
         }
         self.running.lock().unwrap().remove(&id);
+    }
+
+    /// The next pending steer's slot, when a finished turn left one: the
+    /// drain the runner takes between turns. The entry is removed under
+    /// the steers lock and reinserted with its remaining pending slots in
+    /// the same lock acquisition, so a steer registering concurrently
+    /// either lands before the partition (and is handled: taken by the
+    /// turn, or pending here) or after it (finding the reinserted entry,
+    /// or no entry at all once the runner is done) — never in a gap
+    /// between the two. No pending steer removes the entry for good:
+    /// that removal is the synchronization that closes the end-of-task
+    /// race with [`steer`](TaskTools::steer).
+    async fn next_steer_slot(&self, id: &str) -> Option<oneshot::Receiver<Reply>> {
+        let mut steers = self.steers.lock().await;
+        let receivers = steers.remove(id)?;
+        let (_resolved, mut pending) = partition_steers(receivers);
+        let next = (!pending.is_empty()).then(|| pending.remove(0));
+        if next.is_some() {
+            steers.insert(id.to_string(), pending);
+        }
+        next
     }
 
     /// One line into the parent conversation when a task ends — the end
@@ -438,6 +512,7 @@ impl TaskTools {
             artifacts: self.artifacts.clone(),
             poster: self.poster.clone(),
             running: Arc::clone(&self.running),
+            steers: Arc::clone(&self.steers),
         }
     }
 
@@ -519,6 +594,63 @@ impl TaskTools {
         self.stop_tree(id).await
     }
 
+    /// Steer a running task: hand `message` to its live turn, framed, and
+    /// answer the task's row at once — a steer never waits for the task's
+    /// answer. The turn reads it at its next step boundary; what the turn
+    /// does not take, the runner awaits as a continuation turn before
+    /// settling (see `run_task`).
+    ///
+    /// The one delivery path, for the `task` tool's steer action and the
+    /// wire's `message/send` carrying a `taskId`. Refused, never silently
+    /// continued, when the task has ended or is not running in this
+    /// process: the row check names an ended task, and the steers entry —
+    /// created in `run`, removed by the runner's final drain and here in
+    /// `stop_tree` — is the live check. Registering the reply slot takes
+    /// the steers lock and holds it across the hub ask that enqueues the
+    /// message: the turn's progress never needs that lock, so a full hub
+    /// queue cannot deadlock on it, and the runner's drain blocks only
+    /// until its own drain. A steer therefore either registers before
+    /// the drain (and is taken or continued) or finds no entry and is
+    /// refused before anything is enqueued — no orphan turn in the
+    /// task's conversation either way.
+    pub async fn steer(&self, id: &str, mut message: Message) -> Result<Task> {
+        let task = self
+            .store
+            .task(id)
+            .await?
+            .ok_or_else(|| Error::Tool(format!("no task `{id}`")))?;
+        if task.outcome.is_some() || matches!(task.state.as_str(), "done" | "failed" | "stopped") {
+            return Err(Error::Tool(format!(
+                "task {id} has ended ({}): a steered message cannot reach it; start a new task",
+                task.state
+            )));
+        }
+        let inbox = self.inbox()?;
+        // Framed like a chat arrival the driver hands a running turn
+        // (`[arrived while you worked]`): the steer marker goes first,
+        // any file or data parts ride after it.
+        message
+            .parts
+            .insert(0, Part::text("[steer while you work]"));
+        if message.message_id.is_none() {
+            message.message_id = Some(crate::id().to_string());
+        }
+        message.task_id = Some(id.to_string());
+        message.context_id = Some(ContextId::from(task.context.clone()));
+        let mut steers = self.steers.lock().await;
+        let entry = steers.get_mut(id).ok_or_else(|| {
+            Error::Tool(format!(
+                "task {id} is not running in this process, so no live turn can be steered; stopping it and starting a new task is the path"
+            ))
+        })?;
+        let slot = inbox
+            .ask(ContextId::from(task.context.clone()), message)
+            .await
+            .map_err(|error| Error::Tool(error.to_string()))?;
+        entry.push(slot);
+        Ok(task)
+    }
+
     async fn stop_tree(&self, id: &str) -> Result<Task> {
         // Guard the walk: a cycle in spawned edges (impossible through
         // `start`, which always forks a fresh context) must not loop.
@@ -537,6 +669,12 @@ impl TaskTools {
         // Deepest first: reverse discovery order puts leaves before roots.
         let mut settled = None;
         for victim in order.iter().rev() {
+            // Close the steers entry before aborting, so no steer can
+            // register after the runner is stopped (a steer already
+            // holding the lock registers first, and its slot drops here
+            // with the entry). The aborted runner never reaches its own
+            // removal, so this is its end-of-run cleanup for stops.
+            self.steers.lock().await.remove(victim);
             if let Some(handle) = self.running.lock().unwrap().remove(victim) {
                 handle.abort();
             }
@@ -676,12 +814,51 @@ impl TaskTools {
         }
     }
 
+    /// `task` with `action` steer.
+    async fn steer_action(&self, arguments: &Value) -> Result<Value> {
+        let id = text(arguments, "task")?;
+        let message = text(arguments, "message")?;
+        if message.trim().is_empty() {
+            return Err(Error::Tool(
+                "steer takes `message`: what to say to the task, non-empty".into(),
+            ));
+        }
+        let task = self.steer(id, Message::say(message)).await?;
+        Ok(Value::String(format!(
+            "task {} steered — it reads this at its next step boundary and keeps working on the same conversation:\n{}",
+            task.id,
+            first_line(message)
+        )))
+    }
+
     /// `task` with `action` stop.
     async fn stop_action(&self, arguments: &Value) -> Result<Value> {
         let id = text(arguments, "task")?;
         let task = self.stop(id).await?;
         Ok(Value::String(format!("{} stopped.", task.id)))
     }
+}
+
+/// Partition a drained task's steer slots into the ones the finished
+/// turn already took and the ones still pending: a resolved slot
+/// (`Ok`) was taken — its answer is the finished turn's answer, which
+/// already includes the steer — and a closed slot (`Err(Closed)`, its
+/// sender dropped) can never be answered, so both drop; an empty slot
+/// is a steer the turn did not take, and stays pending for the runner
+/// to await as a continuation. Returns how many resolved or closed,
+/// and the pending slots in order.
+fn partition_steers(
+    receivers: Vec<oneshot::Receiver<Reply>>,
+) -> (usize, Vec<oneshot::Receiver<Reply>>) {
+    let mut resolved = 0;
+    let mut pending = Vec::new();
+    for mut receiver in receivers {
+        match receiver.try_recv() {
+            Ok(_) | Err(oneshot::error::TryRecvError::Closed) => resolved += 1,
+            Err(oneshot::error::TryRecvError::Empty) => pending.push(receiver),
+        }
+    }
+    (resolved, pending)
 }
 
 fn first_line(text: &str) -> String {
@@ -811,8 +988,9 @@ impl ToolHost for TaskTools {
             Some("result") => self.result_action(arguments).await,
             Some("wait") => self.wait_action(arguments).await,
             Some("stop") => self.stop_action(arguments).await,
+            Some("steer") => self.steer_action(arguments).await,
             Some(other) => Err(Error::Tool(format!(
-                "`task` actions are start, list, result, wait and stop, not `{other}`"
+                "`task` actions are start, list, result, wait, stop and steer, not `{other}`"
             ))),
             None => Err(Error::Tool("`task` takes an `action`".into())),
         }
@@ -922,5 +1100,41 @@ mod tests {
             push_authorization(&legacy).as_deref(),
             Some("Bearer legacy")
         );
+    }
+
+    /// The drain's partition, on real channels. Pins two pieces of the
+    /// end-of-task race: a steer the finishing turn took (its slot
+    /// resolved with that turn's answer) must be dropped, never re-asked
+    /// as a continuation turn — and a pending steer must survive the
+    /// drain untouched, still answerable, or settling would lose it.
+    /// A closed slot (its sender dropped) is dropped with the taken ones.
+    #[tokio::test]
+    async fn a_drained_steer_partition_drops_taken_and_closed_and_keeps_pending() {
+        use crate::channels::Answer;
+
+        let (taken_tx, taken) = oneshot::channel::<Reply>();
+        let (pending_tx, pending) = oneshot::channel::<Reply>();
+        let (closed_tx, closed) = oneshot::channel::<Reply>();
+        taken_tx
+            .send(Ok(Arc::new(Answer::new("m1", "the turn took it"))))
+            .expect("the turn answers its waiter");
+        drop(closed_tx);
+
+        let (resolved, mut surviving) = partition_steers(vec![taken, pending, closed]);
+        assert_eq!(resolved, 2, "taken and closed both drop");
+        assert_eq!(surviving.len(), 1, "only the pending steer survives");
+
+        // The survivor is the pending channel itself, still live: what
+        // the runner awaits as the continuation turn answers it.
+        pending_tx
+            .send(Ok(Arc::new(Answer::new("m2", "still working"))))
+            .expect("the pending slot was not dropped");
+        let answer = surviving
+            .pop()
+            .expect("one pending")
+            .await
+            .expect("the channel is open")
+            .expect("the continuation answered");
+        assert_eq!(answer.text, "still working");
     }
 }

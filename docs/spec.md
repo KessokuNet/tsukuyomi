@@ -263,6 +263,12 @@ starter. If the starter is not running, completion must still reach the bot rath
 lost. Stopping a child stops its descendants too. Scheduling and the exact completion-wake
 policy are not implemented yet; the existing `children` stub is a design, not a worker pool.
 
+A running child can be steered instead of stopped and restarted: a message naming it lands
+in its conversation — read mid-turn at its next step boundary when the turn takes it, or
+awaited by its runner as a continuation turn when it does not — and the child keeps working
+with its conversation and work intact. An ended child is refused a steered message outright;
+none is ever silently continued in its conversation.
+
 A2A cancellation targets the child. The intended run stop lands at a step boundary, after
 the current model call or tool batch; it must not report that an irreversible tool action was
 undone. `Run::cancel` exists, but `Driver::drive` has no cancellation token and
@@ -442,6 +448,7 @@ calls to answer.
 | task status/update | a projection of child lifecycle state |
 | `tasks/get` | read that child, subject to caller visibility |
 | `tasks/cancel` | stop that child and descendants; its run stops at a boundary |
+| `message/send` with `taskId` | steer that running child at its next step boundary, answered with the task itself; refused when the task has ended |
 
 The first task lifecycle is `submitted → working → completed | failed | canceled`.
 The schema spells its states `starting`, `working`, `waiting`, `done`, `failed`, `stopped`;
@@ -452,8 +459,9 @@ The selected transport approach is the official Rust SDK, `a2a-server-lf` from
 `a2aproject/a2a-rs`, with its wire types and JSON-RPC/REST bindings; it is a dependency
 (`a2a-lf` imported as `a2a`, `a2a-server-lf` as `a2a_server`). The request handler is ours
 (`Wire`), not the SDK's `DefaultRequestHandler`: that one writes a `submitted` task for every
-send before its executor runs, which would make each chat message a task. A send is one turn
-in its context, answered with a `Message`; the task methods answer `TASK_NOT_FOUND` until
+send before its executor runs, which would make each chat message a task. A send without a `taskId` is one turn
+in its context, answered with a `Message` — a send naming one steers that task instead and is
+answered with the task itself; the task methods answer `TASK_NOT_FOUND` until
 children exist, and then their view reads children. `rig-a2a`'s in-memory context/Agent wrapper is not a replacement for
 those boundaries. Native A2A must not grow a second authoritative task table beside `child`.
 

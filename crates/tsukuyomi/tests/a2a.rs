@@ -10,7 +10,9 @@
 //! * a resent `messageId` is answered again without a second turn;
 //! * a `SendStreamingMessage` streams the turn as a stream-only task's artifact chunks and
 //!   ends with the same answer, as its `completed` status;
-//! * the task methods say there is no such task, because a message is not one;
+//! * the task methods say there is no such task, because a message is not one — and a send or
+//!   stream naming a `taskId` on a wire with no tasks wired is not-found (send) or refused
+//!   unsupported (stream, steering being send-only), running no turn either way;
 //! * with a token, nothing but the card answers a caller that does not present it;
 //! * the card, `/wake` and the A2A bindings share one listener, `/wake` answering to the
 //!   webhook token and the bindings to the A2A one — neither token opens the other's routes.
@@ -39,7 +41,10 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 fn request(context: &str, from: &str, text: &str) -> a2a::SendMessageRequest {
     let mut message = a2a::Message::new(a2a::Role::User, vec![a2a::Part::text(text)]);
     message.context_id = Some(context.to_string());
-    message.metadata = Some(HashMap::from([(tsukuyomi::wire::FROM.to_string(), from.into())]));
+    message.metadata = Some(HashMap::from([(
+        tsukuyomi::wire::FROM.to_string(),
+        from.into(),
+    )]));
     a2a::SendMessageRequest {
         message,
         configuration: None,
@@ -260,6 +265,58 @@ async fn the_task_methods_say_a_message_made_no_task() {
     );
 }
 
+/// Steering needs a task runner (`with_tasks`): this harness wires none, so a `SendMessage`
+/// naming a `taskId` is not-found rather than a turn in the caller's context — and a streamed
+/// one is refused unsupported outright, before any turn could run. Neither refusal executes
+/// the model host.
+#[tokio::test]
+async fn a_send_naming_a_task_without_tasks_wired_is_not_found_and_a_stream_is_refused() {
+    let served = serve(None).await;
+
+    let mut sent = request("room", "ignored on an open wire", "head north");
+    sent.message.message_id = "steer1".to_string();
+    sent.message.task_id = Some("child:1".to_string());
+    let envelope: Value = call(
+        &served,
+        None,
+        "SendMessage",
+        serde_json::to_value(&sent).unwrap(),
+    )
+    .await
+    .json()
+    .await
+    .expect("a JSON-RPC envelope");
+    assert_eq!(
+        envelope["error"]["code"],
+        json!(error_code::TASK_NOT_FOUND),
+        "{envelope}"
+    );
+
+    let mut streamed = request("room", "ignored on an open wire", "head north");
+    streamed.message.message_id = "steer2".to_string();
+    streamed.message.task_id = Some("child:1".to_string());
+    let envelope: Value = call(
+        &served,
+        None,
+        "SendStreamingMessage",
+        serde_json::to_value(&streamed).unwrap(),
+    )
+    .await
+    .json()
+    .await
+    .expect("a JSON-RPC envelope");
+    assert_eq!(
+        envelope["error"]["code"],
+        json!(error_code::UNSUPPORTED_OPERATION),
+        "{envelope}"
+    );
+    assert_eq!(
+        NoteToolHost::executions(&served.log).expect("the log"),
+        0,
+        "neither refusal ran a turn"
+    );
+}
+
 #[tokio::test]
 async fn the_card_says_where_and_how_to_call() {
     let served = serve(Some("t0ken")).await;
@@ -287,11 +344,7 @@ struct RecordingSink {
 
 #[async_trait]
 impl WakeSink for RecordingSink {
-    async fn wake(
-        &self,
-        place: &str,
-        text: &str,
-    ) -> Result<String, tsukuyomi::platforms::Error> {
+    async fn wake(&self, place: &str, text: &str) -> Result<String, tsukuyomi::platforms::Error> {
         self.calls
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -302,7 +355,9 @@ impl WakeSink for RecordingSink {
 
 /// One `POST /wake`, answered with the whole response.
 async fn post_wake(served: &Served, token: Option<&str>, body: Value) -> reqwest::Response {
-    let mut post = reqwest::Client::new().post(format!("{}/wake", served.base)).json(&body);
+    let mut post = reqwest::Client::new()
+        .post(format!("{}/wake", served.base))
+        .json(&body);
     if let Some(token) = token {
         post = post.bearer_auth(token);
     }
@@ -352,7 +407,10 @@ async fn the_card_and_the_wake_share_one_listener_but_not_a_token() {
     let accepted = post_wake(&served, Some("wake-t0ken"), body).await;
     assert_eq!(accepted.status(), reqwest::StatusCode::ACCEPTED);
     let answer: Value = accepted.json().await.expect("the wake's id");
-    assert_eq!(answer, json!({ "wake": "wake:01TEST", "place": "discord:#123" }));
+    assert_eq!(
+        answer,
+        json!({ "wake": "wake:01TEST", "place": "discord:#123" })
+    );
     assert_eq!(
         sink.calls.lock().expect("unpoisoned").as_slice(),
         [("discord:#123".to_string(), "hello".to_string())]

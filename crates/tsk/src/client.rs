@@ -128,18 +128,36 @@ impl Client {
     /// `messageId` is minted per send, so a retry is a new message rather than
     /// the resent answer the wire dedupes on.
     pub async fn send(&self, context_id: &str, text: &str) -> Result<Answer, String> {
+        self.post_message(send_request(
+            context_id,
+            text,
+            &next_message_id(),
+            &next_id(),
+        ))
+        .await
+    }
+
+    /// Steer the running task `task_id` with `text`: one `SendMessage` whose
+    /// message carries the `taskId` and no `contextId` — the task's own
+    /// conversation is the destination. The bot answers with the task
+    /// itself, working; nothing here waits for its end, which the caller
+    /// follows by asking again or watching `trace`.
+    pub async fn steer(&self, task_id: &str, text: &str) -> Result<Answer, String> {
+        self.post_message(steer_request(task_id, text, &next_message_id(), &next_id()))
+            .await
+    }
+
+    /// One `SendMessage` call to `/`, answered: the HTTP block `send` and
+    /// `steer` share — headers, the bearer token, the status and envelope
+    /// refusals, and the answer read out of the result.
+    async fn post_message(&self, payload: Value) -> Result<Answer, String> {
         let url = format!("{}/", self.base);
         let mut request = self
             .http
             .post(&url)
             .header("accept", "application/json")
             .header("A2A-Version", "1.0")
-            .json(&send_request(
-                context_id,
-                text,
-                &next_message_id(),
-                &next_id(),
-            ));
+            .json(&payload);
         if let Some(token) = &self.token {
             request = request.bearer_auth(token);
         }
@@ -467,6 +485,26 @@ fn send_request(context_id: &str, text: &str, message_id: &str, id: &str) -> Val
     })
 }
 
+/// A steering send, as JSON: `SendMessage` carrying a `taskId` and no
+/// `contextId` — the shape the bot's wire steers a running task by (its
+/// `a2a::SendMessageRequest` with a task-named message serializes to
+/// exactly this).
+fn steer_request(task_id: &str, text: &str, message_id: &str, id: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "SendMessage",
+        "params": {
+            "message": {
+                "messageId": message_id,
+                "taskId": task_id,
+                "role": "ROLE_USER",
+                "parts": [{ "text": text }],
+            },
+        },
+    })
+}
+
 /// A JSON-RPC id no two calls in this process share.
 fn next_id() -> String {
     format!("tsk-{}", COUNTER.fetch_add(1, Ordering::SeqCst))
@@ -584,6 +622,22 @@ mod tests {
         assert_eq!(rpc_error(&json!({ "result": {} })), None);
         // A result that is neither shape is an error, never empty text.
         assert!(answer_from_result(&json!({ "wat": true })).is_err());
+    }
+
+    #[test]
+    fn the_steer_request_carries_a_task_id_and_no_context() {
+        let sent = steer_request("child:1", "stop digging, head north", "m1", "r1");
+        assert_eq!(sent["method"], json!("SendMessage"));
+        assert_eq!(sent["params"]["message"]["role"], json!("ROLE_USER"));
+        assert_eq!(sent["params"]["message"]["taskId"], json!("child:1"));
+        assert!(
+            sent["params"]["message"].get("contextId").is_none(),
+            "a steer names its task, never a context: {sent}"
+        );
+        assert_eq!(
+            sent["params"]["message"]["parts"],
+            json!([{ "text": "stop digging, head north" }])
+        );
     }
 
     #[test]
