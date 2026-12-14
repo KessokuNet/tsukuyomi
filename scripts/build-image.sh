@@ -5,12 +5,19 @@
 #
 # Three caches, because they cover different work:
 #
-# * **sccache** caches each crate's compiled output. A source change recompiles what changed and
-#   what depends on it; the cache survives between builds on the host, so the rest is a hit.
+# * **sccache** caches each crate's compiled output in its default cache mount
+#   (`--mount=type=cache,target=/sccache` in the Containerfile; `SCCACHE_DIR` defaults
+#   there). It persists in podman storage between builds. CI overrides the backend
+#   with S3 args instead (see below) — the mount is still there, the server just
+#   talks to Garage. Do not override SCCACHE_DIR at a bind mount: that is what made
+#   local builds diverge from CI.
 # * **the target directory** is bound from the host. A release build of this workspace is
 #   several gigabytes, and keeping it on the host means a container-size quota cannot kill the
-#   build partway through (which is exactly what happened once). sccache's directory lives
-#   inside it, so one bind carries both.
+#   build partway through (which is exactly what happened once).
+# * **isolation is OCI**, not buildah's default chroot: each step gets its own pid/net/
+#   mount namespaces, so a daemonized sccache server dies with its step container
+#   instead of escaping into the host (where it poisoned later builds, zombies on
+#   loopback 4226 failing to spawn `cc`).
 # * **the crate registry** is a cache mount (`id=registry` in the Containerfile): it lives
 #   in this host's podman storage, survives between builds, and is never copied into a
 #   layer. A fresh builder (CI) downloads into it once per build via the fetch step's
@@ -58,16 +65,14 @@ image=${1:-tsukuyomi}
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 target=${TSUKUYOMI_TARGET_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/tsukuyomi-image-target}
-mkdir -p "$target/.sccache"
+mkdir -p "$target"
 
-# The container sees the target at /src/target, so the cache directory is named by that path —
-# a host path would not be under any mount and would be written into the image layer instead.
 container_target=/src/target
 
 set -- \
     --layers \
+    --isolation=oci \
     --volume "$target:$container_target:Z" \
-    --build-arg "SCCACHE_DIR=$container_target/.sccache" \
     --build-arg "GIT_SHA=${GIT_SHA:-$(git -C "$root" rev-parse HEAD)}" \
     --tag "$image" \
     "$@"

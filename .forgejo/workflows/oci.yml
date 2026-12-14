@@ -224,8 +224,12 @@ jobs:
           # DNS lookup after every earlier layer had cached fine).
           # Host networking shares the job container's network/DNS,
           # from which Garage resolves (the check job's sccache hits
-          # it at 100%).
+          # it at 100%). --isolation=oci (also the script's default)
+          # still gives the step its own pid/mount namespaces, so the
+          # sccache server dies with the step container instead of
+          # escaping into the host on loopback 4226.
           scripts/build-image.sh "$primary" \
+            --isolation=oci \
             --network=host \
             --cache-from "$IMAGE-buildcache" \
             --cache-to "$IMAGE-buildcache" \
