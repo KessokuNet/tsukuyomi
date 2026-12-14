@@ -111,13 +111,13 @@ ARG CARGO_BUILD_JOBS=2
 ENV CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}
 
 # Dependency fetch, layered ahead of the sources. Only the manifests, the lock file and the
-# vendored patch target are copied first, and `cargo fetch` runs with no cache mount, so the
-# downloaded registry lands in a real image layer. The layer cache (`--cache-from`/`--cache-to`,
-# the CI buildcache) keys that layer on exactly these inputs, so a source-only change reuses it
-# instead of re-downloading every crate. A registry *cache mount* could not do this in CI: every
-# job gets fresh tmpfs podman storage, the mount starts empty, and a cache mount is never part
-# of a layer -- the sccache-install layer above keeps its own mount, which is fine there because
-# it is out of scope for this layering and its downloads are not the workspace's.
+# vendored patch target are copied first. The registry is a *cache mount* (`id=registry`):
+# it persists in the builder's podman storage across builds, so a warm builder never
+# re-downloads and never copies 2.7G of crates into a layer (a bind-mounted host registry
+# copied into the fetch layer was measured at minutes per build and is gone). On a fresh
+# builder (CI) the mount starts empty and the fetch below downloads into it once for that
+# build; the compile step mounts the same cache, so the downloads are paid once per job,
+# not once per step. `sharing=locked` serializes builders on one machine.
 #
 # Every member manifest is copied individually: `cargo fetch` must resolve the whole workspace
 # (the `crates/*` glob fails with no member manifests present), and a wildcard COPY would
@@ -140,22 +140,15 @@ COPY crates/tsk/Cargo.toml ./crates/tsk/Cargo.toml
 # the compile.
 COPY vendor ./vendor
 
-# No `--mount=type=cache` on the registry here, deliberately (see above): the fetched crates
-# are the layer. `cargo fetch` still validates that every member manifest has a target, so
-# empty lib.rs/main.rs dummies stand in for the sources fetch does not read; they are removed
-# in this same layer, before the real sources are copied over them. A local builder may bind
-# a populated host registry at /host-registry (see scripts/build-image.sh): when present it
-# is copied in and the fetch runs offline — container-side index updates have been observed
-# stalling outright where the host's own cargo completes in seconds. Absent (CI), the fetch
-# is online exactly as before.
-RUN for d in crates/*/; do mkdir -p "$d/src"; : > "$d/src/lib.rs"; : > "$d/src/main.rs"; done; \
-    if [ -d /host-registry/cache ]; then \
-      mkdir -p /usr/local/cargo/registry; \
-      cp -a /host-registry/. /usr/local/cargo/registry/; \
-      cargo fetch --locked --offline; \
-    else \
-      cargo fetch --locked; \
-    fi; \
+# `cargo fetch` still validates that every member manifest has a target, so empty
+# lib.rs/main.rs dummies stand in for the sources fetch does not read; they are removed in
+# this same layer, before the real sources are copied over them. Offline first: a seeded
+# or warm cache mount (local builder) resolves instantly with no network — container-side
+# index updates have been observed stalling outright where the host's own cargo completes
+# in seconds. On a cold mount the offline fetch fails fast and the online one populates it.
+RUN --mount=type=cache,id=registry,target=/usr/local/cargo/registry,sharing=locked \
+    for d in crates/*/; do mkdir -p "$d/src"; : > "$d/src/lib.rs"; : > "$d/src/main.rs"; done; \
+    cargo fetch --locked --offline || cargo fetch --locked; \
     rm -rf crates/*/src
 
 # The whole workspace now, because a crate's build depends on its siblings' sources, not only on
@@ -182,10 +175,11 @@ ARG SCCACHE_REGION=
 ARG SCCACHE_S3_USE_SSL=false
 ARG SCCACHE_S3_KEY_PREFIX=tsukuyomi
 
-# No registry cache mount here either: it would shadow the fetch layer's registry with an empty
-# directory on a fresh builder (CI's empty tmpfs storage), which is the re-download this
-# layering exists to remove. `CARGO_NET_OFFLINE=true` is scoped to this one `cargo build` so a
-# registry the fetch layer did not cover fails loudly instead of silently downloading.
+# The registry cache mount from the fetch step is mounted again here: it is what
+# `CARGO_NET_OFFLINE=true` resolves against, and on a warm builder it is already populated.
+# (The mount is populated by the fetch step of this same build before compiling, so even a
+# cold CI builder sees the crates — the mount is never the empty-shadow problem it would be
+# if the fetch had gone into a layer instead.)
 #
 # The target directory is not a cache mount, because a release build of this workspace is several
 # gigabytes and a cache mount lives inside the build container's own storage — on a host with a
@@ -195,7 +189,8 @@ ARG SCCACHE_S3_KEY_PREFIX=tsukuyomi
 #
 # The binaries are copied to /out inside the same step, so the runtime stage can copy them from
 # there; the target directory itself stays out of the image either way.
-RUN --mount=type=cache,target=/sccache \
+RUN --mount=type=cache,id=registry,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/sccache \
     --mount=type=secret,id=sccache_env,required=false \
     set -eu; \
     if [ -f /run/secrets/sccache_env ]; then set -a; . /run/secrets/sccache_env; set +a; fi; \

@@ -11,11 +11,13 @@
 #   several gigabytes, and keeping it on the host means a container-size quota cannot kill the
 #   build partway through (which is exactly what happened once). sccache's directory lives
 #   inside it, so one bind carries both.
+# * **the crate registry** is a cache mount (`id=registry` in the Containerfile): it lives
+#   in this host's podman storage, survives between builds, and is never copied into a
+#   layer. A fresh builder (CI) downloads into it once per build via the fetch step's
+#   online fallback; a warm builder resolves offline instantly. Seed it once from the
+#   host's own cargo registry if you have one (see the Containerfile fetch comment).
 # * **the layer cache** (`--cache-from`/`--cache-to`) keeps the stages themselves: the rust
-#   toolchain, the tools, the sccache install, and the `cargo fetch` layer — the downloaded
-#   crate registry, keyed on `Cargo.lock`, the crate manifests and `vendor/`, so a
-#   source-only change does not re-download every crate (the registry is a real layer, not
-#   a cache mount, which would start empty on a fresh CI builder). With
+#   toolchain, the tools, and the sccache install. With
 #   `TSUKUYOMI_BUILD_CACHE_REF` set it is a
 #   registry cache, shared with CI and other machines; without it the local layer store is
 #   used, which already survives between builds on this host.
