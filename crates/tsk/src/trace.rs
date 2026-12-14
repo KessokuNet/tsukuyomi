@@ -143,8 +143,8 @@ pub fn human_line(frame: &Frame) -> String {
 }
 
 /// [`human_line`] plus, for a finished span, its readable summary
-/// indented beneath the head line — the same per-span detail the
-/// waterfall shows, in line mode.
+/// beneath the head line — the same per-span detail the transcript
+/// shows, in line mode.
 pub fn human_lines(frame: &Frame) -> Vec<String> {
     let mut lines = vec![human_line(frame)];
     let body: Value = serde_json::from_str(&frame.data).unwrap_or(Value::Null);

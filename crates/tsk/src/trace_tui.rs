@@ -1,9 +1,11 @@
 //! `tsk trace` as a terminal UI: the `/trace` stream, folded by
-//! [`crate::trace_state`] into episodes and span trees, drawn as one
-//! continuous waterfall — every episode's spans stream past in a single
-//! scroll, newest at the bottom — under a header and a keybinding
-//! footer. No panes, no selection: the scroll is the interface, which
-//! is what makes replaying a long history readable.
+//! [`crate::trace_state`] into episodes, drawn as one continuous
+//! transcript — Pi's session view, not a span tree: user messages,
+//! assistant prose with tool cards inline (deltas streaming into the
+//! open block), plumbing spans as one dim line each, newest at the
+//! bottom — under a header and a keybinding footer. No panes, no
+//! selection, no indentation: the scroll is the interface, which is
+//! what makes replaying a long history readable.
 //!
 //! The loop never blocks on either side: the network stream, terminal
 //! events, and a redraw tick are `tokio::select!`-ed together, so input
@@ -42,13 +44,15 @@ use stable_eyre::eyre::{Context, Result, eyre};
 
 use crate::client::Client;
 use crate::trace::{Frame, Sse};
-use crate::trace_state::{Episode, Span, TraceStore, format_duration, span_rows};
+use crate::trace_state::{
+    BlockKind, Episode, Span, TraceStore, format_duration, transcript_spans,
+};
 
 /// How often the screen redraws its running durations with no input and
 /// no frames: a quarter second keeps the header honest without spinning.
 const TICK: Duration = Duration::from_millis(250);
 
-/// How far a page key scrolls the waterfall, in lines.
+/// How far a page key scrolls the transcript, in lines.
 const PAGE: usize = 20;
 
 /// How far one mouse-wheel notch scrolls, in lines.
@@ -122,7 +126,7 @@ impl View {
         }
     }
 
-    /// Scroll the waterfall: positive steps move up (away from the
+    /// Scroll the transcript: positive steps move up (away from the
     /// latest line), negative steps move back down toward it.
     /// `scroll_up == 0` is following the tail.
     fn scroll_by(&mut self, step: isize) {
@@ -133,7 +137,7 @@ impl View {
         }
     }
 
-    /// One key press: scroll keys steer the waterfall, space pauses
+    /// One key press: scroll keys steer the transcript, space pauses
     /// applying events, `q`/Ctrl-C quit.
     fn on_key(&mut self, key: KeyEvent) {
         if key.modifiers.contains(KeyModifiers::CONTROL)
@@ -282,9 +286,10 @@ impl Drop for Restore {
 }
 
 /// Draw the whole screen from the view. Pure read: the same view always
-/// draws the same screen. The waterfall is sliced to the visible window
-/// here (not `Paragraph::scroll`, whose u16 offset would wrap on a long
-/// history): the offset counts back from the latest line by `scroll_up`.
+/// draws the same screen. The transcript is sliced to the visible
+/// window here (not `Paragraph::scroll`, whose u16 offset would wrap on
+/// a long history): the offset counts back from the latest line by
+/// `scroll_up`.
 fn draw(frame: &mut ratatui::Frame<'_>, view: &View) {
     let rows = Layout::vertical([
         Constraint::Length(1),
@@ -308,7 +313,7 @@ fn draw(frame: &mut ratatui::Frame<'_>, view: &View) {
     );
     frame.render_widget(Paragraph::new(header), rows[0]);
 
-    let lines = waterfall_lines(view);
+    let lines = transcript_lines(view);
     let height = rows[1].height as usize;
     let offset = lines
         .len()
@@ -329,12 +334,14 @@ fn draw(frame: &mut ratatui::Frame<'_>, view: &View) {
     frame.render_widget(Paragraph::new(footer), rows[2]);
 }
 
-/// The whole stream as waterfall lines: each episode as a header, its
-/// spans indented by depth in start order, and a span's detail (stored
-/// attributes, or its live streamed text while it runs) inline beneath
-/// it, capped so one verbose span cannot flood the scroll.
-fn waterfall_lines(view: &View) -> Vec<Line<'static>> {
-    let collapsed = HashSet::new();
+/// The whole stream as transcript lines: each episode under its header,
+/// its spans flat in start order as chat blocks — `arrival` as the user
+/// message, `model.call` as the assistant's prose (deltas streaming in
+/// while it runs), `tool.call` as a card — and the plumbing spans
+/// (intake, judge, turn, wake) as one dim line each, a separator rather
+/// than a block. Nothing indents: Pi's session view is the shape, a
+/// sequence a person reads top to bottom, not a span waterfall.
+fn transcript_lines(view: &View) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     for episode in view.store.episodes() {
         let duration = episode
@@ -366,54 +373,108 @@ fn waterfall_lines(view: &View) -> Vec<Line<'static>> {
             line = line.style(Style::default().add_modifier(Modifier::BOLD));
         }
         lines.push(line);
-        for row in span_rows(episode, &collapsed) {
-            let Some(span) = episode.span(&row.span_id) else {
-                continue;
-            };
-            let indent = "  ".repeat(row.depth);
-            let name = if span.name.is_empty() {
-                span.span_id.as_str()
-            } else {
-                span.name.as_str()
-            };
-            let running = if span.finished {
-                span.duration_ms().map(format_duration).unwrap_or_default()
-            } else {
-                "running".to_string()
-            };
-            let mut text = format!("{indent}{name}");
-            if !running.is_empty() {
-                text.push(' ');
-                text.push_str(&running);
-            }
-            if !span.status.is_empty() {
-                text.push(' ');
-                text.push_str(&span.status);
-            }
+        let mut first_block = true;
+        for span in transcript_spans(episode) {
             let is_error = span.status.contains("error")
                 || span.status.contains("fail")
                 || span.error.is_some();
-            let mut line = Line::from(text);
-            if is_error {
-                line = line.style(Style::default().fg(Color::Red));
-            } else if !span.finished {
-                line = line.style(Style::default().fg(Color::Yellow));
+            // A chat block starts after a breath of space; system lines
+            // sit tight like the seams they are. The first block under a
+            // header needs none — the header is already its separation.
+            let grouped = matches!(
+                span.block_kind(),
+                BlockKind::User | BlockKind::Assistant | BlockKind::Tool
+            );
+            if grouped && !first_block {
+                lines.push(Line::from(""));
             }
-            lines.push(line);
-            let detail_style = if is_error {
-                Style::default().fg(Color::Red)
-            } else {
-                Style::default().add_modifier(Modifier::DIM)
-            };
-            let summary = span.summary_lines();
-            for dl in summary.iter().take(10) {
-                lines.push(Line::from(format!("{indent}  {dl}")).style(detail_style));
+            if grouped {
+                first_block = false;
             }
-            if summary.len() > 10 {
-                lines.push(
-                    Line::from(format!("{indent}  ⋮ {} more lines", summary.len() - 10))
-                        .style(detail_style),
-                );
+            match span.block_kind() {
+                BlockKind::User => {
+                    if let Some(text) = span.block_text() {
+                        for text_line in text.lines() {
+                            lines.push(Line::from(text_line.to_string()).style(
+                                Style::default().fg(Color::DarkGray).add_modifier(Modifier::BOLD),
+                            ));
+                        }
+                    }
+                }
+                BlockKind::Assistant => {
+                    if span.has_reasoning() {
+                        lines.push(
+                            Line::from("Thinking...")
+                                .style(Style::default().add_modifier(Modifier::DIM)),
+                        );
+                    }
+                    if let Some(text) = span.block_text() {
+                        for text_line in text.lines() {
+                            lines.push(Line::from(text_line.to_string()));
+                        }
+                    }
+                }
+                BlockKind::Tool => {
+                    let name = tool_name(span);
+                    let mut header = format!("tool {name}");
+                    if !span.finished {
+                        header.push_str(" running");
+                    }
+                    let header_style = if is_error {
+                        Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().add_modifier(Modifier::BOLD)
+                    };
+                    lines.push(Line::from(header).style(header_style));
+                    let body_style = if is_error {
+                        Style::default().fg(Color::Red)
+                    } else {
+                        Style::default().add_modifier(Modifier::DIM)
+                    };
+                    let summary = span.summary_lines();
+                    for dl in summary.iter().take(10) {
+                        lines.push(Line::from(dl.clone()).style(body_style));
+                    }
+                    if summary.len() > 10 {
+                        lines.push(
+                            Line::from(format!("... (+{} lines)", summary.len() - 10))
+                                .style(body_style),
+                        );
+                    }
+                    if is_error
+                        && let Some(error) = &span.error
+                    {
+                        lines.push(Line::from(error.clone()).style(body_style));
+                    }
+                }
+                BlockKind::System => {
+                    let name = if span.name.is_empty() {
+                        span.span_id.as_str()
+                    } else {
+                        span.name.as_str()
+                    };
+                    let mut text = name.to_string();
+                    if span.finished {
+                        if let Some(duration) =
+                            span.duration_ms().map(format_duration).filter(|d| !d.is_empty())
+                        {
+                            text.push_str(" · ");
+                            text.push_str(&duration);
+                        }
+                        if let Some(note) = system_note(span) {
+                            text.push_str(" · ");
+                            text.push_str(&note);
+                        }
+                    } else {
+                        text.push_str(" running");
+                    }
+                    let style = if is_error {
+                        Style::default().fg(Color::Red)
+                    } else {
+                        Style::default().add_modifier(Modifier::DIM)
+                    };
+                    lines.push(Line::from(text).style(style));
+                }
             }
         }
     }
@@ -421,6 +482,32 @@ fn waterfall_lines(view: &View) -> Vec<Line<'static>> {
         lines.push(Line::from("(waiting for episodes…)"));
     }
     lines
+}
+
+/// A tool card's header name: the tool the span ran, falling back to the
+/// span name when the finished attributes have not landed yet.
+fn tool_name(span: &Span) -> &str {
+    span.attributes
+        .get("tool.name")
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())
+        .unwrap_or(span.name.as_str())
+}
+
+/// The one thing a plumbing span is worth saying out loud: a judge's
+/// decision, a turn's outcome, a wake's verdict. Durations and the rest
+/// of the attributes stay in `--raw`; the transcript is not a dump.
+fn system_note(span: &Span) -> Option<String> {
+    let attrs = span.attributes.as_object()?;
+    for key in ["judge.decision", "turn.outcome", "wake.declined"] {
+        match attrs.get(key) {
+            Some(Value::String(text)) => return Some(text.clone()),
+            Some(Value::Bool(true)) => return Some("declined".to_string()),
+            Some(Value::Bool(false)) => return Some("accepted".to_string()),
+            _ => {}
+        }
+    }
+    None
 }
 
 fn episode_marker(episode: &Episode) -> &'static str {
@@ -469,9 +556,68 @@ mod tests {
         );
         view.apply_event(
             "span.finished",
-            &json!({"trace_id":"t1","span_id":"s1","span":{"id":"s1","name":"model.call","parent_id":"s0","started_at":"2026-01-01T00:00:00.100Z","ended_at":"2026-01-01T00:00:00.600Z","status":"ok","attributes":{"reply":"Hello"}}}),
+            &json!({"trace_id":"t1","span_id":"s1","span":{"id":"s1","name":"model.call","parent_id":"s0","started_at":"2026-01-01T00:00:00.100Z","ended_at":"2026-01-01T00:00:00.600Z","status":"ok","attributes":{"model.reply":"Hello"}}}),
         );
         view
+    }
+
+    #[test]
+    fn the_screen_reads_as_a_transcript_not_a_tree() {
+        // The screenshot regression: spans indented by depth with raw
+        // attribute lines under each. The transcript shows the user's
+        // words, the assistant's prose, and one dim line per plumbing
+        // span — flat.
+        let mut view = View::new("http://127.0.0.1:7420".to_string());
+        view.apply_event(
+            "trace.created",
+            &json!({"trace":{"id":"t5","name":"turn","conversation":"discord:#1","started_at":"2026-01-01T00:00:00Z"}}),
+        );
+        view.apply_event(
+            "span.finished",
+            &json!({"trace_id":"t5","span_id":"s1","span":{"id":"s1","name":"arrival","started_at":"2026-01-01T00:00:00.010Z","ended_at":"2026-01-01T00:00:00.020Z","status":"ok","attributes":{"arrival.text":"why did the token die"}}}),
+        );
+        view.apply_event(
+            "span.finished",
+            &json!({"trace_id":"t5","span_id":"s2","span":{"id":"s2","name":"model.call","started_at":"2026-01-01T00:00:00.100Z","ended_at":"2026-01-01T00:00:00.600Z","status":"ok","attributes":{"model.reply":"It died because JWT","model.tokens.in":174875,"model.tokens.out":6}}}),
+        );
+        view.apply_event(
+            "span.finished",
+            &json!({"trace_id":"t5","span_id":"s3","span":{"id":"s3","name":"tool.call","started_at":"2026-01-01T00:00:00.200Z","ended_at":"2026-01-01T00:00:00.300Z","status":"ok","attributes":{"tool.name":"bash","tool.args":"{\"command\":\"journalctl -u kaguya\"}","tool.result":"{\"output\":\"one line\",\"exitCode\":0}","tool.bytes":8}}}),
+        );
+        view.apply_event(
+            "span.finished",
+            &json!({"trace_id":"t5","span_id":"s4","span":{"id":"s4","name":"judge","started_at":"2026-01-01T00:00:00.400Z","ended_at":"2026-01-01T00:00:00.410Z","status":"ok","attributes":{"judge.decision":"woke","judge.respond_milli":750}}}),
+        );
+        let backend = TestBackend::new(100, 40);
+        let mut terminal = Terminal::new(backend).expect("a test terminal");
+        terminal.draw(|frame| draw(frame, &view)).expect("a draw");
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(text.contains("why did the token die"), "{text}");
+        assert!(text.contains("It died because JWT"), "{text}");
+        assert!(text.contains("tool bash"), "{text}");
+        assert!(text.contains("journalctl -u kaguya"), "{text}");
+        assert!(text.contains("judge"), "{text}");
+        assert!(text.contains("woke"), "{text}");
+        assert!(
+            !text.contains("judge.respond_milli"),
+            "plumbing attributes stay out of the transcript: {text}"
+        );
+        assert!(
+            !text.contains("model.call"),
+            "span names are not transcript lines: {text}"
+        );
+        for line in text.lines() {
+            assert!(
+                !line.starts_with(" "),
+                "nothing indents in a transcript: {line:?}"
+            );
+        }
     }
 
     #[test]
@@ -488,13 +634,12 @@ mod tests {
             .map(|cell| cell.symbol())
             .collect();
         assert!(text.contains("turn"), "{text}");
-        assert!(text.contains("model.call"), "{text}");
         assert!(text.contains("a2a:room"), "{text}");
         assert!(text.contains("Hello"), "the finished span's detail: {text}");
     }
 
     #[test]
-    fn keys_scroll_the_waterfall() {
+    fn keys_scroll_the_transcript() {
         let mut view = seeded();
         assert_eq!(view.scroll_up, 0, "following the latest line");
         view.on_key(key(KeyCode::Up));

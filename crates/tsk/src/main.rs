@@ -5,7 +5,7 @@
 //! tsk ask [--context ID] TEXT…   send one message over A2A, print the answer
 //! tsk trace [--tui|--raw]  follow the bot's /trace stream as one scroll:
 //!                            the latest episodes replay, then live tails
-//!                            (ratatui waterfall on a TTY; `--raw` payloads)
+//!                            (ratatui transcript on a TTY; `--raw` payloads)
 //! tsk acp                   speak ACP on stdin/stdout, over A2A (for an editor)
 //! ```
 //!
@@ -102,18 +102,19 @@ enum Command {
         text: Vec<String>,
     },
 
-    /// Follow the bot's trace stream as one continuous scroll, like a
-    /// tail: the latest episodes replay first (20 by default), then
-    /// live ones stream in as they happen.
+    /// Follow the bot's trace stream as one continuous transcript,
+    /// like a tail: the latest episodes replay first (20 by default),
+    /// then live ones stream in as they happen.
     ///
-    /// On a terminal the default is the ratatui waterfall: one
-    /// continuous scroll (episode headers, spans indented by depth,
-    /// each span's detail inline beneath it) with proper scrolling
-    /// through the whole history — `↑`/`↓` or `j`/`k` by line,
+    /// On a terminal the default is the ratatui transcript: Pi's
+    /// session view — user messages, assistant prose with tool cards
+    /// inline (deltas streaming into the open block), plumbing spans
+    /// as one dim line each, nothing indented — with proper scrolling
+    /// through the whole history: `↑`/`↓` or `j`/`k` by line,
     /// `PgUp`/`PgDn` by page, `Home`/`End` to the ends, mouse wheel,
     /// space pauses the stream, `q` or Ctrl-C quits. Piped stdout
     /// gets the line stream instead, so it can be filtered and saved
-    /// like any other command's output; `--tui` forces the waterfall
+    /// like any other command's output; `--tui` forces the transcript
     /// even when piped. `--raw` prints each event's data payload
     /// untouched.
     Trace {
@@ -121,7 +122,7 @@ enum Command {
         #[arg(long, conflicts_with = "tui")]
         raw: bool,
 
-        /// Open the ratatui waterfall even when stdout is not a terminal.
+        /// Open the ratatui transcript even when stdout is not a terminal.
         #[arg(long)]
         tui: bool,
 
@@ -307,7 +308,7 @@ async fn ask(client: &Client, context: Option<&str>, text: &str) -> Result<()> {
 }
 
 /// Follow `/trace` in the mode the flags and the terminal pick: the
-/// ratatui waterfall on a TTY (or under `--tui`), scrolling lines
+/// ratatui transcript on a TTY (or under `--tui`), scrolling lines
 /// otherwise — `--raw` is always lines with the payloads untouched.
 /// A piped stdout is never a TUI by default: the stream has to stay
 /// filterable.
