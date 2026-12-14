@@ -72,12 +72,12 @@ pub const DEFAULT_MAX_TURNS: usize = 32;
 /// task conversation must not share the chat tier's cap.
 ///
 /// rig has no "unbounded" budget — `max_turns(0)` emits no model calls at
-/// all — so this tier is a large finite backstop, not infinity: the loop
-/// breaker stops a task repeating itself long before it, and a task that
-/// somehow spends 256 calls has the same visible step-limit ending as a
-/// chat turn. Nothing about the number is tuned to rig; it is "effectively
-/// unbounded for real work, still finite for a runaway".
-pub const TASK_MAX_TURNS: usize = 256;
+/// all — so the disable value is `usize::MAX`: rig's refusal check
+/// (`current_turn >= max_turns`) is unreachable in practice, and the loop
+/// breaker is the only runaway defense on this tier, by design. A task is
+/// delegated work with a brief and an end condition; capping its calls
+/// would only fail long briefs, which the chat tier's backstop exists for.
+pub const TASK_MAX_TURNS: usize = usize::MAX;
 
 /// Marker: the run is at a persistable boundary.
 #[derive(Debug, Clone, Copy)]

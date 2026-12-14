@@ -219,13 +219,15 @@ cleared, partial turn abandoned) and comes back as the typed `StepLimit` outcome
 for the caller to surface — never as a rig refusal matched by its message text. A
 task conversation does not share the chat tier: the forms the task runner mints
 (`task:<ulid>` at the root, `<parent>/<ulid>` forked, nested tasks likewise) run
-with a 256-call backstop instead, because a brief like "fix this and run the tests"
-legitimately spends dozens of model calls and rig has no unbounded budget (zero
-emits no calls at all). The agent reads the tier off that minted shape — the same
-crate forms the context and drives the turn — and misreading a chat fork that
-merely ends in a ULID-shaped segment costs only a larger backstop behind the same
-loop breaker. Spending either tier ends the same way: the agent answers visibly
-that it hit its step limit and gave up, and the trace records the exhaustion.
+with no finite budget (`usize::MAX`; rig has no unbounded setting — zero emits no
+calls at all — so max-int is the disable equivalent), because a brief like "fix
+this and run the tests" legitimately spends dozens of model calls and the loop
+breaker is the runaway defense. The agent reads the tier off that minted shape —
+the same crate forms the context and drives the turn — and misreading a chat fork
+that merely ends in a ULID-shaped segment costs only the loss of the chat
+backstop behind the same loop breaker. Spending the chat tier ends the same way
+a task's loop-breaker give-up does: the agent answers visibly that it hit its
+step limit and gave up, and the trace records the exhaustion.
 
 The machine then asks for a model call, a tool batch, or `Done`. A model call is one prepared
 request in and one complete `ModelReply` out; when the turn is watched, the same call is
