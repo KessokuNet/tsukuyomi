@@ -37,7 +37,7 @@ use tsukuyomi_core::{Error, RunStore, ToolDef, ToolHost};
 use tsukuyomi_store::{Memories, SurrealRunStore, TypedRunStore, typed};
 use tsukuyomi_toolhost::{Hello, SocketToolHost};
 
-use crate::agent::Agent;
+use crate::agent::{Agent, WakeHook};
 use crate::channels::{Debounce, Hub, Inbox};
 use crate::clock::{Backend, Poster, Scheduler};
 use crate::config::{ApiType, Config, ExtractSetting, JudgeSetting, SchedulerBackend};
@@ -149,7 +149,7 @@ async fn run_bot(
     // agent that runs a turn in one, and the `read_context` tool that reads
     // another one. One store, so a read sees exactly what a turn saved.
     let run_store: Arc<dyn RunStore> = Arc::new(runs.clone());
-    let platforms = platforms(
+    let (platforms, wake_hook) = platforms(
         config,
         Arc::clone(&store),
         traces.clone(),
@@ -349,6 +349,13 @@ async fn run_bot(
     if let Some(judge) = judge(config, &model)? {
         agent = agent.with_judge(judge).with_verdicts(memories.clone());
     }
+    // Discord's typing sign for a woken overheard batch, built by the
+    // platform above (before the agent, in `platforms`) and handed over
+    // here, before the agent moves into the hub. No Discord configured:
+    // no hook, and terminal/a2a-only deployments show nothing, as before.
+    if let Some(wake_hook) = wake_hook {
+        agent = agent.with_wake_hook(wake_hook);
+    }
     // The standing rules live in the store (`rule`, 0026), so the bot always
     // has them to read: amending a row is the next turn's behavior, with no
     // redeploy. Read every turn in `Agent::turn`, throttled and never fatal.
@@ -528,7 +535,7 @@ async fn platforms(
     traces: tsukuyomi_store::Traces,
     forms: tsukuyomi_store::Forms,
     trace_watchers: Arc<crate::tracing::TraceWatchers>,
-) -> Result<Vec<Arc<dyn Platform>>> {
+) -> Result<(Vec<Arc<dyn Platform>>, Option<WakeHook>)> {
     let user = std::env::var("USER").unwrap_or_else(|_| "you".to_string());
     let mut platforms: Vec<Arc<dyn Platform>> = vec![Arc::new(Terminal::new(user))];
     if let Some(listener) = config.a2a()? {
@@ -544,6 +551,7 @@ async fn platforms(
                 .with_trace_watchers(trace_watchers),
         ));
     }
+    let mut wake_hook: Option<WakeHook> = None;
     if let Some(token) = config.discord()? {
         let mut discord = Discord::new(token)
             .with_admins(config.admins().to_vec())
@@ -551,6 +559,9 @@ async fn platforms(
         if let Some(folder) = config.folder() {
             discord = discord.with_forms(folder.join("forms"));
         }
+        // Before the move: the agent (built after the platforms) asks this
+        // hook to show typing when its gate wakes an overheard batch.
+        wake_hook = Some(discord.wake_typing());
         platforms.push(Arc::new(discord));
     }
     // Delta answers where a `place` row says it may: the rows are how the agent invites
@@ -564,7 +575,7 @@ async fn platforms(
         .map(|thread| DeltaThread::new(thread, DELTA_SOURCE))
         .collect();
     platforms.push(Arc::new(DeltaPlatform::new(store, threads)));
-    Ok(platforms)
+    Ok((platforms, wake_hook))
 }
 
 /// The tool server's tools, or none when no server was asked for and none is listening.

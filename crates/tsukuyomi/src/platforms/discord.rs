@@ -84,7 +84,10 @@ use twilight_model::id::marker::{
 };
 
 use super::{Error, FormSource, Platform, Seen, Stop, incoming, incoming_text, stopped};
-use crate::channels::{FileSource, Part, PartContent, extension_mime_type, part_text, says_nothing};
+use crate::agent::{WakeGuard, WakeHook};
+use crate::channels::{
+    ContextId, FileSource, Part, PartContent, extension_mime_type, part_text, says_nothing,
+};
 use crate::wire::Wire;
 
 /// The longest message Discord accepts, in characters.
@@ -112,6 +115,10 @@ pub struct Discord {
     stored_forms: Option<Arc<dyn FormSource>>,
     /// `[agent].admins`: people whose clicks go through on anyone's components.
     admins: Arc<[String]>,
+    /// The channels a turn is working in, for the typing sign. On the struct
+    /// (not a local of `run`) so a judge-woken turn can show the sign through
+    /// the agent's wake hook as well as an addressed arrival can.
+    typing: Arc<Typing>,
 }
 
 impl Discord {
@@ -128,7 +135,26 @@ impl Discord {
             forms: None,
             stored_forms: None,
             admins: Arc::from([]),
+            typing: Arc::new(Typing::default()),
         }
+    }
+
+    /// The hook the agent calls when its gate woke an overheard batch (the
+    /// judge let it through, a kept verdict woke it, or no judge is
+    /// configured): start the typing sign in the context's channel and hold
+    /// it for the turn — the returned guard is a [`Working`]. A context that
+    /// is not a Discord channel (another surface's, a person) starts nothing
+    /// and never panics. An addressed arrival already shows the sign from
+    /// `deliver`, so the agent never asks twice.
+    pub fn wake_typing(&self) -> WakeHook {
+        let typing = Arc::clone(&self.typing);
+        let http = Arc::clone(&self.http);
+        Arc::new(move |context: &ContextId| -> WakeGuard {
+            match wake_channel(context.as_str()) {
+                Some(channel) => Box::new(Typing::start(&typing, &http, channel)),
+                None => Box::new(()),
+            }
+        })
     }
 
     /// The same connection, letting `admins` use components meant for someone else.
@@ -206,7 +232,7 @@ impl Platform for Discord {
             | EventTypeFlags::INTERACTION_CREATE;
 
         let seen = Arc::new(Mutex::new(Seen::default()));
-        let typing = Arc::new(Typing::default());
+        let typing = Arc::clone(&self.typing);
         let roles = Arc::new(Roles::default());
         let mut sends = JoinSet::new();
         let mut me: Option<Id<UserMarker>> = None;
@@ -402,6 +428,19 @@ fn target(address: &str) -> Result<Target, Error> {
         channel: channel.to_string(),
         message: message.map(|message| message.to_string()),
     })
+}
+
+/// The channel a context is a turn in, for the typing sign: `discord:#<channel>`
+/// (a thread is a channel of its own, so it is the same shape), parsed the way
+/// an address is — `#<channel>/<message>` is its channel, `#<channel>/<thread>/<message>`
+/// the thread's. Anything else (another surface, a person, garbage) is none:
+/// no sign is shown, and nothing panics.
+fn wake_channel(context: &str) -> Option<Id<ChannelMarker>> {
+    let channel = match target(context.strip_prefix("discord:")?).ok()? {
+        Target::Place { channel, .. } => channel,
+        Target::Person(_) => return None,
+    };
+    channel.parse::<u64>().ok().map(Id::new)
 }
 
 /// The text as Discord takes it: a person or channel address in angle brackets (also with an
@@ -600,7 +639,9 @@ fn answer(
     if !addressed {
         sent = sent.overheard();
     }
-    // Overheard, the judge may let it pass: the channel is not shown the bot typing for it.
+    // Overheard, the judge may let it pass: no typing is shown for it yet.
+    // If the gate wakes it, the agent's wake hook starts the sign then
+    // (`Discord::wake_typing`), so the channel sees typing from the wake on.
     let typing = addressed.then_some(typing);
     deliver(wire, http, seen, typing, channel, sent)
 }
@@ -1371,6 +1412,39 @@ mod tests {
         );
         for wrong in ["1", "#", "#a", "#1/", "@", "@x", "#1/2/3/4"] {
             assert!(target(wrong).is_err(), "{wrong}");
+        }
+    }
+
+    /// The wake hook's channel: a channel context is its channel, a thread
+    /// context the thread's (Discord makes a thread a channel), and anything
+    /// that is not a Discord place — another surface, a person, garbage —
+    /// shows no sign rather than panicking.
+    #[test]
+    fn a_wake_context_names_its_channel_or_no_channel() {
+        assert_eq!(
+            wake_channel("discord:#123"),
+            Some(Id::new(123)),
+            "a channel context"
+        );
+        assert_eq!(
+            wake_channel("discord:#123/456"),
+            Some(Id::new(123)),
+            "an address in a channel names the channel"
+        );
+        assert_eq!(
+            wake_channel("discord:#123/456/789"),
+            Some(Id::new(456)),
+            "in a thread, the thread is the channel"
+        );
+        for wrong in [
+            "terminal:kaguya",
+            "discord:@123",
+            "discord:#abc",
+            "discord:",
+            "garbage",
+            "",
+        ] {
+            assert_eq!(wake_channel(wrong), None, "{wrong}");
         }
     }
 
