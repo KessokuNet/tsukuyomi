@@ -150,6 +150,7 @@ COPY vendor ./vendor
 # index updates have been observed stalling outright where the host's own cargo completes
 # in seconds. On a cold mount the offline fetch fails fast and the online one populates it.
 RUN --mount=type=cache,id=registry,target=/usr/local/cargo/registry,sharing=locked \
+    set -eu; \
     for d in crates/*/; do mkdir -p "$d/src"; : > "$d/src/lib.rs"; : > "$d/src/main.rs"; done; \
     cargo fetch --locked --offline || cargo fetch --locked; \
     rm -rf crates/*/src
