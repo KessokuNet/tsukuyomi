@@ -184,6 +184,12 @@ ARG SCCACHE_S3_KEY_PREFIX=tsukuyomi
 # cold CI builder sees the crates — the mount is never the empty-shadow problem it would be
 # if the fetch had gone into a layer instead.)
 #
+# sccache server lifecycle: exactly one server is started explicitly (foreground under
+# NO_DAEMON, backgrounded in this shell) and stopped by the EXIT trap. Without this,
+# parallel clients race to auto-start the server, lose the bind on loopback 4226, and
+# time out waiting for startup (local builds with pasta-forwarded loopback and CI run 35
+# alike). The trap also bounds the server's life to this step even on build failure.
+#
 # The target directory is not a cache mount, because a release build of this workspace is several
 # gigabytes and a cache mount lives inside the build container's own storage — on a host with a
 # container-size quota that is where the build dies. For an incremental rebuild, bind one:
@@ -196,6 +202,7 @@ RUN --mount=type=cache,id=registry,target=/usr/local/cargo/registry,sharing=lock
     --mount=type=cache,target=/sccache \
     --mount=type=secret,id=sccache_env,required=false \
     set -eu; \
+    trap 'sccache --stop-server >/dev/null 2>&1 || true' EXIT; \
     if [ -f /run/secrets/sccache_env ]; then set -a; . /run/secrets/sccache_env; set +a; fi; \
     if [ -n "$SCCACHE_BUCKET" ]; then \
       echo "sccache: S3 bucket '$SCCACHE_BUCKET' at '${SCCACHE_ENDPOINT:-the AWS default}' \\
@@ -205,6 +212,8 @@ RUN --mount=type=cache,id=registry,target=/usr/local/cargo/registry,sharing=lock
     else \
       echo "sccache: disk cache in $SCCACHE_DIR"; \
     fi; \
+    SCCACHE_NO_DAEMON=1 sccache --start-server & \
+    for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50; do sccache --show-stats >/dev/null 2>&1 && break; sleep 0.2; done; \
     CARGO_NET_OFFLINE=true cargo build --locked --release --bins -p tsukuyomi -p tsukuyomi-toolserver -p tsukuyomi-acp; \
     mkdir -p /out; \
     cp target/release/tsukuyomi target/release/tsukuyomi-toolserver target/release/tsukuyomi-acp /out/; \

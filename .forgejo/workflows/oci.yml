@@ -120,6 +120,11 @@ jobs:
 
       - name: check
         run: |
+          # A leftover server from an earlier job on this runner would
+          # otherwise accept our clients and stall them (run 35 died
+          # in `rustc -vV` waiting for server startup). None should be
+          # running yet in this job; stop any straggler.
+          sccache --stop-server >/dev/null 2>&1 || true
           . "$HOME/.cargo/env"
           cargo check --workspace --all-targets --locked
 
