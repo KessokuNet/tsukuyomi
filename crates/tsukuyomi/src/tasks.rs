@@ -17,7 +17,11 @@
 //!
 //! Each task is a conversation in the same store, so the machinery it uses
 //! is the one the parent uses — which is why a task is cheap and why its
-//! work survives a restart (the run's checkpoint, like any turn's).
+//! work survives a restart (the run's checkpoint, like any turn's): a task
+//! left `starting`/`working` by a restart is re-driven at startup
+//! ([`TaskTools::resume_working`]), its brief re-asked in its context so
+//! the driver resumes the checkpointed run — never settled failed behind
+//! the runner's back.
 //!
 //! A routine firing that names a brief starts a task instead of a wake
 //! (`routine_run.child`), through [`Tasks::start_routine`].
@@ -68,9 +72,10 @@ pub struct TaskTools {
     /// before.
     artifacts: Option<tsukuyomi_store::Artifacts>,
     /// Tasks currently running under this process, by id: what `stop`
-    /// aborts. A task started elsewhere (after a restart) is not in here;
-    /// stopping it settles its row — its run, resumed by no one, ends
-    /// stopped rather than working forever.
+    /// aborts. A task left working by a previous process is re-driven at
+    /// startup (`resume_working`) and lands here like any other; one
+    /// still not running in this process (its runner not yet resumed, or
+    /// resumed by another) stops by settling its row.
     running: Arc<Mutex<HashMap<String, tokio::task::AbortHandle>>>,
     /// Steers handed to the tasks running in this process, by id: the reply
     /// slots of the messages [`steer`](TaskTools::steer) asked the hub with.
@@ -233,8 +238,17 @@ impl TaskTools {
             .store
             .start(&context, parent, brief, profile, model)
             .await?;
-        // One `task` episode per started task: this span, instrumented
-        // into the spawned run below; it closes when the run settles.
+        let task_span = Self::task_span(&task);
+        tracing::event!(name: "task.started", target: crate::tracing::TRACE_TARGET, parent: &task_span, tracing::Level::DEBUG, task.id = task.id.as_str(), error = "");
+        self.run(task.id.clone(), context, brief.to_string(), task_span)
+            .await;
+        Ok(task)
+    }
+
+    /// One `task` episode for a task row: the span the run is instrumented
+    /// with, closed when the run settles. Both a freshly started task and
+    /// one resumed after a restart open theirs here, with the same fields.
+    fn task_span(task: &Task) -> tracing::Span {
         let task_span = tracing::debug_span!(
             target: crate::tracing::TRACE_TARGET,
             "task",
@@ -253,10 +267,44 @@ impl TaskTools {
         if let Some(profile) = &task.profile {
             task_span.record("task.profile", profile.as_str());
         }
-        tracing::event!(name: "task.started", target: crate::tracing::TRACE_TARGET, parent: &task_span, tracing::Level::DEBUG, task.id = task.id.as_str(), error = "");
-        self.run(task.id.clone(), context, brief.to_string(), task_span)
+        task_span
+    }
+
+    /// Re-drive every task a previous process left `starting` or
+    /// `working`, through the same `run` path a fresh start takes — so the
+    /// settle, the push transitions and the wake of the parent all apply,
+    /// and the turn in the task's context resumes its checkpointed run
+    /// rather than starting over from the brief alone.
+    ///
+    /// Deliberately not through `start`: no new row and no cap check —
+    /// these rows were already counted against the cap when they were
+    /// started. A store read that fails warns and answers 0; the rows
+    /// stay `working`, exactly as an unreadable startup left them before
+    /// resuming existed. Answers how many were resumed.
+    pub async fn resume_working(&self) -> usize {
+        let working = match self.store.working().await {
+            Ok(working) => working,
+            Err(error) => {
+                tracing::warn!(%error, "the tasks left working by a previous run could not be read; they stay working");
+                return 0;
+            }
+        };
+        let resumed = working.len();
+        for task in &working {
+            tracing::info!(task = %task.id, context = %task.context, "resuming a task left working by a previous run");
+            let task_span = Self::task_span(task);
+            self.run(
+                task.id.clone(),
+                task.context.clone(),
+                task.brief.clone(),
+                task_span,
+            )
             .await;
-        Ok(task)
+        }
+        if resumed > 0 {
+            tracing::info!(resumed, "tasks left working by a previous run were resumed");
+        }
+        resumed
     }
 
     /// Start the task a routine firing began, naming it in `routine_run`:

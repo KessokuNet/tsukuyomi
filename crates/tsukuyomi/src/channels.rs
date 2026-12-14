@@ -653,6 +653,37 @@ pub trait Turns: Send + Sync + 'static {
         let _ = prefix;
         std::future::ready(Vec::new())
     }
+
+    /// Record one arrival in the store before it is dispatched, answering
+    /// the ingress key it stands under (`[conversation, message_id]`, or
+    /// the ULID a no-id arrival was minted with) to settle it by, or `None`
+    /// when nothing was recorded — a turns with no store behind it records
+    /// nothing, and the caller settles nothing. This is the in-process half
+    /// of the bus consumer's record-before-dispatch discipline, for the
+    /// doors that ask the hub directly (see [`crate::wire`]): the row is
+    /// what a reconnecting platform resumes from, so it must stand before
+    /// the turn runs, not after.
+    ///
+    /// The default records nothing, for turns that cannot keep arrivals.
+    fn record_arrival(
+        &self,
+        _context: &ContextId,
+        _message: &Message,
+    ) -> impl Future<Output = tsukuyomi_core::Result<Option<serde_json::Value>>> + Send {
+        std::future::ready(Ok(None))
+    }
+
+    /// Settle the ingress row `key` stands for as `state` (`settled` after
+    /// its turn answered, `failed` after any error), once the outcome of
+    /// dispatching it is known. The default settles nothing, with the
+    /// default `record_arrival` above.
+    fn settle_arrival(
+        &self,
+        _key: &serde_json::Value,
+        _state: &str,
+    ) -> impl Future<Output = tsukuyomi_core::Result<()>> + Send {
+        std::future::ready(Ok(()))
+    }
 }
 
 /// A manual compaction that did not happen, and which kind of refusal it was:
@@ -729,6 +760,26 @@ pub trait Inbox: Send + Sync + 'static {
     async fn newest_arrivals(&self, _prefix: &str) -> Vec<(String, String)> {
         Vec::new()
     }
+
+    /// [`Hub::record_arrival`]. The default records nothing (`Ok(None)`),
+    /// for doors with no store behind them.
+    async fn record_arrival(
+        &self,
+        _context: &ContextId,
+        _message: &Message,
+    ) -> tsukuyomi_core::Result<Option<serde_json::Value>> {
+        Ok(None)
+    }
+
+    /// [`Hub::settle_arrival`]. The default settles nothing, with the
+    /// default `record_arrival` above.
+    async fn settle_arrival(
+        &self,
+        _key: &serde_json::Value,
+        _state: &str,
+    ) -> tsukuyomi_core::Result<()> {
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -770,6 +821,22 @@ impl<T: Turns> Inbox for Hub<T> {
 
     async fn newest_arrivals(&self, prefix: &str) -> Vec<(String, String)> {
         Hub::newest_arrivals(self, prefix).await
+    }
+
+    async fn record_arrival(
+        &self,
+        context: &ContextId,
+        message: &Message,
+    ) -> tsukuyomi_core::Result<Option<serde_json::Value>> {
+        Hub::record_arrival(self, context, message).await
+    }
+
+    async fn settle_arrival(
+        &self,
+        key: &serde_json::Value,
+        state: &str,
+    ) -> tsukuyomi_core::Result<()> {
+        Hub::settle_arrival(self, key, state).await
     }
 }
 
@@ -913,6 +980,27 @@ impl<T: Turns> Hub<T> {
     /// platform resumes from. Empty when the turns keep no store.
     pub async fn newest_arrivals(&self, prefix: &str) -> Vec<(String, String)> {
         self.turns.newest_arrivals(prefix).await
+    }
+
+    /// Record one arrival before it is dispatched, through the turns behind
+    /// this hub, answering the ingress key to settle it by. `None` when the
+    /// turns keep no store. See [`Turns::record_arrival`].
+    pub async fn record_arrival(
+        &self,
+        context: &ContextId,
+        message: &Message,
+    ) -> tsukuyomi_core::Result<Option<serde_json::Value>> {
+        self.turns.record_arrival(context, message).await
+    }
+
+    /// Settle the ingress row `key` stands for as `state`, through the turns
+    /// behind this hub. See [`Turns::settle_arrival`].
+    pub async fn settle_arrival(
+        &self,
+        key: &serde_json::Value,
+        state: &str,
+    ) -> tsukuyomi_core::Result<()> {
+        self.turns.settle_arrival(key, state).await
     }
 
     /// How many contexts have a task now.

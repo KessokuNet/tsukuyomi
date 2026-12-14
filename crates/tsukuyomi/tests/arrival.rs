@@ -5,7 +5,7 @@
 
 use tsukuyomi::schema;
 use tsukuyomi_store::typed;
-use tsukuyomi_store::{Held, Memories, SurrealConfig, SurrealRunStore};
+use tsukuyomi_store::{Held, Memories, Received, SurrealConfig, SurrealRunStore};
 
 const NAMESPACE: &str = "tsukuyomi_typetest";
 const CTX: &str = "discord:#arrival";
@@ -145,6 +145,58 @@ async fn holding_past_the_cap_prunes_the_oldest() {
     assert_eq!(texts.len(), 2, "the cap holds: {texts:?}");
     assert_eq!(texts, ["second", "third"], "oldest first, newest kept: {texts:?}");
     assert!(!texts.contains(&"first"), "the oldest was pruned: {texts:?}");
+}
+
+/// The backfill cursor behind a restart: a `failed` ingress row never
+/// sets it (the restart retries that arrival), and re-recording the
+/// arrival — the retry itself — resets the row to `received` and advances
+/// the cursor to it. Skipped without `SURREALDB_AUTH`, like every test
+/// here.
+#[tokio::test]
+async fn a_failed_ingress_row_stays_behind_the_backfill_cursor_until_rerecorded() {
+    let Some(store) = live("arrival_cursor").await else {
+        return;
+    };
+    let context = "discord:#cursor";
+    let arrival = |id: &str, text: &str| Received::new(Some(id.to_string()), None, text.to_string(), true);
+    let settled = store
+        .record_ingress(context, &arrival("100", "earlier"))
+        .await
+        .expect("recorded");
+    store
+        .settle_ingress(&[settled.key.clone().expect("a key")], "settled")
+        .await
+        .expect("settled");
+    let failed = store
+        .record_ingress(context, &arrival("101", "later"))
+        .await
+        .expect("recorded");
+    store
+        .settle_ingress(&[failed.key.clone().expect("a key")], "failed")
+        .await
+        .expect("settled failed");
+
+    let rows = store.newest_arrivals("discord:").await.expect("read");
+    assert_eq!(
+        rows.iter()
+            .find(|(ctx, _)| ctx == context)
+            .map(|(_, id)| id.as_str()),
+        Some("100"),
+        "a failed row stays behind the cursor: {rows:?}"
+    );
+
+    store
+        .record_ingress(context, &arrival("101", "later"))
+        .await
+        .expect("re-recorded");
+    let rows = store.newest_arrivals("discord:").await.expect("read");
+    assert_eq!(
+        rows.iter()
+            .find(|(ctx, _)| ctx == context)
+            .map(|(_, id)| id.as_str()),
+        Some("101"),
+        "the retry resets the row to received and the cursor advances: {rows:?}"
+    );
 }
 
 /// The same store behind a new handle: same config, new connection-less

@@ -49,7 +49,7 @@ use tsukuyomi_core::{
     Stop, TASK_MAX_TURNS, ToolDef, ToolHost,
 };
 use tsukuyomi_store::verdict::Kept;
-use tsukuyomi_store::{Held, Memories};
+use tsukuyomi_store::{Held, Memories, Received};
 
 use crate::channels::{
     CompactError, ContextId, FilePart, FileSource, Message, PartContent, Role, Steer, TurnError,
@@ -156,9 +156,10 @@ pub struct Agent {
     judge: Option<Judge>,
     /// Where the judge's verdicts are kept, one per message. `None` keeps none.
     verdicts: Option<Memories>,
-    /// The store's arrival rows, asked for their newest ids when a platform
-    /// reconnects after downtime. `None` knows none, and a platform behind
-    /// such a bot backfills nothing.
+    /// The store's arrival rows: asked for their newest ids when a platform
+    /// reconnects after downtime, and written in-process for a door with
+    /// no bus (see `record_arrival`). `None` knows none and records
+    /// nothing, and a platform behind such a bot backfills nothing.
     arrivals: Option<Memories>,
     /// What the store says bears on a turn, put into its prompt. `None` asks nothing.
     recall: Option<Recall>,
@@ -219,7 +220,8 @@ impl Agent {
     }
 
     /// The same bot, able to say where each conversation's stored arrivals
-    /// end, in `store`: what a reconnecting platform resumes from.
+    /// end, in `store` — and to record arrivals there in-process when no
+    /// bus does it first: what a reconnecting platform resumes from.
     pub fn with_arrivals(mut self, store: Memories) -> Self {
         self.arrivals = Some(store);
         self
@@ -617,6 +619,43 @@ impl Turns for Agent {
                 Vec::new()
             }
         }
+    }
+
+    /// Record one arrival in-process, for a door that asks the hub
+    /// directly (no bus to record it first — see `crate::wire`): the same
+    /// row the bus consumer writes, under the store this agent was handed
+    /// arrivals with ([`Agent::with_arrivals`]). No store (`None` in
+    /// tests and dummy bots) records nothing and answers `None`, exactly
+    /// as it knows no newest arrivals.
+    async fn record_arrival(
+        &self,
+        context: &ContextId,
+        message: &Message,
+    ) -> tsukuyomi_core::Result<Option<serde_json::Value>> {
+        let Some(store) = &self.arrivals else {
+            return Ok(None);
+        };
+        let received = Received::new(
+            message.message_id.clone(),
+            message.person().map(str::to_string),
+            message.text(),
+            message.addressed(),
+        );
+        let recorded = store.record_ingress(context.as_str(), &received).await?;
+        Ok(recorded.key)
+    }
+
+    /// Settle one recorded arrival as `state`, in the same store (see
+    /// `record_arrival`). No store settles nothing.
+    async fn settle_arrival(
+        &self,
+        key: &serde_json::Value,
+        state: &str,
+    ) -> tsukuyomi_core::Result<()> {
+        let Some(store) = &self.arrivals else {
+            return Ok(());
+        };
+        store.settle_ingress(std::slice::from_ref(key), state).await
     }
 
     async fn turn(

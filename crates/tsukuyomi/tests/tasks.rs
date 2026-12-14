@@ -289,3 +289,4 @@ async fn wire_task_methods_and_descendant_stop_use_the_same_rows() {
 
     let _ = hub.shutdown().await;
 }
+

@@ -92,7 +92,9 @@ pub struct Wire {
     trusted: bool,
     /// Where arrivals go first when this wire carries them: the bus, when
     /// one is wired in (see [`Wire::with_bus`]). `None` asks the hub
-    /// directly — the open wires, and every test without a bus.
+    /// directly — the open wires, every test without a bus, and the trusted
+    /// wires under `db_poll`, which record ingress in-process instead (see
+    /// [`Wire::run_turn`]).
     bus: Option<Arc<crate::ingress::Bus>>,
     /// The task runner behind the task methods and send-steering, when
     /// this wire has one: a wire without tasks answers not-found, as before.
@@ -190,6 +192,11 @@ impl Wire {
     }
 
     /// Hand `arrival` to the context `wire_context` names on this wire, and watch its turn.
+    ///
+    /// Deliberately unrecorded: a watched send is an open wire's, its caller
+    /// waiting on this connection (the same reason a sibling never inherits
+    /// the bus — see [`Wire::sibling`]), so it is never a platform arrival a
+    /// reconnect backfills from.
     pub async fn watch(&self, wire_context: &str, message: Canonical) -> Result<Watch, A2AError> {
         let context = self.context(wire_context)?;
         if self.bus.is_some() {
@@ -448,13 +455,14 @@ impl Wire {
     /// wire as [`Wire::answer`] always was, a direct ask without one.
     async fn run_turn(&self, wire_context: &str, message: Canonical) -> Result<Answer, A2AError> {
         let context = self.context(wire_context)?;
-        // Publish-first on a bus wire: the arrival goes on the stream, the
-        // consumer records it and is the sole hand-over to the hub, and this
-        // send follows that id — the answer it waits on is the turn the
-        // consumer's hand-over woke, with no second arrival enqueued.
-        // Without a bus this is the direct ask it always was (the open
-        // wires, tests).
-        let slot = if self.bus.is_some() {
+        if self.bus.is_some() {
+            // Publish-first on a bus wire: the arrival goes on the stream,
+            // the consumer records it and is the sole hand-over to the hub,
+            // and this send follows that id — the answer it waits on is the
+            // turn the consumer's hand-over woke, with no second arrival
+            // enqueued. The consumer records and settles this one; the wire
+            // must not also record it, or a settled row would be reset to
+            // `received` behind the consumer's back.
             let id = message.message_id.clone().unwrap_or_default();
             let slot = self
                 .hub
@@ -470,24 +478,62 @@ impl Wire {
             // abandons the follow (its sender drops with this send's error
             // return; the task tolerates a dead sender).
             self.publish(&context, &message).await?;
-            slot
-        } else {
-            self.hub
+            let answer = slot
+                .await
+                .map_err(|_| {
+                    tracing::error!(%context, "a context's task ended before it answered");
+                    A2AError::internal("the context ended before it answered")
+                })?
+                .map_err(|reason| A2AError::internal(reason.to_string()))?;
+            return Ok((*answer).clone());
+        }
+        // No bus (the `db_poll` backend, or one that would not connect):
+        // the direct wire records the ingress row in-process, mirroring
+        // the bus consumer — record before dispatch, settle after the
+        // outcome is known. That row is the cursor a reconnecting platform
+        // backfills from, so without it a restart would backfill nothing
+        // however much the judge processed before it went down. A
+        // recording failure refuses the send before dispatch, loudly like
+        // a publish failure; the cursor has not advanced, so the platform
+        // redelivers this message on its next reconnect. With no store
+        // behind the hub nothing is recorded (`None`) and nothing is
+        // settled — the ask is exactly what it always was.
+        let recorded = match self.hub.record_arrival(&context, &message).await {
+            Ok(recorded) => recorded,
+            Err(error) => {
+                tracing::error!(%error, context = %context, "an arrival was not recorded; it is refused rather than dispatched unrecorded");
+                return Err(A2AError::internal("the arrival could not be recorded"));
+            }
+        };
+        let result = async {
+            let slot = self
+                .hub
                 .ask(context.clone(), message)
                 .await
                 .map_err(|error| {
                     tracing::warn!(%error, "a send was refused");
                     A2AError::unsupported_operation("the agent is shutting down")
+                })?;
+            let answer = slot
+                .await
+                .map_err(|_| {
+                    tracing::error!(%context, "a context's task ended before it answered");
+                    A2AError::internal("the context ended before it answered")
                 })?
-        };
-        let answer = slot
-            .await
-            .map_err(|_| {
-                tracing::error!(%context, "a context's task ended before it answered");
-                A2AError::internal("the context ended before it answered")
-            })?
-            .map_err(|reason| A2AError::internal(reason.to_string()))?;
-        Ok((*answer).clone())
+                .map_err(|reason| A2AError::internal(reason.to_string()))?;
+            Ok::<Answer, A2AError>((*answer).clone())
+        }
+        .await;
+        // Settle after the outcome, never instead of it: an answer already
+        // obtained stands even if settling it fails (logged), and a failed
+        // row stays behind the backfill cursor for a restart to retry.
+        if let Some(key) = &recorded {
+            let state = if result.is_ok() { "settled" } else { "failed" };
+            if let Err(error) = self.hub.settle_arrival(key, state).await {
+                tracing::warn!(%error, context = %context, "a recorded arrival could not be settled; its outcome stands");
+            }
+        }
+        result
     }
 }
 
@@ -1563,5 +1609,149 @@ mod tests {
         // includeArtifacts=false omits the field entirely, bucket or not (§3.1.4).
         let omitted = render_task(&task, None, false, vec![rendered]);
         assert!(omitted.artifacts.is_none());
+    }
+
+    /// What a no-bus send did to the hub's ingress door, in order: the
+    /// record-before-dispatch discipline a reconnecting platform's
+    /// backfill cursor depends on (before this, a `db_poll` restart
+    /// backfilled nothing, because no ingress row ever stood).
+    struct RecordingInbox {
+        log: Arc<std::sync::Mutex<Vec<String>>>,
+        key: Option<serde_json::Value>,
+        fail_turn: bool,
+        fail_record: bool,
+    }
+
+    #[async_trait]
+    impl Inbox for RecordingInbox {
+        async fn ask(
+            &self,
+            _context: ContextId,
+            _message: Canonical,
+        ) -> Result<tokio::sync::oneshot::Receiver<crate::channels::Reply>, crate::channels::Error>
+        {
+            self.log.lock().unwrap().push("ask".into());
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let reply = if self.fail_turn {
+                Err(Arc::<str>::from("the turn failed"))
+            } else {
+                Ok(Arc::new(Answer::new("a1", "the answer")))
+            };
+            let _ = tx.send(reply);
+            Ok(rx)
+        }
+
+        async fn watch(
+            &self,
+            _context: ContextId,
+            _message: Canonical,
+        ) -> Result<Watch, crate::channels::Error> {
+            Err(crate::channels::Error::Closed {
+                context: "recording".into(),
+            })
+        }
+
+        async fn follow(
+            &self,
+            _context: ContextId,
+            _message_id: &str,
+        ) -> Result<tokio::sync::oneshot::Receiver<crate::channels::Reply>, crate::channels::Error>
+        {
+            Err(crate::channels::Error::Closed {
+                context: "recording".into(),
+            })
+        }
+
+        async fn record_arrival(
+            &self,
+            _context: &ContextId,
+            _message: &Canonical,
+        ) -> tsukuyomi_core::Result<Option<serde_json::Value>> {
+            self.log.lock().unwrap().push("record".into());
+            if self.fail_record {
+                return Err(tsukuyomi_core::Error::Tool("the store is down".into()));
+            }
+            Ok(self.key.clone())
+        }
+
+        async fn settle_arrival(
+            &self,
+            _key: &serde_json::Value,
+            state: &str,
+        ) -> tsukuyomi_core::Result<()> {
+            self.log.lock().unwrap().push(format!("settle:{state}"));
+            Ok(())
+        }
+    }
+
+    fn recording_wire(
+        key: Option<serde_json::Value>,
+        fail_turn: bool,
+        fail_record: bool,
+    ) -> (Wire, Arc<std::sync::Mutex<Vec<String>>>) {
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let inbox = Arc::new(RecordingInbox {
+            log: Arc::clone(&log),
+            key,
+            fail_turn,
+            fail_record,
+        });
+        (Wire::trusted(inbox, "discord"), log)
+    }
+
+    /// The db_poll restart bug, pinned at the wire: without a bus, a send
+    /// records its arrival before dispatch and settles it after the
+    /// outcome (`settled` on an answer, `failed` on a turn error), so the
+    /// store cursor a reconnect backfills from exists; with no store
+    /// behind the hub nothing is settled; and a recording that fails
+    /// refuses the send before anything is dispatched.
+    #[tokio::test]
+    async fn a_no_bus_send_records_before_dispatch_and_settles_after_its_outcome() {
+        let key = serde_json::json!(["discord:#room", "discord:1"]);
+        let send = || Canonical::say("hello").identified("1");
+
+        let (wire, log) = recording_wire(Some(key.clone()), false, false);
+        let answer = wire.deliver("#room", send()).await.expect("answered");
+        match &answer.parts[0].content {
+            PartContent::Text(text) => assert_eq!(text, "the answer"),
+            other => panic!("the answer part: {other:?}"),
+        }
+        assert_eq!(
+            *log.lock().unwrap(),
+            ["record", "ask", "settle:settled"],
+            "recorded before dispatch, settled after the answer"
+        );
+
+        let (wire, log) = recording_wire(Some(key.clone()), true, false);
+        assert!(
+            wire.deliver("#room", send()).await.is_err(),
+            "a failed turn"
+        );
+        assert_eq!(
+            *log.lock().unwrap(),
+            ["record", "ask", "settle:failed"],
+            "a turn error settles the row failed, behind the cursor"
+        );
+
+        let (wire, log) = recording_wire(None, false, false);
+        wire.deliver("#room", send())
+            .await
+            .expect("answered with no store behind the hub");
+        assert_eq!(
+            *log.lock().unwrap(),
+            ["record", "ask"],
+            "no store: nothing recorded, nothing settled, the ask unchanged"
+        );
+
+        let (wire, log) = recording_wire(Some(key), false, true);
+        assert!(
+            wire.deliver("#room", send()).await.is_err(),
+            "an arrival that cannot be recorded is refused"
+        );
+        assert_eq!(
+            *log.lock().unwrap(),
+            ["record"],
+            "refused before dispatch: the hub was never asked"
+        );
     }
 }

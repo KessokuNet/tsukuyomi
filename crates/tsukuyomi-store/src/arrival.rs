@@ -188,23 +188,34 @@ impl Memories {
     /// with `prefix`, one per table that keeps arrivals.
     ///
     /// Two tables keep a platform arrival's id beside its conversation: the
-    /// bus record (`ingress`, 0019 — every arrival, when the bus carries
-    /// them) and the held declined arrivals (`arrival`, 0016). The newest
-    /// row of each, per conversation, is what a platform restarting after
-    /// downtime resumes from: everything that came after the newest stored
-    /// id is what it missed while it was down. A conversation can stand in
-    /// both tables (a declined arrival the bus also recorded), so a
-    /// conversation may answer twice — ids from different tables order by
-    /// the platform's own rule, not by row time, and choosing between them
-    /// is the caller's. Ordered `at` DESC within a table, so the first row
-    /// seen for a conversation is its newest there.
+    /// ingress record (`ingress`, 0019 — every arrival: written by the bus
+    /// consumer when the bus carries them, or in-process by the direct wire
+    /// under `db_poll`) and the held declined arrivals (`arrival`, 0016).
+    /// The newest row of each, per conversation, is what a platform
+    /// restarting after downtime resumes from: everything that came after
+    /// the newest stored id is what it missed while it was down. A `failed`
+    /// ingress row never sets that cursor — it stays behind it, so a
+    /// restart's backfill retries it (a re-record resets it to `received`).
+    /// The `arrival` table has no state column and is read as it stands. A
+    /// conversation can stand in both tables (a declined arrival ingress
+    /// also recorded), so a conversation may answer twice — ids from
+    /// different tables order by the platform's own rule, not by row time,
+    /// and choosing between them is the caller's. Ordered `at` DESC within
+    /// a table, so the first row seen for a conversation is its newest
+    /// there.
     pub async fn newest_arrivals(&self, prefix: &str) -> Result<Vec<(String, String)>> {
         let mut newest = Vec::new();
         for table in ["ingress", "arrival"] {
+            // Only the ingress query filters: `arrival` has no state column.
+            let state_filter = if table == "ingress" {
+                "AND state != 'failed' "
+            } else {
+                ""
+            };
             let query = format!(
                 "SELECT context, message_id FROM {table} \
                  WHERE string::starts_with(context, $p) \
-                 AND message_id IS NOT NONE ORDER BY at DESC;"
+                 AND message_id IS NOT NONE {state_filter}ORDER BY at DESC;"
             );
             let answers = self
                 .sql(&query, &[("p".into(), Value::String(prefix.to_string()))])

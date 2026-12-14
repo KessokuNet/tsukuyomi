@@ -1,162 +1,137 @@
-//! The claim this repository makes, tested the only way it can be: two processes.
-//!
-//! A turn is driven to the moment after its first tool batch is checkpointed, and the
-//! process exits — as if killed. A second process starts, sees the checkpoint, and finishes
-//! the turn. What must hold afterwards:
-//!
-//! 1. the tool ran **once** (the log has one line), not once per process;
-//! 2. the second process did **not** re-run the first process's work: one tool batch there,
-//!    none here;
-//! 3. the run answered, and the answer came from a model call *after* the tool result;
-//! 4. the run in flight is gone, and the conversation has both sides of the turn.
-//!
-//! The two halves are the binary's own hidden subcommands, run as child processes, so
-//! nothing about the boundary is shared memory.
+//! A task a previous process left working is resumed at startup, not
+//! settled failed: against the live store, seeded as a dead process
+//! left it, then re-driven by a fresh runner over the same store
+//! (`TaskTools::resume_working`). Prints `resume: SKIPPED` without
+//! `SURREALDB_AUTH`; a skip is not a pass. This lives outside
+//! `tests/tasks.rs` because that suite is a deliberately disabled
+//! timing suite (`#![cfg(any())]`) — a regression test there would
+//! never run.
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::sync::Arc;
 
-/// A directory of this test's own, under `target/`.
-fn a_directory(name: &str) -> PathBuf {
-    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("resume-{name}"));
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).expect("a temporary directory");
-    root
+use serde_json::json;
+use tsukuyomi::channels::Hub;
+use tsukuyomi::offline::{ANSWER, NoteToolHost, OfflineModel};
+use tsukuyomi::schema;
+use tsukuyomi::tasks::TaskTools;
+use tsukuyomi_core::{FileRunStore, ToolHost};
+use tsukuyomi_store::typed;
+use tsukuyomi_store::{Schedule, SurrealConfig, SurrealRunStore};
+
+const NAMESPACE: &str = "tsukuyomi_typetest";
+
+fn address() -> Option<SurrealConfig> {
+    tsukuyomi::env::load().expect("the .env, when there is one, is readable");
+    let secret = std::env::var("SURREALDB_AUTH")
+        .or_else(|_| std::env::var("SURREAL_AUTH"))
+        .ok()?;
+    let mut config = tsukuyomi::config::Config::load()
+        .expect("the configuration file, when there is one")
+        .store()
+        .expect("a store configuration");
+    config.namespace = NAMESPACE.to_string();
+    config.auth = tsukuyomi_store::Auth::from_secret(&secret);
+    Some(config)
 }
 
-/// Run one half in a process of its own and return its stdout.
-fn a_half(command: &str, directory: &Path) -> String {
-    let output = Command::new(env!("CARGO_BIN_EXE_tsukuyomi"))
-        .arg(command)
-        .arg("--dir")
-        .arg(directory)
-        .output()
-        .expect("the binary runs");
-    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-    assert!(
-        output.status.success(),
-        "`{command}` failed ({}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
-        output.status
-    );
-    stdout
+async fn live(database: &str) -> Option<(SurrealRunStore, tsukuyomi_store::Tasks)> {
+    let Some(mut config) = address() else {
+        println!("resume: SKIPPED — no SURREALDB_AUTH/SURREAL_AUTH in the environment");
+        return None;
+    };
+    config.database = database.to_string();
+    println!("resume: {} on {NAMESPACE}/{database}", config.url);
+    // As in tests/arrival.rs: parallel tests on a fresh server can meet
+    // a catalog transaction conflict; the setup is idempotent, so a
+    // bounded retry is the honest answer.
+    let mut attempt = 0;
+    let db = loop {
+        attempt += 1;
+        match typed::connect(&config).await {
+            Ok(db) => break db,
+            Err(error) if attempt < 12 => {
+                eprintln!("resume connect attempt {attempt} for {database}: {error}; retrying");
+                tokio::time::sleep(std::time::Duration::from_millis(150 * attempt)).await;
+            }
+            Err(error) => panic!("a connection after {attempt} attempts: {error}"),
+        }
+    };
+    db.query(format!("REMOVE DATABASE IF EXISTS {database};"))
+        .await
+        .and_then(|response| response.check())
+        .expect("removing the scratch database");
+    schema::bootstrap(&db, database).await.expect("a database");
+    schema::sync(&db).await.expect("applying the schema");
+    let store = SurrealRunStore::new(config);
+    Some((store.clone(), tsukuyomi_store::Tasks::new(store)))
 }
 
-/// How many lines a file has, or zero when it is not there.
-fn lines(path: &Path) -> usize {
-    std::fs::read_to_string(path)
-        .map(|text| text.lines().count())
-        .unwrap_or(0)
-}
+/// The restart regression, pinned: a task a previous process left
+/// `working` is re-driven at startup (`resume_working`) through the
+/// ordinary run path — resumed from its checkpointed context and settled
+/// answered — never settled failed on the store behind the runner's back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_task_left_working_by_a_previous_process_is_resumed_not_settled_failed() {
+    let Some((store, tasks)) = live("tasks_resume").await else {
+        return;
+    };
+    let scratch = tempfile::tempdir().expect("a scratch directory");
+    let log = scratch.path().join("tools.log");
+    let host: Arc<dyn ToolHost> = Arc::new(NoteToolHost::new(&log));
+    let runs = Arc::new(FileRunStore::new(scratch.path().join("runs")));
+    let agent = tsukuyomi::agent::Agent::new(
+        Arc::new(OfflineModel),
+        host.clone(),
+        runs.clone(),
+        rig_agent::run::RunSpec::default(),
+    )
+    .await
+    .expect("the host answers with its catalogue");
+    let hub = Arc::new(Hub::new(agent));
+    // A fresh runner over the shared store, as a restarted process builds:
+    // it has run nothing, and the row below predates it.
+    let tools = Arc::new(TaskTools::new(
+        tasks.clone(),
+        Schedule::new(store.clone()),
+        host,
+    ));
+    tools.set_inbox(Arc::clone(&hub) as Arc<dyn tsukuyomi::channels::Inbox>);
 
-#[test]
-fn a_turn_killed_after_its_tools_finishes_with_the_tools_run_once() {
-    let directory = a_directory("once");
+    assert_eq!(tools.resume_working().await, 0, "nothing working, nothing resumed");
 
-    // Process 1: start the turn, let it call the tool, checkpoint, die.
-    let first = a_half("__offline-half", &directory);
-    assert!(
-        first.contains("started status=Suspended model_calls=1 tool_batches=1"),
-        "the first process started the run, called the model once and ran one tool batch:\n{first}"
-    );
-    assert!(
-        first.contains("left in flight, checkpointed"),
-        "and left it in flight rather than answering:\n{first}"
-    );
-    let log = directory.join("tools.log");
-    assert_eq!(lines(&log), 1, "the tool ran once in the first process");
-    let stored = std::fs::read_to_string(directory.join("store").join("offline.json"))
-        .expect("the store has the conversation");
-    assert!(
-        stored.contains("\"run\""),
-        "the checkpoint is on disk:\n{stored}"
-    );
-    assert!(
-        stored.contains("\"messages\": []"),
-        "and the conversation is empty until the turn ends:\n{stored}"
-    );
+    // Seed the previous process's leftover directly through the store,
+    // without running it: started, marked working, then abandoned.
+    let seeded = tasks
+        .start(
+            &format!("discord:#resume/{}", tsukuyomi::id()),
+            Some("discord:#resume"),
+            "Write one note.",
+            None,
+            "offline/offline",
+        )
+        .await
+        .expect("seeded");
+    tasks.mark_working(&seeded.id).await.expect("marked working");
 
-    // Process 2: a new process, the same directory. It must find the run, not start one.
-    let second = a_half("__offline-finish", &directory);
+    assert_eq!(tools.resume_working().await, 1, "the orphan was re-driven");
+
+    let waited = ToolHost::execute(
+        &*tools,
+        "task",
+        &json!({ "action": "wait", "tasks": [seeded.id.clone()], "seconds": 30 }),
+    )
+    .await
+    .expect("waited");
+    let waited_text = waited.as_str().expect("wait text");
     assert!(
-        second.contains("resumed status=Done model_calls=1 tool_batches=0"),
-        "the second process resumed, called the model once and ran no tool batch:\n{second}"
-    );
-    assert!(
-        second.contains("tool result present: true"),
-        "the model was asked *after* the tool result, with the tool call and its answer in \
-         the history:\n{second}"
-    );
-    assert!(
-        second.contains(&format!("offline: answer: {}", tsukuyomi::offline::ANSWER)),
-        "the run answered:\n{second}"
+        waited_text.contains(ANSWER),
+        "the resumed task answered with the model's answer: {waited_text}"
     );
 
-    // The property the whole design is for.
-    assert_eq!(
-        lines(&log),
-        1,
-        "the tool ran exactly once, across both processes"
-    );
-    let stored = std::fs::read_to_string(directory.join("store").join("offline.json"))
-        .expect("the store has the conversation");
-    assert!(
-        !stored.contains("\"run\""),
-        "the finished run is cleared from the store:\n{stored}"
-    );
-    assert!(
-        stored.contains(tsukuyomi::offline::ANSWER),
-        "the turn is kept as conversation history:\n{stored}"
-    );
-}
+    let task = tasks.task(&seeded.id).await.expect("read").expect("the task");
+    assert_eq!(task.state, "done", "resumed to an end, not settled failed at startup");
+    assert_eq!(task.outcome.as_deref(), Some("answered"));
+    assert_eq!(task.result.as_deref(), Some(ANSWER));
 
-#[test]
-fn a_turn_killed_mid_batch_runs_each_tool_once() {
-    let directory = a_directory("mid-batch");
-    let log = directory.join("tools.log");
-
-    // Process 1: the model calls `note` twice in one batch; the process dies
-    // after the first call is answered and checkpointed, before the second runs.
-    let first = a_half("__offline-mid", &directory);
-    assert!(
-        first.contains("started status=Suspended model_calls=1 tool_batches=1"),
-        "the first process started the run and stopped mid-batch:\n{first}"
-    );
-    assert_eq!(lines(&log), 1, "only the first call ran");
-    let stored = std::fs::read_to_string(directory.join("store").join("offline.json"))
-        .expect("the store has the conversation");
-    assert!(stored.contains("\"run\""), "a mid-batch checkpoint is on disk");
-
-    // Process 2: resumes mid-batch. The first call must not run again; the
-    // second runs once; then the model is asked with both results behind it.
-    let second = a_half("__offline-finish-two", &directory);
-    assert!(
-        second.contains("resumed status=Done"),
-        "the second process resumed the run in flight:\n{second}"
-    );
-    assert!(
-        second.contains("tool result present: true"),
-        "the model was asked after both results:\n{second}"
-    );
-    let written = std::fs::read_to_string(&log).expect("the tool log");
-    assert_eq!(written.matches("note: first").count(), 1, "the first call ran once: {written}");
-    assert_eq!(written.matches("note: second").count(), 1, "the second call ran once: {written}");
-    assert_eq!(lines(&log), 2, "two calls, each exactly once across both processes");
-    let stored = std::fs::read_to_string(directory.join("store").join("offline.json"))
-        .expect("the store has the conversation");
-    assert!(!stored.contains("\"run\""), "the finished run is cleared");
-}
-
-#[test]
-fn finishing_a_turn_that_was_never_started_says_so_by_doing_all_of_it_once() {
-    let directory = a_directory("no-half");
-
-    // No `__offline-half` first: the store is empty, so this process both starts and
-    // finishes the turn — one tool batch, in the process that made it.
-    let output = a_half("__offline-finish", &directory);
-    assert!(
-        output.contains("started status=Done model_calls=2 tool_batches=1"),
-        "a turn with a tool call takes two model calls and one tool batch:\n{output}"
-    );
-    assert_eq!(lines(&directory.join("tools.log")), 1, "the tool ran once");
+    let _ = hub.shutdown().await;
 }

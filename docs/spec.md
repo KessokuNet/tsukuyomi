@@ -46,7 +46,10 @@ hub, and channels run their turns concurrently. The terminal and Discord (twilig
 mentions) are in-process wires; on (re)connect Discord backfills each known place — a
 context with stored arrivals — from its newest stored arrival id, oldest first, under a
 per-channel high-water mark the live path shares; a place never heard in has no watermark
-and is not enumerated. `[a2a]` adds the HTTP wire on the SDK's JSON-RPC and REST
+and is not enumerated. With the bus (`nats`) its consumer writes that stored arrival;
+under `db_poll` there is no bus and the trusted wire records ingress in-process instead —
+record-before-dispatch, settle-after-outcome, exactly the consumer's discipline — so the
+cursor holds with or without NATS, and a `failed` row stays behind it for a restart to retry. `[a2a]` adds the HTTP wire on the SDK's JSON-RPC and REST
 bindings, with OpenAI's `/v1` (models, Chat Completions, Responses) on the same listener.
 A turn that someone watches streams from the model: rig's provider stream, its fragments
 out on A2A `message/stream` and `/v1` SSE as they are produced. The agent has the channel
@@ -201,7 +204,12 @@ The first deployment puts the adapters inside the runtime process, so the signal
 `channels::Hub::deliver` — and the bus carries only the wake sources that are already outside
 it: alerts, T3 threads, pueue jobs, cron. An adapter that moves into its own process writes
 the row and publishes the reference, and the consumer routes it by context id into the same
-per-channel task. It is one consumer per bot, never one per channel.
+per-channel task. It is one consumer per bot, never one per channel. Where there is no bus
+at all (`db_poll`, or one that will not connect), the trusted wire keeps the same discipline
+in-process: it records the ingress row before dispatching to the hub and settles it after
+the outcome, so the stored-arrival cursor exists under either backend; the streamed
+`watch()` door stays unrecorded, its caller waiting on the connection as a sibling wire's
+does.
 
 ### Asking, calling, saving
 
@@ -262,6 +270,10 @@ a self-contained brief, keeps state and result in `child`, and routes completion
 starter. If the starter is not running, completion must still reach the bot rather than be
 lost. Stopping a child stops its descendants too. Scheduling and the exact completion-wake
 policy are not implemented yet; the existing `children` stub is a design, not a worker pool.
+A task still `starting`/`working` at a restart is re-driven at startup — its brief re-asked
+in its own context through the ordinary runner, so the driver resumes the checkpointed run
+and its end settles and wakes its parent as any task's does; it is no longer settled failed
+at startup.
 
 A running child can be steered instead of stopped and restarted: a message naming it lands
 in its conversation — read mid-turn at its next step boundary when the turn takes it, or

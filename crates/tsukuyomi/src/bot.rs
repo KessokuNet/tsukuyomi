@@ -237,8 +237,12 @@ async fn run_bot(
     // scheduler's backend decision — under `db_poll`, or when the bus will
     // not connect, there is no bus: trusted wires then ask the hub
     // directly (loudly logged below), which is today's in-process shape,
-    // never a silent bypass of a bus that claimed to be there. The
-    // consumer itself is spawned once the hub exists (below).
+    // never a silent bypass of a bus that claimed to be there. The direct
+    // wire records the arrival's ingress row in-process before dispatch
+    // and settles it after (`wire.rs`), mirroring the consumer — so a
+    // reconnecting platform's backfill cursor holds with or without NATS,
+    // and the ask is never a record-less bypass. The consumer itself is
+    // spawned once the hub exists (below).
     let bus: Option<Arc<crate::ingress::Bus>> = match backend {
         SchedulerBackend::Nats => {
             let url = config.bus_url();
@@ -313,35 +317,12 @@ async fn run_bot(
     // until the agent below is built — so it is assembled here with an
     // empty inbox cell and handed the hub once the hub exists (below).
     let task_store = tsukuyomi_store::Tasks::new(store.as_ref().clone());
-    // A task session lives in this process, so a row still `starting` or
-    // `working` at startup belongs to a previous one (this deployment runs
-    // one agent per store): settle it failed rather than leave it working
-    // forever, where it would also count against the concurrency cap.
-    match task_store.working().await {
-        Ok(orphans) => {
-            for orphan in orphans {
-                let id = orphan.id.clone();
-                match task_store
-                    .finish_failed(&id, "the bot restarted while this task was working")
-                    .await
-                {
-                    Ok(_) => tracing::warn!(
-                        task = %id,
-                        "a task left working by a previous run was settled failed"
-                    ),
-                    Err(error) => tracing::warn!(
-                        task = %id,
-                        %error,
-                        "a task left working by a previous run could not be settled"
-                    ),
-                }
-            }
-        }
-        Err(error) => tracing::warn!(
-            %error,
-            "the tasks left working by a previous run could not be read"
-        ),
-    }
+    // A row still `starting` or `working` here belongs to a previous
+    // process (this deployment runs one agent per store). It is not
+    // settled failed on the store: once the hub exists below, the runner
+    // re-drives it (`resume_working`), its checkpointed run resumes in
+    // its own context, and its end settles and wakes its parent through
+    // the ordinary path.
     let task_tools = Arc::new(
         crate::tasks::TaskTools::new(
             task_store,
@@ -409,6 +390,9 @@ async fn run_bot(
             .with_progress(Arc::clone(&poster) as Arc<dyn crate::channels::ProgressPoster>),
     );
     task_tools.set_inbox(Arc::clone(&hub) as Arc<dyn Inbox>);
+    // The hub exists and the platforms are not spawned yet: re-drive what
+    // a previous process left working, before anything new arrives.
+    task_tools.resume_working().await;
 
     // The model brief-carrying routine firings run their tasks on: the
     // configured profile's `provider/model`, or the offline dummy's name
