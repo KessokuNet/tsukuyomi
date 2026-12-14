@@ -11,8 +11,9 @@
 //! write as one [`transaction`]: the run's checkpoint or its end, the new entries, the count and
 //! the unread cursor, committed together or not at all. The transaction first checks that what
 //! was read is still so — the entry count and the run in flight — and throws if it is not, which
-//! writes nothing. That is compare-and-append, the contract rig-memory's stores keep, and it needs
-//! no session on the server, which the HTTP client does not have.
+//! writes nothing. That is compare-and-append, the contract rig-memory's stores keep. The
+//! transaction runs interactively over the WebSocket session (`transaction.rs`); over
+//! HTTP, which has no session, it falls back to one `BEGIN … COMMIT` batch.
 //!
 //! # Append-only
 //!

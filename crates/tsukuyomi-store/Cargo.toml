@@ -28,6 +28,9 @@ chrono.workspace = true
 
 [dev-dependencies]
 tokio.workspace = true
+# The embedded engine, dev-only (as in crates/tsukuyomi): the transaction
+# rollback test in transaction.rs runs over mem://, never a server.
+surrealdb = { workspace = true, features = ["kv-mem"] }
 
 [lints]
 workspace = true

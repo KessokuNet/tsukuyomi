@@ -332,15 +332,17 @@ The loop runs on `TypedRunStore` (`crates/tsukuyomi-store/src/runs.rs`), a `RunS
 `conversation`/`run`/`entry` through the 4.x SDK. `load` reads the run in flight and the
 transcript in one transaction. `save` reads what is stored, decides in Rust what to append, and
 sends the writes — the run's checkpoint (or its end), the entries past what is stored, the
-conversation's count and, when a turn ends, its unread cursor — as one `BEGIN … COMMIT` request
-(`transaction.rs`) that first checks the entry count and the run in flight are what it read, and
-writes nothing if they are not. The HTTP client has no server session, so the SDK's
-`Surreal::begin` is not available to it. Its root sign-in is a one-hour Bearer token (the
-SDK offers no per-request-Basic authentication for RPC sessions, verified against a
+conversation's count and, when a turn ends, its unread cursor — as one interactive SDK
+transaction (`transaction.rs`: `db.begin()` … `commit()` over the WebSocket session) that first
+checks the entry count and the run in flight are what it read, and writes nothing if they are
+not. Over HTTP, which has no server session and so no `Surreal::begin`, the same built
+statements still go out as one `BEGIN … COMMIT` batch. Its root sign-in is a one-hour Bearer
+token (the SDK offers no per-request-Basic authentication for RPC sessions, verified against a
 4.0.1 server: signin always returns a token, and a Basic header alone leaves the session
-anonymous), so `typed::connect` re-signs-in every 15 minutes from a loop it spawns
-itself — transport-agnostic, on the client it built, covering clones and future
-transports; the older `/sql` pair store sends Basic per request and expires nothing. The transcript is append-only:
+anonymous), so `typed::connect` re-signs-in every 15 minutes from a loop it spawns itself —
+transport-agnostic, on the client it built, covering clones and future transports (on WebSocket
+the SDK's own refresh-token retry is the long-session mechanism; this loop is a harmless belt
+there); the older `/sql` pair store sends Basic per request and expires nothing. The transcript is append-only:
 a save whose history is shorter than what is stored, or whose last stored message differs, is
 refused. The older `SurrealRunStore` (HTTP `/sql`, the `tsukuyomi_run`/`tsukuyomi_conversation`
 pair, not atomic) remains only because `place` is still read and written through it. The

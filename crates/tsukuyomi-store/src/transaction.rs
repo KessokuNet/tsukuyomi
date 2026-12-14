@@ -1,9 +1,15 @@
-//! A transaction that is one request.
+//! A transaction built first, then run as one unit.
 //!
-//! The SDK's `Surreal::begin` keeps a transaction open across calls, which needs a session the
-//! server holds; over HTTP there is none, and `begin` fails with "Method not found". SurrealQL
-//! has its own `BEGIN … COMMIT`, which the server runs as one unit wherever the statements came
-//! from. So a transaction here is built first and sent once:
+//! The builder below ([`Transaction`]: `bind`/`ensure`/`run` -> [`Slot`]) is the public
+//! shape callers write against, and it has not changed; what executes it has. Over
+//! WebSocket (and the embedded engine) the SDK's interactive transaction is available —
+//! `db.begin()`, statements on that handle, `commit()` — so [`transaction`] opens one,
+//! runs every built statement on it, and commits; a failed [`ensure`](Transaction::ensure)
+//! cancels it, and nothing it wrote survives. Over HTTP there is still no server session
+//! (`begin` fails with "Method not found"), so there the same built statements fall
+//! back to SurrealQL's own `BEGIN … COMMIT`, sent as one batch — which the server runs
+//! as one unit wherever the statements came from. Either way the unit is atomic and the
+//! [`Committed`] slots read the same. A transaction here is built first and sent once:
 //!
 //! ```ignore
 //! let mut done = transaction(&db, |tx| {
@@ -75,7 +81,14 @@ impl Transaction {
 
 /// A committed transaction's results.
 #[derive(Debug)]
-pub struct Committed(IndexedResults);
+pub enum Committed {
+    /// The `BEGIN … COMMIT` batch's one response: `BEGIN` is result 0, so a
+    /// statement's slot is its index in the response, as [`Slot`] numbers it.
+    Batch(IndexedResults),
+    /// One response per built statement, in build order: a statement's slot
+    /// is its position here plus one.
+    Interactive(Vec<IndexedResults>),
+}
 
 impl Committed {
     /// The result of the statement at `slot`.
@@ -84,16 +97,30 @@ impl Committed {
         R: SurrealValue,
         usize: QueryResult<R>,
     {
-        self.0
-            .take(slot.0)
-            .map_err(|error| Error::Store(format!("reading statement {}: {error}", slot.0)))
+        match self {
+            Committed::Batch(results) => results.take(slot.0).map_err(|error| {
+                Error::Store(format!("reading statement {}: {error}", slot.0))
+            }),
+            Committed::Interactive(responses) => responses
+                .get_mut(slot.0 - 1)
+                .ok_or_else(|| Error::Store(format!("reading statement {}: no such statement", slot.0)))?
+                .take(0)
+                .map_err(|error| Error::Store(format!("reading statement {}: {error}", slot.0))),
+        }
     }
 }
 
-/// Build a transaction with `build`, send it as one request, and hand back its results — or the
+/// Build a transaction with `build`, run it as one unit, and hand back its results — or the
 /// reason it was not committed, in which case nothing it held was written.
 ///
 /// `build` returns whatever it needs to carry out, typically the [`Slot`]s to read.
+///
+/// The run is interactive where the engine has a session — `db.begin()`, every statement
+/// on that handle, `commit()`, and `cancel()` on the first failure, so a failed
+/// [`ensure`](Transaction::ensure) surfaces its own refusal text and writes nothing.
+/// Where `begin` is refused (the HTTP engine, which has no session), the built statements
+/// go out as one `BEGIN … COMMIT` batch instead, with the refusal recovered from the
+/// batch's errors as before. Callers see one API either way.
 pub async fn transaction<C, T, F>(db: &Surreal<C>, build: F) -> Result<(Committed, T)>
 where
     C: Connection,
@@ -101,14 +128,62 @@ where
 {
     let mut tx = Transaction::default();
     let carried = build(&mut tx)?;
+    // `begin` takes the client by value; a clone shares its session, and
+    // the transaction handle carries that session for its statements.
+    match db.clone().begin().await {
+        Ok(open) => interactive(open, &tx, carried).await,
+        Err(_) => batch(db, &tx, carried).await,
+    }
+}
+
+/// The interactive run: every built statement on the open transaction, then commit.
+/// The first statement that fails — a thrown [`ensure`](Transaction::ensure) guard, a
+/// refused write — cancels the whole transaction, and its error is the refusal the
+/// caller gets.
+async fn interactive<C, T>(
+    open: surrealdb::method::Transaction<C>,
+    tx: &Transaction,
+    carried: T,
+) -> Result<(Committed, T)>
+where
+    C: Connection,
+{
+    let mut responses = Vec::with_capacity(tx.statements.len());
+    for statement in &tx.statements {
+        let query = statement.trim_end().trim_end_matches(';');
+        let outcome = open
+            .query(query)
+            .bind(tx.vars.clone())
+            .await
+            .and_then(|response| response.check());
+        match outcome {
+            Ok(response) => responses.push(response),
+            Err(error) => {
+                let _ = open.cancel().await;
+                return Err(Error::Store(error.to_string()));
+            }
+        }
+    }
+    match open.commit().await {
+        Ok(_) => Ok((Committed::Interactive(responses), carried)),
+        Err(error) => Err(Error::Store(error.to_string())),
+    }
+}
+
+/// The batch run, for an engine with no session: the built statements wrapped in
+/// SurrealQL's own `BEGIN … COMMIT`, sent once.
+async fn batch<C, T>(db: &Surreal<C>, tx: &Transaction, carried: T) -> Result<(Committed, T)>
+where
+    C: Connection,
+{
     let mut response = db
         .query(tx.script())
-        .bind(tx.vars)
+        .bind(tx.vars.clone())
         .await
         .map_err(|error| Error::Store(format!("sending the transaction: {error}")))?;
     let mut errors: Vec<_> = response.take_errors().into_iter().collect();
     if errors.is_empty() {
-        return Ok((Committed(response), carried));
+        return Ok((Committed::Batch(response), carried));
     }
     // When one statement fails, every other one reports that it was not executed. The one
     // that says why is the one that is not such a report.
@@ -143,6 +218,59 @@ mod tests {
             tx.script(),
             "BEGIN TRANSACTION;\nSELECT 1;\nIF !($a = 1) { THROW $refusal_0 };\nRETURN 3;\nCOMMIT TRANSACTION;"
         );
+    }
+
+    /// Over a local (embedded) engine, which has a session like the WebSocket one: a
+    /// failed ensure writes nothing and names its refusal, and the same transaction
+    /// with the guard holding commits and its slots read back. This is the
+    /// compare-and-write contract the run store's saves stand on — a silent partial
+    /// write here is a rewritten transcript there.
+    #[tokio::test]
+    async fn a_failed_ensure_rolls_everything_back() {
+        use surrealdb::types::{RecordId, Value};
+
+        let db = surrealdb::engine::any::connect("mem://")
+            .await
+            .expect("an in-memory engine");
+        db.use_ns("t").use_db("t")
+            .await
+            .expect("namespace and database");
+        // The table exists as the schema would make it, so reading a row
+        // back is a `None`, not a missing-table error.
+        db.query("DEFINE TABLE thing;")
+            .await
+            .expect("the table")
+            .check()
+            .expect("the table");
+        let id = RecordId::new("thing", "one");
+
+        let refused = transaction(&db, |tx| {
+            tx.bind("id", id.clone());
+            tx.ensure("false", "the conversation changed");
+            tx.run("CREATE $id SET note = 'x'");
+            Ok(())
+        })
+        .await;
+        let error = refused.expect_err("a failed ensure refuses the transaction");
+        assert!(
+            error.to_string().contains("the conversation changed"),
+            "the refusal names itself: {error}"
+        );
+        let kept: Option<Value> = db.select(id.clone()).await.expect("reading back");
+        assert!(kept.is_none(), "nothing was written: {kept:?}");
+
+        let (mut committed, made) = transaction(&db, |tx| {
+            tx.bind("id", id.clone());
+            tx.ensure("true", "the conversation changed");
+            let slot = tx.run("CREATE $id SET note = 'x' RETURN VALUE id");
+            Ok(slot)
+        })
+        .await
+        .expect("the guarded transaction commits");
+        let back: Option<RecordId> = committed.take(made).expect("the created id");
+        assert_eq!(back.as_ref(), Some(&id));
+        let kept: Option<Value> = db.select(id).await.expect("reading back");
+        assert!(kept.is_some(), "the committed row is there");
     }
 
     #[test]
