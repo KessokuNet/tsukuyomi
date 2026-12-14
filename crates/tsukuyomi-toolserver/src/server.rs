@@ -37,7 +37,7 @@
 use std::collections::HashMap;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -94,15 +94,43 @@ pub struct Server {
 }
 
 struct Shared {
-    host_name: String,
+    /// What this host calls itself, swappable by a reload. Read by snapshot: a greeting
+    /// clones it under the lock and drops the guard at once.
+    host_name: RwLock<String>,
     version: String,
-    token: Option<String>,
-    registry: Registry,
-    /// The known secret values this host adds to every session's masker: this process's
-    /// secret-named environment at start, what [`Server::with_secret_values`] was given
-    /// (this host's config file, from `main`), and the socket token once it is set. Held
+    /// The greeting token, set by `with_token` — including the one `serve_unix`
+    /// generates for itself, which may happen after a clone (a reload watcher, say)
+    /// already shares this state, so it cannot require a unique `Arc` the way the
+    /// other builder settings do.
+    token: RwLock<Option<String>>,
+    /// The catalog being served, swappable by a reload. A call snapshots the `Arc` it
+    /// starts with and runs entirely on it (a `python_codemode` script calling back
+    /// through the same registry included), even if a reload swaps mid-call; dropping
+    /// the old `McpHost` then cancels its children only once the last in-flight call
+    /// lets go of it.
+    registry: RwLock<Arc<Registry>>,
+    /// This process's secret-named environment, as at startup. Never swapped: it is
+    /// what this process is, not what its config file says.
+    base_masker: Arc<crate::mask::Masker>,
+    /// The known secrets this host's config file contributes: what
+    /// [`Server::with_secret_values`] was given at startup, replaced whole by a reload
+    /// from the fresh config — a removed MCP server's values drop out with it. Held
     /// only here, never logged: [`crate::mask::Masker`] prints a count, not a value.
-    masker: Arc<crate::mask::Masker>,
+    configured_masker: RwLock<Arc<crate::mask::Masker>>,
+}
+
+/// Read a lock, recovering the value if a writer panicked while holding it: a poisoned
+/// lock here would only mean a reload died mid-swap, and the serving state it guards is
+/// complete values, not a structure a panic can leave half-built.
+fn lock_read<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    lock.read().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Write a lock, recovering the value if a writer panicked while holding it; see
+/// [`lock_read`].
+fn lock_write<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    lock.write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 impl Server {
@@ -110,25 +138,26 @@ impl Server {
     pub fn new(host_name: impl Into<String>) -> Self {
         Self {
             shared: Arc::new(Shared {
-                host_name: host_name.into(),
+                host_name: RwLock::new(host_name.into()),
                 version: env!("CARGO_PKG_VERSION").to_string(),
-                token: None,
-                registry: Registry::builtin(),
-                masker: Arc::new(crate::mask::Masker::from_env_pairs(std::env::vars_os().map(
-                    |(name, value)| {
+                token: RwLock::new(None),
+                registry: RwLock::new(Arc::new(Registry::builtin())),
+                base_masker: Arc::new(crate::mask::Masker::from_env_pairs(
+                    std::env::vars_os().map(|(name, value)| {
                         (
                             name.to_string_lossy().into_owned(),
                             value.to_string_lossy().into_owned(),
                         )
-                    },
-                ))),
+                    }),
+                )),
+                configured_masker: RwLock::new(Arc::new(crate::mask::Masker::new())),
             }),
         }
     }
 
     /// Serve these tools instead of the built-ins.
-    pub fn with_registry(mut self, registry: Registry) -> Self {
-        self.shared_mut().registry = registry;
+    pub fn with_registry(self, registry: Registry) -> Self {
+        *lock_write(&self.shared.registry) = Arc::new(registry);
         self
     }
 
@@ -142,13 +171,8 @@ impl Server {
     ///
     /// The token joins this host's known secrets for masking: a command that prints the
     /// token file's contents gets `[secret]`, never the token.
-    pub fn with_token(mut self, token: impl Into<String>) -> Self {
-        let token = token.into();
-        let shared = self.shared_mut();
-        shared.masker = Arc::new(shared.masker.merged(&crate::mask::Masker::with_values([
-            token.clone(),
-        ])));
-        shared.token = Some(token);
+    pub fn with_token(self, token: impl Into<String>) -> Self {
+        *lock_write(&self.shared.token) = Some(token.into());
         self
     }
 
@@ -156,18 +180,75 @@ impl Server {
     /// values of the MCP servers' configured `env` in the host's config file, gathered
     /// by the caller with [`crate::mask::values_from_env_pairs`]. They are held for
     /// masking and never logged or sent anywhere.
-    pub fn with_secret_values(
-        mut self,
-        values: impl IntoIterator<Item = String>,
-    ) -> Self {
-        let masker = self.shared.masker.merged(&crate::mask::Masker::with_values(values));
-        self.shared_mut().masker = Arc::new(masker);
+    pub fn with_secret_values(self, values: impl IntoIterator<Item = String>) -> Self {
+        *lock_write(&self.shared.configured_masker) =
+            Arc::new(crate::mask::Masker::with_values(values));
         self
     }
 
     /// What this host calls itself.
-    pub fn host_name(&self) -> &str {
-        &self.shared.host_name
+    pub fn host_name(&self) -> String {
+        lock_read(&self.shared.host_name).clone()
+    }
+
+    /// The registry being served right now, as a snapshot a call can run on whole.
+    fn registry_snapshot(&self) -> Arc<Registry> {
+        Arc::clone(&lock_read(&self.shared.registry))
+    }
+
+    /// The masker for this host's own known secrets right now: the process environment
+    /// merged with the configured snapshot and, when one is set, the socket token.
+    /// Built fresh where needed — a call merges a session's shell environment over it —
+    /// and never held across an await: this value is a snapshot, not a guard.
+    fn effective_masker(&self) -> Arc<crate::mask::Masker> {
+        let configured = Arc::clone(&lock_read(&self.shared.configured_masker));
+        let token = lock_read(&self.shared.token).clone();
+        let mut masker = self.shared.base_masker.merged(&configured);
+        if let Some(token) = token {
+            masker = masker.merged(&crate::mask::Masker::with_values([token]));
+        }
+        Arc::new(masker)
+    }
+
+    /// Swap the serving state whole: the registry, the configured secrets (replaced,
+    /// not merged — values from removed MCP servers drop out, while the process
+    /// environment and the socket token always stay), and the host name when given.
+    ///
+    /// The swap itself is three lock writes and no await, so a call in flight keeps
+    /// running on the snapshot it started with; the next greeting, `tool.list` and call
+    /// see the new state.
+    pub fn reload(
+        &self,
+        registry: Registry,
+        secret_values: impl IntoIterator<Item = String>,
+        host_name: Option<String>,
+    ) {
+        let configured = crate::mask::Masker::with_values(secret_values);
+        let tools = registry.definitions().len();
+        *lock_write(&self.shared.registry) = Arc::new(registry);
+        *lock_write(&self.shared.configured_masker) = Arc::new(configured);
+        if let Some(host_name) = host_name {
+            *lock_write(&self.shared.host_name) = host_name;
+        }
+        tracing::info!(tools, "tool catalog reloaded");
+    }
+
+    /// Rebuild the serving state from `config` and swap it in: connect its MCP servers
+    /// first (the old registry keeps serving meanwhile — no gap), then [`Self::reload`]
+    /// with the config's [`crate::config::Config::configured_secrets`].
+    ///
+    /// A server that will not connect is left out and the rest still applies, exactly
+    /// as at startup (`McpHost::connect` logs and skips it). Returns the new catalog
+    /// size, for the caller's log line.
+    pub async fn reload_from_config(
+        &self,
+        config: &crate::config::Config,
+        host_name: Option<String>,
+    ) -> usize {
+        let registry = Registry::from_config(config).await;
+        let tools = registry.definitions().len();
+        self.reload(registry, config.configured_secrets(), host_name);
+        tools
     }
 
     fn shared_mut(&mut self) -> &mut Shared {
@@ -196,8 +277,8 @@ impl Server {
         // Only this user may connect, and only this user may read the token: either alone
         // would do, and neither is assumed.
         std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600))?;
-        let token = match &self.shared.token {
-            Some(token) => token.clone(),
+        let token = match lock_read(&self.shared.token).clone() {
+            Some(token) => token,
             None => random_token()?,
         };
         let token_path = token_path(socket);
@@ -392,7 +473,8 @@ impl Server {
             });
             return Ok(None);
         }
-        if let Some(expected) = &self.shared.token
+        let expected = lock_read(&self.shared.token).clone();
+        if let Some(expected) = &expected
             && token.as_deref() != Some(expected.as_str())
         {
             let _ = frames.send(Frame::Bye {
@@ -412,13 +494,15 @@ impl Server {
             session.shell_env.clone(),
             frames.clone(),
         );
+        let host_name = self.host_name();
+        let registry = self.registry_snapshot();
         let _ = frames.send(Frame::Welcome {
             protocol: PROTOCOL,
             uid: current_uid(),
             pots: self.shared.version.clone(),
             commands: commands(),
-            host_name: Some(self.shared.host_name.clone()),
-            tools: self.shared.registry.definitions(),
+            host_name: Some(host_name),
+            tools: registry.definitions(),
         });
         Ok(Some((session, env)))
     }
@@ -436,10 +520,12 @@ impl Server {
         } = call;
         // This session's masker: the host's known values over the shell environment the
         // client greeted with. One per call, over the same values the registry masks
-        // with, plus this host's config file and socket token.
+        // with, plus this host's config file and socket token. Both this and the
+        // registry below are snapshots taken here: a reload mid-call swaps what the
+        // next call sees, never what this one is running on.
+        let registry = self.registry_snapshot();
         let masker = Arc::new(
-            self.shared
-                .masker
+            self.effective_masker()
                 .merged(&crate::mask::masker_for_session(&session.shell_env)),
         );
         let (events, mut streamed) = mpsc::unbounded_channel::<(crate::tools::Stream, String)>();
@@ -488,7 +574,7 @@ impl Server {
         let binary_reply = matches!(method.as_str(), "readBinaryFile" | "readHandleBytes");
 
         let outcome = tokio::select! {
-            outcome = self.dispatch(id, &method, args, &session, &env, Some(&events)) => outcome,
+            outcome = Self::dispatch(&registry, id, &method, args, &session, &env, Some(&events)) => outcome,
             _ = cancel => Err(ToolError::execution("aborted", "the call was cancelled")),
         };
         drop(events);
@@ -524,9 +610,10 @@ impl Server {
         in_flight.lock().await.remove(&id);
     }
 
-    /// The method table.
+    /// The method table, over the registry snapshot the call started with. No
+    /// receiver: everything it needs arrives as an argument, the snapshot included.
     async fn dispatch(
-        &self,
+        registry: &Registry,
         id: u64,
         method: &str,
         args: Option<Value>,
@@ -535,7 +622,7 @@ impl Server {
         events: Option<&EventSender>,
     ) -> Result<Value, ToolError> {
         match method {
-            "tool.list" => serde_json::to_value::<Vec<ToolDef>>(self.shared.registry.definitions())
+            "tool.list" => serde_json::to_value::<Vec<ToolDef>>(registry.definitions())
                 .map_err(|error| ToolError::protocol(format!("the tool list: {error}"))),
             "tool.call" => {
                 let args = args.unwrap_or_else(|| json!({}));
@@ -547,10 +634,7 @@ impl Server {
                     Some(arguments) => arguments.clone(),
                     None => json!({}),
                 };
-                self.shared
-                    .registry
-                    .call(name, &arguments, session, events)
-                    .await
+                registry.call(name, &arguments, session, events).await
             }
             // the environment surface: a runtime in a container, or on another machine,
             // asks the host to be its `ExecutionEnv`.
@@ -607,4 +691,43 @@ async fn answers(socket: &Path) -> bool {
         tokio::time::timeout(Duration::from_millis(500), UnixStream::connect(socket)).await,
         Ok(Ok(_))
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A reload replaces the configured secrets whole: a value from a config that is
+    /// gone stops being masked (it is no longer this host's secret to keep), the new
+    /// config's values are masked, and the host name follows the reload. Merging
+    /// instead of replacing would keep masking a removed server's secrets forever.
+    #[test]
+    fn a_reload_replaces_the_configured_secrets_and_the_host_name() {
+        let server =
+            Server::new("before").with_secret_values(["old-configured-secret".to_string()]);
+        assert_eq!(
+            server
+                .effective_masker()
+                .mask("say old-configured-secret aloud"),
+            "say [secret] aloud"
+        );
+
+        server.reload(
+            Registry::builtin(),
+            ["new-configured-secret".to_string()],
+            Some("after".to_string()),
+        );
+
+        let masker = server.effective_masker();
+        assert_eq!(
+            masker.mask("say new-configured-secret aloud"),
+            "say [secret] aloud"
+        );
+        assert_eq!(
+            masker.mask("say old-configured-secret aloud"),
+            "say old-configured-secret aloud",
+            "the old configured value dropped out with the reload"
+        );
+        assert_eq!(server.host_name(), "after");
+    }
 }

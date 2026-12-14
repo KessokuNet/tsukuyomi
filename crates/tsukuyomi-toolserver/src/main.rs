@@ -7,15 +7,18 @@
 //! tsukuyomi-toolserver --config FILE        read the host's name and MCP servers from FILE
 //! ```
 //!
+//! In socket mode, `SIGWINCH` and `SIGHUP` re-read that config file and swap the host
+//! name, the MCP catalog and the configured masked values live, without dropping the
+//! socket or its token. A `--stdio` process is one ssh-launched connection, so it
+//! watches no signals: there, a hangup is a disconnect, not a reload.
+//!
 //! Nothing on stdout but the wire in `--stdio` mode: everything a person might want to read
 //! goes to stderr.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::Parser;
-use std::sync::Arc;
 
-use tsukuyomi_toolserver::mcp::McpHost;
 use tsukuyomi_toolserver::{Config, Registry, Server};
 
 #[derive(Debug, Parser)]
@@ -60,35 +63,14 @@ async fn main() -> stable_eyre::Result<()> {
 
     let host_name = arguments
         .host
+        .clone()
         .or_else(|| config.host_name.clone())
         .unwrap_or_else(machine_name);
 
-    let mut registry = Registry::builtin();
-    if !config.mcp.is_empty() {
-        let mcp = McpHost::connect(&config.mcp).await;
-        registry = registry.with_mcp(Arc::new(mcp));
-    }
-    // The values this host's config file hands its MCP servers under secret-shaped
-    // names are known secrets here: masked in tool output, never logged. Only the
-    // names decide; see `mask::values_from_env_pairs`. An HTTP server's bearer token
-    // is one too, from whichever place (variable or file) its config names it: read
-    // again here only to be gathered for masking, never logged.
-    let mut configured_secrets = tsukuyomi_toolserver::mask::values_from_env_pairs(
-        config
-            .mcp
-            .iter()
-            .flat_map(|server| server.env.iter())
-            .map(|(name, value)| (name.clone(), value.clone())),
-    );
-    configured_secrets.extend(
-        config
-            .mcp
-            .iter()
-            .filter_map(|server| server.bearer_token().ok().flatten()),
-    );
+    let registry = Registry::from_config(&config).await;
     let server = Server::new(host_name.clone())
         .with_registry(registry)
-        .with_secret_values(configured_secrets);
+        .with_secret_values(config.configured_secrets());
 
     if arguments.stdio {
         tracing::info!("tsukuyomi tool server {host_name}: serving one client on stdin and stdout");
@@ -97,13 +79,148 @@ async fn main() -> stable_eyre::Result<()> {
 
     let socket = arguments
         .socket
+        .clone()
         .or_else(|| config.socket.clone())
         .unwrap_or_else(default_socket);
     tracing::info!(
         "tsukuyomi tool server {host_name}: listening on {}",
         socket.display()
     );
+    // Socket mode only: a reload signal re-reads the config and swaps the serving
+    // state live. (`--stdio` returned above — there a hangup is a disconnect.)
+    let reloading = server.clone();
+    let config_flag = arguments.config.clone();
+    let host_flag = arguments.host.clone();
+    let socket_flag = arguments.socket.clone();
+    let serving_socket = socket.clone();
+    tokio::spawn(async move {
+        watch_reloads(
+            reloading,
+            config_flag,
+            host_flag,
+            socket_flag,
+            serving_socket,
+        )
+        .await;
+    });
     server.serve_unix(&socket).await
+}
+
+/// Watch for reload signals and re-read the configuration on each, until the process
+/// ends. One loop, awaiting each reload before the next signal is taken, so reloads
+/// never overlap: two signals in flight become two sequential re-reads of the file as
+/// it then stands.
+///
+/// `SIGWINCH` is what a container reload sends (`podman kill --signal=WINCH` from a
+/// Quadlet `ExecReload`, reaching this process directly as PID 1), `SIGHUP` is the
+/// bare-metal/systemd equivalent — the bot's convention. Tokio spells SIGWINCH
+/// `window_change`.
+async fn watch_reloads(
+    server: Server,
+    config_flag: Option<PathBuf>,
+    host_flag: Option<String>,
+    socket_flag: Option<PathBuf>,
+    serving_socket: PathBuf,
+) {
+    let mut winch =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change()).ok();
+    let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
+    if winch.is_none() && hup.is_none() {
+        tracing::warn!(
+            "could not watch for reload signals; the configuration cannot be re-read live"
+        );
+        return;
+    }
+    loop {
+        tokio::select! {
+            _ = wait_signal(&mut winch) => {
+                tracing::info!("WINCH: reloading the configuration");
+                reload_config(&server, &config_flag, &host_flag, &socket_flag, &serving_socket).await;
+            }
+            _ = wait_signal(&mut hup) => {
+                tracing::info!("HUP: reloading the configuration");
+                reload_config(&server, &config_flag, &host_flag, &socket_flag, &serving_socket).await;
+            }
+        }
+    }
+}
+
+/// Wait for one delivery of `signal`; pending forever when the handler could not be
+/// installed, so that signal's arm simply never fires.
+async fn wait_signal(signal: &mut Option<tokio::signal::unix::Signal>) {
+    match signal {
+        Some(signal) => {
+            signal.recv().await;
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
+/// The configuration a reload would apply, resolved as startup resolved it, and the
+/// file it came from (named for the log line).
+///
+/// A `--config` flag names a file this run was told to use, so its going missing is an
+/// error like any other: the reload is refused whole. Without the flag, the default
+/// file is loaded when it is there — one appearing after startup is picked up — and
+/// its absence is simply the default configuration.
+fn fresh_config(config_flag: &Option<PathBuf>) -> stable_eyre::Result<(Config, PathBuf)> {
+    if let Some(path) = config_flag {
+        return Ok((Config::load(path)?, path.clone()));
+    }
+    match Config::default_path() {
+        Some(path) if path.exists() => Ok((Config::load(&path)?, path)),
+        Some(path) => Ok((Config::default(), path)),
+        None => Ok((Config::default(), PathBuf::from("(no default config path)"))),
+    }
+}
+
+/// One reload: re-read the config file and swap what it describes into the running
+/// server.
+///
+/// Any failure to load refuses the reload whole — the running registry, masker and
+/// host name stand untouched, never half-applied. The socket and its token never
+/// change on a reload: a config naming a different socket is logged restart-required
+/// and the listener keeps serving the old one. The host name is the `--host` flag's
+/// when given, else the fresh config's, else this machine's name.
+async fn reload_config(
+    server: &Server,
+    config_flag: &Option<PathBuf>,
+    host_flag: &Option<String>,
+    socket_flag: &Option<PathBuf>,
+    serving_socket: &Path,
+) {
+    let (fresh, source) = match fresh_config(config_flag) {
+        Ok(fresh) => fresh,
+        Err(error) => {
+            tracing::warn!(
+                why = format!("{error:#}"),
+                "configuration reload refused; keeping the running configuration"
+            );
+            return;
+        }
+    };
+    let host_name = host_flag
+        .clone()
+        .or_else(|| fresh.host_name.clone())
+        .unwrap_or_else(machine_name);
+    let configured_socket = socket_flag
+        .clone()
+        .or_else(|| fresh.socket.clone())
+        .unwrap_or_else(default_socket);
+    if configured_socket != serving_socket {
+        tracing::warn!(
+            serving = %serving_socket.display(),
+            configured = %configured_socket.display(),
+            "the configuration changed the socket; restart-required: still serving the old socket"
+        );
+    }
+    let tools = server.reload_from_config(&fresh, Some(host_name)).await;
+    tracing::info!(
+        config = %source.display(),
+        mcp_servers = fresh.mcp.len(),
+        tools,
+        "configuration reloaded"
+    );
 }
 
 /// Log to stderr, at `RUST_LOG`, or `info` when it says nothing.

@@ -719,7 +719,7 @@ today are not yet a complete bot-definition format:
 | webhook wake | `[webhook]` present (the section is the opt-in, as with `[discord]`) and a bearer token named by `env` or `file`; no listen of its own — `/wake` is served on the `[a2a]` listener, behind the webhook token, not the A2A one; absent section, no endpoint; a tokenless endpoint on a non-loopback shared address is refused (the `[a2a]` rule), and a section with no `[a2a]` listen to share is refused at start. `POST /wake` inserts a `webhook`-reason wake for the named place and answers `202` with its id |
 | provider token | where the token is, never the token: `env = "VAR"` for a variable, `file = "/path"` for a file another program keeps it in — one of the two, never both, and a provider that reaches an endpoint and names neither is refused rather than guessed at |
 | database auth | `SURREALDB_AUTH` or `SURREAL_AUTH`, and never the config file: the file is committed; the HTTP path accepts Basic/Bearer forms, the typed root-sign-in path does not yet accept Bearer tokens; a root sign-in token lives one hour (no server flag extends it, and the SDK has no per-request-Basic path for RPC sessions), so `typed::connect` re-signs-in every 15 minutes in the background — inside `connect`, on a timer no caller owns (the 2026-12-14 incident: untouched, every store call 401s from ~63 minutes after start) |
-| toolserver settings | `--config`, or `$XDG_CONFIG_HOME/tsukuyomi/toolserver.toml` (falling back under `~/.config`), with host name, socket and host-local MCP definitions |
+| toolserver settings | `--config`, or `$XDG_CONFIG_HOME/tsukuyomi/toolserver.toml` (falling back under `~/.config`), with host name, socket and host-local MCP definitions; in socket mode the file is re-read live on `SIGWINCH`/`SIGHUP` (see Reloading) |
 | tool transport | `--socket` or `--stdio`; with `XDG_RUNTIME_DIR`, the server defaults to `tsukuyomi-tools.sock` there |
 | ACP bridge | `TSUKUYOMI_POTS_URL`, `TSUKUYOMI_POTS_TOKEN`, prefix/room/timeout and `TSUKUYOMI_TOOLS`, with corresponding flags |
 | `tsk` client | `--url`/`TSK_URL` (default `http://127.0.0.1:7420`) and `--token`/`TSK_TOKEN`, flags winning; `ask`'s context defaults to `$USER` (else `tsk`), the ACP shim's to the working directory |
@@ -746,6 +746,24 @@ Deployment wiring: a Quadlet unit's `[Service]` section takes
 is named `systemd-<unit>` unless `ContainerName=` says otherwise; tini is PID 1 and forwards
 the signal to the bot), and bare metal takes `ExecReload=/bin/kill -WINCH $MAINPID`
 (`-HUP` likewise).
+
+The toolserver takes the same two signals in socket mode (`Server::reload_from_config`,
+watched in its `main`): `SIGWINCH`/`SIGHUP` re-reads the `--config` file, or the default
+`toolserver.toml` when there is none (a file appearing after startup is picked up), reconnects
+the MCP servers it names — an unreachable one is left out, as at startup — and swaps three
+things live: the tool catalog, the configured mask values (a removed server's secrets drop
+out; the process environment and the socket token always stay), and the host name (`--host`
+wins over the file's, the file's over the machine's). A file that does not parse, or a named
+`--config` that has gone missing, refuses the reload whole — the running catalog stands
+untouched. The socket and its token never change on a reload: a changed socket in the file is
+logged restart-required and the old listener keeps serving. A call in flight finishes on the
+catalog it started with; a client greeted before the reload keeps that welcome catalog, and
+what was added reaches it through `tool.list`. Its deployment wiring is
+`ExecReload=/bin/kill -HUP $MAINPID` bare-metal, and Quadlet
+`ExecReload=/usr/bin/podman kill --signal=HUP systemd-<unit>` in `[Service]` — the toolserver
+container runs the binary directly as PID 1, no tini, so the signal lands on it.
+`--stdio` instances watch no signals: an ssh-launched per-connection process reads a hangup
+as a disconnect.
 
 ## What deliberately waits
 

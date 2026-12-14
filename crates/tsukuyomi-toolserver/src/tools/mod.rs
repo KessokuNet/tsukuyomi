@@ -358,6 +358,17 @@ impl Registry {
         ])
     }
 
+    /// The registry a config describes: the built-ins plus every MCP server it names.
+    ///
+    /// The one construction path startup and reload share, so the two cannot drift.
+    /// An empty `mcp` list is just the built-ins: `connect` of nothing is an empty host
+    /// and `with_mcp` then adds nothing.
+    pub async fn from_config(config: &crate::config::Config) -> Self {
+        Self::builtin().with_mcp(std::sync::Arc::new(
+            crate::mcp::McpHost::connect(&config.mcp).await,
+        ))
+    }
+
     /// A registry of `tools`, each with its definition resolved once.
     fn of(tools: Vec<Box<dyn Tool>>) -> Self {
         Self {

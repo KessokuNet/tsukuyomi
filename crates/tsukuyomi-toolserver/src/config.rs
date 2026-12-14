@@ -78,6 +78,27 @@ impl Config {
         Ok(toml::from_str(&text)?)
     }
 
+    /// The secret-shaped values this config hands its MCP servers: the values of every
+    /// server's secret-named `env` pairs, and each server's bearer token where one is
+    /// readable. These are known secrets here, gathered for masking and never logged;
+    /// only the names decide which `env` values qualify. Startup and reload share this
+    /// one gathering, so a value stops being masked exactly when its server leaves the
+    /// config.
+    pub fn configured_secrets(&self) -> Vec<String> {
+        let mut secrets = crate::mask::values_from_env_pairs(
+            self.mcp
+                .iter()
+                .flat_map(|server| server.env.iter())
+                .map(|(name, value)| (name.clone(), value.clone())),
+        );
+        secrets.extend(
+            self.mcp
+                .iter()
+                .filter_map(|server| server.bearer_token().ok().flatten()),
+        );
+        secrets
+    }
+
     /// The file a run picks up without being told: `$XDG_CONFIG_HOME/tsukuyomi/toolserver.toml`.
     pub fn default_path() -> Option<PathBuf> {
         if let Some(config) = std::env::var_os("XDG_CONFIG_HOME") {

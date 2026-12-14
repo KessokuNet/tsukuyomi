@@ -224,6 +224,7 @@ And one working rule, in `AGENTS.md`: one cargo job at a time, through pueue.
 | `memory`, artifact tools, `use`, legacy wake/routine/form/page/context tools | memory + artifact tools (`memory.rs`); wake/routine tools exist (Timers row) | Partial — `use`/`form`/`page`/`context`/`turn_page` absent |
 | MCP over stdio | `tsukuyomi-toolserver` | Runs |
 | MCP over HTTP | toolserver `McpHost` streamable-HTTP transport (rmcp), bearer token by env/file name, same masking choke point as stdio | Runs — `tests/mcp.rs` loopback fake endpoint |
+| MCP config hot reload | toolserver socket mode: `SIGWINCH`/`SIGHUP` watcher (`main.rs`) re-reads `--config`/default `toolserver.toml`, reconnects MCP servers and swaps catalog, configured mask values and host name live via `Server::reload_from_config`; an unparseable file is refused whole, socket and token never change (a changed socket logs restart-required); `--stdio` watches no signals | Runs at the seam — integration-tested (`tests/mcp.rs` reload on a running socket, incl. removal); signal delivery itself not live-smoked in CI |
 | Environment RPC | `tsukuyomi-toolserver` | Runs |
 | Secret masking in tool output | `mask.rs` known-value + shape layers at the registry and server choke points, streamed chunks included | Runs — `tests/masking.rs` |
 

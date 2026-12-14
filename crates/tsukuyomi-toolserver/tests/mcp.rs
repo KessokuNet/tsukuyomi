@@ -483,3 +483,149 @@ async fn the_greeting_carries_the_mcp_tools_too() {
     drop(connection);
     task.abort();
 }
+
+/// The names in a `tool.list` answer.
+fn listed_tool_names(listed: &Value) -> Vec<String> {
+    listed
+        .as_array()
+        .expect("tool.list answers a list")
+        .iter()
+        .map(|tool| tool["name"].as_str().expect("a name").to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_reload_swaps_the_catalog_and_host_name_live_on_a_running_socket() {
+    use std::time::Duration;
+    use tsukuyomi_toolhost::{Connection, Hello};
+    use tsukuyomi_toolserver::{Config, Server};
+
+    if std::process::Command::new("python3")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        eprintln!("no python3 on this host: the MCP reload test is skipped");
+        return;
+    }
+
+    let socket_dir = scratch("reload-socket");
+    let socket = socket_dir.join("tools.sock");
+    let server = Server::new("before");
+    let reloading = server.clone();
+    let serving = socket.clone();
+    let task = tokio::spawn(async move {
+        let _ = server.serve_unix(&serving).await;
+    });
+    for _ in 0..500 {
+        if socket.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let connection = Connection::connect(&socket, Hello::default())
+        .await
+        .expect("the host greets");
+    assert_eq!(
+        connection.welcome().host_name.as_deref(),
+        Some("before"),
+        "the greeting names the host as it was"
+    );
+    let listed = connection
+        .call("tool.list", None, Duration::from_secs(30))
+        .await
+        .expect("tool.list");
+    assert!(
+        !listed_tool_names(&listed).contains(&"fake.echo".to_string()),
+        "no MCP server, no fake.echo: {:?}",
+        listed_tool_names(&listed)
+    );
+
+    // The reload the signal watcher performs: connect the fake server and swap it in
+    // under a new host name, on the socket already being served.
+    let (_directory, mcp_config) = fake("reload");
+    let config = Config {
+        host_name: None,
+        socket: None,
+        mcp: vec![mcp_config],
+    };
+    reloading
+        .reload_from_config(&config, Some("after".to_string()))
+        .await;
+
+    // The connection greeted before the reload is still coherent: it lists and calls
+    // the new catalog, though its welcome was the old one.
+    let listed = connection
+        .call("tool.list", None, Duration::from_secs(30))
+        .await
+        .expect("tool.list after the reload");
+    assert!(
+        listed_tool_names(&listed).contains(&"fake.echo".to_string()),
+        "the reload added fake.echo to the live catalog: {:?}",
+        listed_tool_names(&listed)
+    );
+    let answer = connection
+        .call(
+            "tool.call",
+            Some(json!({"name": "fake.echo", "arguments": {"text": "hi"}})),
+            Duration::from_secs(30),
+        )
+        .await
+        .expect("a call to the reloaded server's tool");
+    assert_eq!(answer, json!("echo: hi"));
+
+    // A new connection is greeted as the host now is.
+    let reconnected = Connection::connect(&socket, Hello::default())
+        .await
+        .expect("the host greets again");
+    assert_eq!(
+        reconnected.welcome().host_name.as_deref(),
+        Some("after"),
+        "the greeting names the reloaded host"
+    );
+    let greeted: Vec<String> = reconnected
+        .welcome()
+        .tools
+        .iter()
+        .map(|tool| tool.name.clone())
+        .collect();
+    assert!(
+        greeted.contains(&"fake.echo".to_string()),
+        "the greeting carries the reloaded catalog: {greeted:?}"
+    );
+    drop(reconnected);
+
+    // Removal works the same way: an empty config reloads back to the built-ins, and
+    // a `None` host name leaves the current one standing.
+    reloading.reload_from_config(&Config::default(), None).await;
+    let listed = connection
+        .call("tool.list", None, Duration::from_secs(30))
+        .await
+        .expect("tool.list after the removal");
+    assert_eq!(
+        listed_tool_names(&listed),
+        [
+            "read",
+            "write",
+            "edit",
+            "grep",
+            "find",
+            "bash",
+            "python_codemode"
+        ],
+        "the catalog is the built-ins again"
+    );
+    let reconnected = Connection::connect(&socket, Hello::default())
+        .await
+        .expect("the host greets after the removal");
+    assert_eq!(
+        reconnected.welcome().host_name.as_deref(),
+        Some("after"),
+        "a reload with no host name keeps the standing one"
+    );
+    drop(reconnected);
+
+    drop(connection);
+    task.abort();
+}
