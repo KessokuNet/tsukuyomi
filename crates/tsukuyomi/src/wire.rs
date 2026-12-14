@@ -52,12 +52,12 @@ use std::sync::Arc;
 
 use a2a::{
     A2AError, AgentCard, Artifact, AuthenticationInfo, CancelTaskRequest,
-    DeleteTaskPushNotificationConfigRequest,
-    GetExtendedAgentCardRequest, GetTaskPushNotificationConfigRequest, GetTaskRequest,
-    ListTaskPushNotificationConfigsRequest, ListTaskPushNotificationConfigsResponse,
-    ListTasksRequest, ListTasksResponse, Message, Part, PartContent, Role, SendMessageRequest,
-    SendMessageResponse, StreamResponse, SubscribeToTaskRequest, Task, TaskArtifactUpdateEvent,
-    TaskPushNotificationConfig, TaskState, TaskStatus, TaskStatusUpdateEvent,
+    DeleteTaskPushNotificationConfigRequest, GetExtendedAgentCardRequest,
+    GetTaskPushNotificationConfigRequest, GetTaskRequest, ListTaskPushNotificationConfigsRequest,
+    ListTaskPushNotificationConfigsResponse, ListTasksRequest, ListTasksResponse, Message, Part,
+    PartContent, Role, SendMessageRequest, SendMessageResponse, StreamResponse,
+    SubscribeToTaskRequest, Task, TaskArtifactUpdateEvent, TaskPushNotificationConfig, TaskState,
+    TaskStatus, TaskStatusUpdateEvent,
 };
 use a2a_server::{RequestHandler, ServiceParams};
 use async_trait::async_trait;
@@ -65,7 +65,8 @@ use futures::StreamExt;
 use futures::stream::{self, BoxStream};
 
 use crate::channels::{
-    ADDRESSED_METADATA_KEY, Answer, CompactError, ContextId, Inbox, Message as Canonical, PERSON_METADATA_KEY, Watch,
+    ADDRESSED_METADATA_KEY, Answer, CompactError, ContextId, Inbox, Message as Canonical,
+    PERSON_METADATA_KEY, Watch,
 };
 use crate::streaming::{Framer, TurnEvent};
 
@@ -394,11 +395,7 @@ impl Wire {
 
     /// The turn consuming `message` in `wire_context`, publish-first on a bus
     /// wire as [`Wire::answer`] always was, a direct ask without one.
-    async fn run_turn(
-        &self,
-        wire_context: &str,
-        message: Canonical,
-    ) -> Result<Answer, A2AError> {
+    async fn run_turn(&self, wire_context: &str, message: Canonical) -> Result<Answer, A2AError> {
         let context = self.context(wire_context)?;
         // Publish-first on a bus wire: the arrival goes on the stream, the
         // consumer records it and is the sole hand-over to the hub, and this
@@ -408,7 +405,8 @@ impl Wire {
         // wires, tests).
         let slot = if self.bus.is_some() {
             let id = message.message_id.clone().unwrap_or_default();
-            let slot = self.hub
+            let slot = self
+                .hub
                 .follow(context.clone(), &id)
                 .await
                 .map_err(|error| {
@@ -470,11 +468,13 @@ fn parts(message: &Message) -> Result<Vec<crate::channels::Part>, A2AError> {
                     source: crate::channels::FileSource::Bytes(bytes.clone()),
                 })
             }
-            PartContent::Url(url) => crate::channels::PartContent::File(crate::channels::FilePart {
-                name: part.filename.clone(),
-                mime_type: part.media_type.clone(),
-                source: crate::channels::FileSource::Uri(url.clone()),
-            }),
+            PartContent::Url(url) => {
+                crate::channels::PartContent::File(crate::channels::FilePart {
+                    name: part.filename.clone(),
+                    mime_type: part.media_type.clone(),
+                    source: crate::channels::FileSource::Uri(url.clone()),
+                })
+            }
         };
         converted.push(crate::channels::Part {
             content,
@@ -625,11 +625,7 @@ fn artifact(
 /// answer as the answer artifact's closing chunk; `Failed` never reaches
 /// here (the wire ends failed runs itself, with the reason as the status
 /// message), and renders as the answer artifact closing empty.
-fn render(
-    event: &TurnEvent,
-    task_id: &str,
-    context_id: &str,
-) -> Result<StreamResponse, A2AError> {
+fn render(event: &TurnEvent, task_id: &str, context_id: &str) -> Result<StreamResponse, A2AError> {
     match event {
         TurnEvent::Chunk {
             artifact: kind,
@@ -641,10 +637,7 @@ fn render(
             let metadata = call_id.as_ref().map(|id| {
                 HashMap::from([
                     ("callId".to_string(), serde_json::Value::String(id.clone())),
-                    (
-                        "tool".to_string(),
-                        serde_json::Value::String(kind.name()),
-                    ),
+                    ("tool".to_string(), serde_json::Value::String(kind.name())),
                 ])
             });
             Ok(artifact(
@@ -787,13 +780,11 @@ pub(crate) fn bucket_artifact(
             Part::raw(held.to_vec())
         }
     } else {
-        omitted = Some(
-            if bytes.is_none() {
-                "the artifact's bytes could not be read back".to_string()
-            } else {
-                format!("over the {INLINE_ARTIFACT_BYTES}-byte inline cap")
-            },
-        );
+        omitted = Some(if bytes.is_none() {
+            "the artifact's bytes could not be read back".to_string()
+        } else {
+            format!("over the {INLINE_ARTIFACT_BYTES}-byte inline cap")
+        });
         Part::text(format!(
             "{artifact_id} ({}, {size} bytes of {content_type}): not included",
             row.name.as_deref().unwrap_or("(no name)"),
@@ -818,13 +809,19 @@ pub(crate) fn bucket_artifact(
         ("inline".to_string(), serde_json::Value::Bool(inlined)),
     ]);
     if let Some(source) = &row.source {
-        metadata.insert("source".to_string(), serde_json::Value::String(source.clone()));
+        metadata.insert(
+            "source".to_string(),
+            serde_json::Value::String(source.clone()),
+        );
     }
     if let Some(by) = &row.by {
         metadata.insert("by".to_string(), serde_json::Value::String(by.clone()));
     }
     if let Some(reason) = omitted {
-        metadata.insert("bytesOmitted".to_string(), serde_json::Value::String(reason));
+        metadata.insert(
+            "bytesOmitted".to_string(),
+            serde_json::Value::String(reason),
+        );
     }
     Artifact {
         artifact_id,
@@ -839,7 +836,12 @@ pub(crate) fn bucket_artifact(
 /// Whether a content type names JSON: `application/json`, a `+json` suffix,
 /// parameters (`; charset=…`) aside.
 fn is_json(content_type: &str) -> bool {
-    let bare = content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    let bare = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
     bare == "application/json" || bare.ends_with("+json")
 }
 
@@ -901,21 +903,18 @@ fn render_task(
     let history = match history_length {
         Some(0) => None,
         _ => Some(vec![{
-        let mut message = Message::new(Role::User, vec![Part::text(task.brief.clone())]);
-        message.context_id = Some(task.context.clone());
-        // A forked task carries its parent's reference: history[0] is the
-        // brief, and the parent rides in metadata for the caller that
-        // wants the chain (native shape: `<parent>/<sub>` + history).
-        if let Some(parent) = &task.parent {
-            let mut metadata = HashMap::new();
-            metadata.insert(
-                "referenceTaskIds".to_string(),
-                serde_json::json!([parent]),
-            );
-            message.metadata = Some(metadata);
-        }
-        message
-    }])
+            let mut message = Message::new(Role::User, vec![Part::text(task.brief.clone())]);
+            message.context_id = Some(task.context.clone());
+            // A forked task carries its parent's reference: history[0] is the
+            // brief, and the parent rides in metadata for the caller that
+            // wants the chain (native shape: `<parent>/<sub>` + history).
+            if let Some(parent) = &task.parent {
+                let mut metadata = HashMap::new();
+                metadata.insert("referenceTaskIds".to_string(), serde_json::json!([parent]));
+                message.metadata = Some(metadata);
+            }
+            message
+        }]),
     };
     Task {
         id: task.id.clone(),
@@ -1000,7 +999,7 @@ impl RequestHandler for Wire {
             Some(size) => {
                 return Err(A2AError::invalid_params(format!(
                     "pageSize must be between 1 and 100 inclusive, got {size}"
-                )))
+                )));
             }
         };
         check_history_length(request.history_length)?;
@@ -1027,7 +1026,10 @@ impl RequestHandler for Wire {
         let mut rows: Vec<_> = rows
             .into_iter()
             .filter(|row| {
-                request.context_id.as_deref().is_none_or(|context| row.context == context)
+                request
+                    .context_id
+                    .as_deref()
+                    .is_none_or(|context| row.context == context)
                     && request
                         .status
                         .as_ref()
@@ -1140,9 +1142,7 @@ impl RequestHandler for Wire {
         if let Some(authentication) = &request.authentication
             && authentication.scheme.trim().is_empty()
         {
-            return Err(A2AError::invalid_params(
-                "authentication needs a scheme",
-            ));
+            return Err(A2AError::invalid_params("authentication needs a scheme"));
         }
         if tasks
             .task_row(&request.task_id)
@@ -1336,7 +1336,10 @@ mod tests {
         );
         let converted = parts(&message).expect("files are converted, not refused");
         assert_eq!(converted.len(), 3);
-        assert_eq!(converted[0].content, crate::channels::PartContent::Text("look".into()));
+        assert_eq!(
+            converted[0].content,
+            crate::channels::PartContent::Text("look".into())
+        );
         assert_eq!(
             converted[1].content,
             crate::channels::PartContent::File(crate::channels::FilePart {
@@ -1350,14 +1353,15 @@ mod tests {
             crate::channels::PartContent::File(crate::channels::FilePart {
                 name: Some("y.gif".into()),
                 mime_type: Some("image/gif".into()),
-                source: crate::channels::FileSource::Uri(
-                    "https://example.invalid/y.gif".into()
-                ),
+                source: crate::channels::FileSource::Uri("https://example.invalid/y.gif".into()),
             })
         );
         let oversize = Message::new(
             Role::User,
-            vec![Part::raw(vec![0u8; crate::channels::MAX_INLINE_FILE_BYTES + 1])],
+            vec![Part::raw(vec![
+                0u8;
+                crate::channels::MAX_INLINE_FILE_BYTES + 1
+            ])],
         );
         let refused = parts(&oversize).expect_err("over-cap raw bytes are refused");
         assert!(refused.to_string().contains("over the"), "{refused}");
@@ -1412,7 +1416,8 @@ mod tests {
         let db = surrealdb::engine::any::connect("memory")
             .await
             .expect("an in-memory database");
-        db.use_ns("tsukuyomi").use_db("kaguya")
+        db.use_ns("tsukuyomi")
+            .use_db("kaguya")
             .await
             .expect("selecting the test database");
         crate::schema::bootstrap(&db, "kaguya")
@@ -1420,7 +1425,9 @@ mod tests {
             .expect("a database");
         // As in tests/artifacts.rs: an embedded engine has no global
         // bucket, so sync with the memory backend substituted (0029).
-        crate::schema::sync_memory_bucket(&db).await.expect("applying the schema");
+        crate::schema::sync_memory_bucket(&db)
+            .await
+            .expect("applying the schema");
         let artifacts = Artifacts::new(db.clone());
 
         // The task's conversation, with its brief as the first entry: what a

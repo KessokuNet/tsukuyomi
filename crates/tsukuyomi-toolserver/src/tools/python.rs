@@ -119,6 +119,34 @@ def _read():
     return json.loads(line)
 
 _next = [0]
+
+def _call_tool(name, arguments=None):
+    _next[0] += 1
+    _send({"id": _next[0], "name": name,
+           "arguments": {} if arguments is None else arguments})
+    reply = _read()
+    if reply is None:
+        raise RuntimeError("the tool host went away")
+    if reply.get("ok"):
+        return reply.get("result")
+    raise RuntimeError(reply.get("error"))
+
+class _Namespace:
+    # One MCP server's tools, reached as tools.<server>.<tool>(...): the
+    # dotted spelling codemode scripts are trained to write. Attribute
+    # access here sends the full dotted name; the flattened spelling
+    # (tools.<server>_<tool>) is resolved by the registry, in the one
+    # place that knows the real names.
+    def __init__(self, prefix):
+        self._prefix = prefix
+    def __getattr__(self, name):
+        if name.startswith("_"):
+            raise AttributeError(name)
+        full = self._prefix + "." + name
+        def call(arguments=None):
+            return _call_tool(full, arguments)
+        return call
+
 class _Tools:
     def __init__(self, help_entries):
         self._help = help_entries
@@ -127,16 +155,17 @@ class _Tools:
     def __getattr__(self, name):
         if name.startswith("_"):
             raise AttributeError(name)
+        names = [entry.get("name") for entry in self._help
+                 if isinstance(entry, dict)]
+        # A name that is itself a tool stays a flat call (tools.read);
+        # any other name a help entry starts with is a server namespace
+        # (tools.frankfurter.list_currencies).
+        if name not in names and any(
+                isinstance(known, str) and known.startswith(name + ".")
+                for known in names):
+            return _Namespace(name)
         def call(arguments=None):
-            _next[0] += 1
-            _send({"id": _next[0], "name": name,
-                   "arguments": {} if arguments is None else arguments})
-            reply = _read()
-            if reply is None:
-                raise RuntimeError("the tool host went away")
-            if reply.get("ok"):
-                return reply.get("result")
-            raise RuntimeError(reply.get("error"))
+            return _call_tool(name, arguments)
         return call
 
 def _run_one(request):
@@ -223,7 +252,12 @@ struct Worker {
 static POOL: OnceLock<TokioMutex<Pool>> = OnceLock::new();
 
 fn pool() -> &'static TokioMutex<Pool> {
-    POOL.get_or_init(|| TokioMutex::new(Pool { idle: VecDeque::new(), live: 0 }))
+    POOL.get_or_init(|| {
+        TokioMutex::new(Pool {
+            idle: VecDeque::new(),
+            live: 0,
+        })
+    })
 }
 
 /// Run one script on a pooled worker. The toolserver's own registry answers the
@@ -243,7 +277,9 @@ pub(crate) async fn run(
         )));
     }
     let given = arguments.get("arguments").cloned().unwrap_or(Value::Null);
-    let timeout = args.optional_number("timeout")?.unwrap_or(DEFAULT_TIMEOUT_SECONDS);
+    let timeout = args
+        .optional_number("timeout")?
+        .unwrap_or(DEFAULT_TIMEOUT_SECONDS);
     if !timeout.is_finite() || timeout <= 0.0 || timeout > MAX_TIMEOUT_SECONDS {
         return Err(ToolError::protocol(format!(
             "timeout must be a finite number of seconds up to {MAX_TIMEOUT_SECONDS}"
@@ -261,7 +297,16 @@ pub(crate) async fn run(
         })
         .collect();
     let mut worker = acquire(session).await?;
-    let outcome = drive(&mut worker, registry, session, code, given, help, Duration::from_secs_f64(timeout)).await;
+    let outcome = drive(
+        &mut worker,
+        registry,
+        session,
+        code,
+        given,
+        help,
+        Duration::from_secs_f64(timeout),
+    )
+    .await;
     match &outcome {
         Ok(_) => release(worker).await,
         Err(_) => retire(worker).await,
@@ -324,10 +369,24 @@ async fn drive(
     let request = json!({"id": 1, "code": code, "arguments": args, "help": help});
     let request_bytes = format!("{request}\n").into_bytes();
     if request_bytes.len() > MAX_FRAME_BYTES {
-        return Err(ToolError::execution("python_codemode", format!("the run request is {} bytes; the most allowed is {MAX_FRAME_BYTES}", request_bytes.len())));
+        return Err(ToolError::execution(
+            "python_codemode",
+            format!(
+                "the run request is {} bytes; the most allowed is {MAX_FRAME_BYTES}",
+                request_bytes.len()
+            ),
+        ));
     }
-    worker.stdin.write_all(&request_bytes).await.map_err(|error| execution("writing the run request to Python", error))?;
-    worker.stdin.flush().await.map_err(|error| execution("flushing the run request to Python", error))?;
+    worker
+        .stdin
+        .write_all(&request_bytes)
+        .await
+        .map_err(|error| execution("writing the run request to Python", error))?;
+    worker
+        .stdin
+        .flush()
+        .await
+        .map_err(|error| execution("flushing the run request to Python", error))?;
     let mut logs: Vec<String> = Vec::new();
     let mut calls = 0usize;
     let deadline = tokio::time::Instant::now() + timeout;
@@ -336,13 +395,37 @@ async fn drive(
         let received = tokio::time::timeout(remaining, worker.lines.recv()).await;
         let line = match received {
             Ok(Some(line)) => line,
-            Ok(None) => return Err(ToolError::execution("python_codemode", "Python ended without a result".to_string())),
-            Err(_) => return Err(ToolError::execution("timeout", format!("the script ran past {} seconds and was killed", timeout.as_secs_f64()))),
+            Ok(None) => {
+                return Err(ToolError::execution(
+                    "python_codemode",
+                    "Python ended without a result".to_string(),
+                ));
+            }
+            Err(_) => {
+                return Err(ToolError::execution(
+                    "timeout",
+                    format!(
+                        "the script ran past {} seconds and was killed",
+                        timeout.as_secs_f64()
+                    ),
+                ));
+            }
         };
         if line.len() > MAX_FRAME_BYTES {
-            return Err(ToolError::execution("python_codemode", format!("Python sent a frame of {} bytes; the most allowed is {MAX_FRAME_BYTES}", line.len())));
+            return Err(ToolError::execution(
+                "python_codemode",
+                format!(
+                    "Python sent a frame of {} bytes; the most allowed is {MAX_FRAME_BYTES}",
+                    line.len()
+                ),
+            ));
         }
-        let frame: Value = serde_json::from_str(&line).map_err(|error| ToolError::execution("python_codemode", format!("Python sent unparseable output: {error}")))?;
+        let frame: Value = serde_json::from_str(&line).map_err(|error| {
+            ToolError::execution(
+                "python_codemode",
+                format!("Python sent unparseable output: {error}"),
+            )
+        })?;
         if let Some(message) = frame.get("log").and_then(Value::as_str) {
             if logs.len() < MAX_LOGS {
                 logs.push(message.chars().take(MAX_LOG_CHARS).collect());
@@ -352,7 +435,10 @@ async fn drive(
         if frame.get("name").is_some() {
             calls += 1;
             if calls > MAX_CALLS {
-                return Err(ToolError::execution("python_codemode", format!("the script made more than {MAX_CALLS} tool calls")));
+                return Err(ToolError::execution(
+                    "python_codemode",
+                    format!("the script made more than {MAX_CALLS} tool calls"),
+                ));
             }
             let id = frame.get("id").cloned().unwrap_or(Value::Null);
             let name = frame["name"].as_str().unwrap_or_default().to_string();
@@ -367,10 +453,24 @@ async fn drive(
             };
             let reply_bytes = format!("{reply}\n").into_bytes();
             if reply_bytes.len() > MAX_FRAME_BYTES {
-                return Err(ToolError::execution("python_codemode", format!("a tool answer is {} bytes; the most allowed is {MAX_FRAME_BYTES}", reply_bytes.len())));
+                return Err(ToolError::execution(
+                    "python_codemode",
+                    format!(
+                        "a tool answer is {} bytes; the most allowed is {MAX_FRAME_BYTES}",
+                        reply_bytes.len()
+                    ),
+                ));
             }
-            worker.stdin.write_all(&reply_bytes).await.map_err(|error| execution("answering Python's tool call", error))?;
-            worker.stdin.flush().await.map_err(|error| execution("flushing Python's tool answer", error))?;
+            worker
+                .stdin
+                .write_all(&reply_bytes)
+                .await
+                .map_err(|error| execution("answering Python's tool call", error))?;
+            worker
+                .stdin
+                .flush()
+                .await
+                .map_err(|error| execution("flushing Python's tool answer", error))?;
             continue;
         }
         if let Some(error) = frame.get("error").and_then(Value::as_str) {
@@ -382,7 +482,10 @@ async fn drive(
                 other => other.to_string(),
             };
             if text.chars().count() > MAX_RESULT_CHARS {
-                return Err(ToolError::execution("python_codemode", format!("the script's result is over {MAX_RESULT_CHARS} characters")));
+                return Err(ToolError::execution(
+                    "python_codemode",
+                    format!("the script's result is over {MAX_RESULT_CHARS} characters"),
+                ));
             }
             let mut body = text;
             if !logs.is_empty() {
@@ -391,7 +494,10 @@ async fn drive(
             }
             return Ok(Value::String(body));
         }
-        return Err(ToolError::execution("python_codemode", "Python sent a frame this host does not understand".to_string()));
+        return Err(ToolError::execution(
+            "python_codemode",
+            "Python sent a frame this host does not understand".to_string(),
+        ));
     }
 }
 
@@ -426,7 +532,9 @@ async fn start_worker(session: &Session) -> Result<Worker, ToolError> {
     let script = write_script(&format!("{RUNNER}\n"))?;
     let mut command = Command::new("/usr/bin/python3");
     command
-        .arg("-I").arg("-u").arg(&script)
+        .arg("-I")
+        .arg("-u")
+        .arg(&script)
         .current_dir(&session.cwd)
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
@@ -435,23 +543,35 @@ async fn start_worker(session: &Session) -> Result<Worker, ToolError> {
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
-    let mut child = command.spawn().map_err(|error| ToolError::execution("spawn_error", format!("starting Python: {error}")))?;
+    let mut child = command.spawn().map_err(|error| {
+        ToolError::execution("spawn_error", format!("starting Python: {error}"))
+    })?;
     let stdin = child.stdin.take().expect("spawned with a stdin");
     let stdout = child.stdout.take().expect("spawned with a stdout");
     let (tx, rx) = mpsc::unbounded_channel();
     forward(stdout, tx);
-    Ok(Worker { child, stdin, lines: rx, runtime: tokio::runtime::Handle::current() })
+    Ok(Worker {
+        child,
+        stdin,
+        lines: rx,
+        runtime: tokio::runtime::Handle::current(),
+    })
 }
 
 /// Write the runner program to a private temp file a worker executes at startup.
 fn write_script(program: &str) -> Result<std::path::PathBuf, ToolError> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let path = std::env::temp_dir().join(format!("tsukuyomi-python-runner-{}-{}.py", std::process::id(), COUNTER.fetch_add(1, Ordering::Relaxed)));
-    std::fs::write(&path, program).map_err(|error| ToolError::execution("io", format!("writing the Python runner: {error}")))?;
+    let path = std::env::temp_dir().join(format!(
+        "tsukuyomi-python-runner-{}-{}.py",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::write(&path, program).map_err(|error| {
+        ToolError::execution("io", format!("writing the Python runner: {error}"))
+    })?;
     Ok(path)
 }
-
 
 /// `python_codemode`, as [`Registry`](super::Registry) serves it.
 ///
@@ -473,10 +593,13 @@ impl Tool for PythonCodeMode {
     ) -> RunFuture<'a> {
         // Reached only if something calls the entry directly instead of through
         // `Registry::call`, which intercepts `python_codemode` and passes itself.
-        Box::pin(async { Err(ToolError::protocol("python_codemode must be called through the registry")) })
+        Box::pin(async {
+            Err(ToolError::protocol(
+                "python_codemode must be called through the registry",
+            ))
+        })
     }
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -520,7 +643,11 @@ mod tests {
         )
         .await
         .expect("the third script runs");
-        assert_eq!(third.as_str(), Some(pid.as_str()), "the same worker process answered both");
+        assert_eq!(
+            third.as_str(),
+            Some(pid.as_str()),
+            "the same worker process answered both"
+        );
     }
 
     #[tokio::test]

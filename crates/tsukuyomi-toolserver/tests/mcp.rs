@@ -42,11 +42,19 @@ for line in sys.stdin:
             "name": "echo",
             "description": "say it back",
             "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]},
+        }, {
+            "name": "list_currencies",
+            "description": "list the currencies",
+            "inputSchema": {"type": "object", "properties": {}},
         }]}})
     elif method == "tools/call":
         arguments = message["params"].get("arguments") or {}
+        if message["params"].get("name") == "list_currencies":
+            text = "currencies: USD, EUR, JPY"
+        else:
+            text = "echo: " + str(arguments.get("text"))
         send({"jsonrpc": "2.0", "id": identifier, "result": {
-            "content": [{"type": "text", "text": "echo: " + str(arguments.get("text"))}],
+            "content": [{"type": "text", "text": text}],
         }})
     else:
         send({"jsonrpc": "2.0", "id": identifier, "error": {"code": -32601, "message": "no such method"}})
@@ -128,6 +136,97 @@ async fn an_mcp_child_is_started_and_its_tools_proxied() {
         .await
         .expect("a proxied call");
     assert_eq!(answer, Value::String("echo: hi".to_string()));
+}
+
+#[tokio::test]
+async fn a_codemode_script_calls_a_dotted_mcp_tool_by_its_flattened_name() {
+    // Regression (live on kaguya, 2026-12-14): through python_codemode,
+    // `tools.frankfurter_list_currencies({})` failed with "no such tool:
+    // frankfurter_list_currencies" while the direct dotted call worked.
+    // Provider tool-name grammars forbid dots, so a model flattening
+    // `<server>.<tool>` writes `<server>_<tool>` — and nothing resolved it
+    // back to the registered name. `list_currencies` keeps its own
+    // underscore, as real MCP tool names do, so only the first split is
+    // the registered one.
+    if std::process::Command::new("python3")
+        .arg("--version")
+        .output()
+        .is_err()
+        || !std::path::Path::new("/usr/bin/python3").exists()
+    {
+        eprintln!("no python3 on this host: the codemode dotted-name test is skipped");
+        return;
+    }
+
+    let (_directory, config) = fake("codemode-flattened");
+    let host = Arc::new(McpHost::connect(&[config]).await);
+    let registry = Registry::builtin().with_mcp(Arc::clone(&host));
+    let session = Session::new("/var/tmp");
+
+    // The registry resolves the flattened spelling at dispatch...
+    let direct = registry
+        .call("fake_list_currencies", &json!({}), &session, None)
+        .await
+        .expect("the flattened name resolves");
+    assert_eq!(
+        direct,
+        Value::String("currencies: USD, EUR, JPY".to_string())
+    );
+
+    // ...and through a real python_codemode script (the executor path):
+    // the bridge sends the flattened name verbatim and the registry,
+    // the one place that knows the real names, resolves it.
+    let answer = registry
+        .call(
+            "python_codemode",
+            &json!({"code": "return tools.fake_list_currencies({})", "timeout": 10}),
+            &session,
+            None,
+        )
+        .await
+        .expect("the codemode script runs");
+    assert_eq!(
+        answer,
+        Value::String("currencies: USD, EUR, JPY".to_string())
+    );
+}
+
+#[tokio::test]
+async fn a_codemode_script_calls_a_dotted_mcp_tool_by_namespace() {
+    // Regression (live on kaguya, 2026-12-14): the namespace spelling
+    // `tools.frankfurter.list_currencies({})` failed with "'function'
+    // object has no attribute 'list_currencies'" — the runner handed back
+    // a flat callable for the server name, and a function has no tools.
+    // A known server prefix is now a namespace whose attributes send the
+    // full dotted name.
+    if std::process::Command::new("python3")
+        .arg("--version")
+        .output()
+        .is_err()
+        || !std::path::Path::new("/usr/bin/python3").exists()
+    {
+        eprintln!("no python3 on this host: the codemode namespace test is skipped");
+        return;
+    }
+
+    let (_directory, config) = fake("codemode-namespace");
+    let host = Arc::new(McpHost::connect(&[config]).await);
+    let registry = Registry::builtin().with_mcp(Arc::clone(&host));
+    let session = Session::new("/var/tmp");
+
+    let answer = registry
+        .call(
+            "python_codemode",
+            &json!({"code": "return tools.fake.list_currencies({})", "timeout": 10}),
+            &session,
+            None,
+        )
+        .await
+        .expect("the codemode script runs");
+    assert_eq!(
+        answer,
+        Value::String("currencies: USD, EUR, JPY".to_string())
+    );
 }
 
 #[tokio::test]
@@ -213,7 +312,9 @@ async fn fake_http_connection(
 
     let identifier = message.get("id").cloned();
     let response = match (message.get("method").and_then(Value::as_str), identifier) {
-        (_, None) => "HTTP/1.1 202 Accepted\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string(),
+        (_, None) => {
+            "HTTP/1.1 202 Accepted\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
+        }
         (Some("initialize"), Some(identifier)) => {
             let version = message
                 .pointer("/params/protocolVersion")
@@ -325,7 +426,9 @@ async fn an_http_mcp_server_is_listed_and_called_through_the_registry() {
     let authorizations = authorizations.lock().expect("the recorded authorizations");
     assert!(
         !authorizations.is_empty()
-            && authorizations.iter().all(|seen| seen == "Bearer http-test-token"),
+            && authorizations
+                .iter()
+                .all(|seen| seen == "Bearer http-test-token"),
         "every request carried the token the config named by file: {authorizations:?}"
     );
     drop(authorizations);

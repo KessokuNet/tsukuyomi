@@ -424,7 +424,8 @@ impl Registry {
         arguments: &'a Value,
         session: &'a Session,
         events: Option<&'a EventSender>,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, ToolError>> + Send + 'a>> {
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, ToolError>> + Send + 'a>>
+    {
         // `python_codemode` is dispatched here rather than through its entry, so
         // the runner receives this registry — the catalog a script calls through
         // is exactly the one the model was offered, MCP tools included. This
@@ -447,6 +448,48 @@ impl Registry {
         })
     }
 
+    /// The entry a call to `name` runs: the tool registered under exactly that
+    /// name, or the tool whose registered name is the one-level alias below.
+    ///
+    /// MCP tools are registered as `<server>.<tool>`, but dots are not valid in
+    /// provider tool-name grammars, so a model names such a tool through
+    /// `python_codemode` by flattening the dot to an underscore:
+    /// `tools.frankfurter_list_currencies(...)` for `frankfurter.list_currencies`.
+    /// Python attribute access can never produce the dot in one segment either.
+    /// Resolution lives here, the one place that knows the real names, so the
+    /// wire and a codemode script get the same aliases and the Python bridge
+    /// can stay dumb. When no exact match exists, each underscore is tried as
+    /// the dot from left to right — replacing the first underscore, then the
+    /// second, and so on — and the first split that names a registered tool
+    /// wins. Splitting at the first underscore is the natural flattening
+    /// (`<server>` rarely contains one, `<tool>` often does); later splits
+    /// simply do not match unless a server name itself carries an
+    /// underscore. Only one underscore is ever replaced, and names are not
+    /// case-folded: they are case-sensitive everywhere else in the system.
+    fn entry_for(&self, name: &str) -> Option<&Entry> {
+        if let Some(entry) = self
+            .entries
+            .iter()
+            .find(|entry| entry.definition.name == name)
+        {
+            return Some(entry);
+        }
+        for (index, _) in name.match_indices('_') {
+            if index == 0 || index + 1 >= name.len() {
+                continue;
+            }
+            let candidate = format!("{}.{}", &name[..index], &name[index + 1..]);
+            if let Some(entry) = self
+                .entries
+                .iter()
+                .find(|entry| entry.definition.name == candidate.as_str())
+            {
+                return Some(entry);
+            }
+        }
+        None
+    }
+
     async fn call_entry(
         &self,
         name: &str,
@@ -455,9 +498,7 @@ impl Registry {
         events: Option<&EventSender>,
     ) -> Result<Value, ToolError> {
         let entry = self
-            .entries
-            .iter()
-            .find(|entry| entry.definition.name == name)
+            .entry_for(name)
             .ok_or_else(|| ToolError::protocol(format!("no such tool: {name}")))?;
         entry.tool.call(session, arguments, events).await
     }
