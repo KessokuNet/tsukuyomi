@@ -36,8 +36,13 @@ use tsukuyomi_store::tasks::{Push, Task, Tasks as Store};
 
 use crate::channels::{ContextId, Inbox, Message};
 
-/// How long a `wait` may block one tool call: none by default (until the
-/// tasks end); `seconds` caps it. A wait that times out says so.
+/// How long a `wait` may block one tool call. Omitted `seconds` caps at
+/// [`WAIT_DEFAULT`]: tasks are async by default — a task's end wakes the
+/// parent conversation anyway, so waiting is the exception for a result
+/// needed before speaking again, and an explicit `seconds` (up to
+/// [`WAIT_CEILING`]) is how a caller asks to wait longer. A wait that
+/// times out says so, and says to end the turn instead.
+const WAIT_DEFAULT: Duration = Duration::from_secs(30);
 const WAIT_CEILING: Duration = Duration::from_secs(3600);
 
 /// The task runner and its tools, beside every tool `inner` serves.
@@ -149,11 +154,17 @@ impl TaskTools {
              action start: a new task with a short title and a brief (place: the address \
              of the place it works for, by default the place you work on; \
              profile and model: optional, defaulting to yours). It starts with an \
-             empty conversation and the brief, and has this tool too. \
+             empty conversation and the brief, has this tool too, and runs \
+             asynchronously: start returns at once and the task works in the \
+             background with longer timeouts than this conversation's. \
              list: your tasks. result: a task's last final message (task: its ID). \
-             wait: waits until the tasks listed in tasks have ended (any: true for any \
-             one of them; seconds caps the wait), then gives each one's end and final \
-             message; while you wait you do nothing else. \
+             wait: blocks until the tasks listed in tasks have ended (any: true for any \
+             one of them), then gives each one's end and final message — capped \
+             at 30s unless seconds says longer (max 3600), and while you wait \
+             this conversation can do nothing else. Async is the default: \
+             start the task, say what you delegated, and end your turn; its \
+             end wakes this conversation. Wait only when you cannot speak \
+             again without the result. \
              stop: stops a task and everything it started. \
              A task's end wakes its parent conversation with one line naming it. \
              All tasks share the cap. A task is model work with a brief; a long \
@@ -624,7 +635,7 @@ impl TaskTools {
             .get("seconds")
             .and_then(Value::as_f64)
             .map(Duration::from_secs_f64)
-            .unwrap_or(WAIT_CEILING)
+            .unwrap_or(WAIT_DEFAULT)
             .min(WAIT_CEILING);
         let deadline = tokio::time::Instant::now() + seconds;
         loop {
@@ -654,7 +665,9 @@ impl TaskTools {
             }
             if tokio::time::Instant::now() >= deadline {
                 return Ok(Value::String(format!(
-                    "still working after {}s: {}",
+                    "still working after {}s: {}. The task keeps running in the background and its end \
+                     will wake this conversation with its result — end your turn and relay it then \
+                     instead of waiting again; only an explicit `seconds` asks to wait longer.",
                     seconds.as_secs(),
                     ids.join(", ")
                 )));

@@ -74,6 +74,12 @@ pub(crate) const MAX_IMAGES: usize = 4;
 /// here to measure; fetching it — Discord does, at ingestion, within this
 /// same bound — is the surface's, never this conversion's.
 pub(crate) const MAX_IMAGE_BYTES: usize = crate::channels::MAX_INLINE_FILE_BYTES;
+/// How long one tool call may run in a main (non-task) conversation before
+/// the call is given up on: the hard boundary that keeps a chat turn a
+/// conversation, however long its work would take. Work that needs longer
+/// belongs in a delegated task, whose turns are not bounded this way
+/// (see [`MainTurnTimeout`]).
+const MAIN_TURN_TOOL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// What a woken overheard turn holds while it works: dropping it ends the
 /// signal (a platform's typing sign) it started. A platform puts its own
@@ -88,6 +94,43 @@ pub type WakeGuard = Box<dyn Any + Send + Sync>;
 /// for those from the arrival — and declined ones never wake, so neither
 /// asks.
 pub type WakeHook = Arc<dyn Fn(&ContextId) -> WakeGuard + Send + Sync>;
+
+/// The tool host a main conversation runs through: every call bounded by
+/// [`MAIN_TURN_TOOL_TIMEOUT`]. A call that passes it is given up on with
+/// an error telling the model to delegate the work to a task — task turns
+/// run through the inner host unwrapped, which is what "delegate to get
+/// longer timeouts" means mechanically.
+struct MainTurnTimeout {
+    inner: Arc<dyn ToolHost>,
+}
+
+#[async_trait::async_trait]
+impl ToolHost for MainTurnTimeout {
+    async fn definitions(&self) -> Result<Vec<ToolDef>, CoreError> {
+        self.inner.definitions().await
+    }
+
+    async fn execute(
+        &self,
+        name: &str,
+        arguments: &serde_json::Value,
+    ) -> Result<serde_json::Value, CoreError> {
+        match tokio::time::timeout(
+            MAIN_TURN_TOOL_TIMEOUT,
+            self.inner.execute(name, arguments),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => Err(CoreError::Tool(format!(
+                "`{name}` did not finish within this conversation's 30-second timeout and was given up on. \
+                 Work that takes longer belongs in a delegated task: start one with the `task` tool \
+                 (`action: start` returns at once, and a task's turns get longer timeouts), say what \
+                 you delegated, and end your turn — the task's end wakes this conversation with its result."
+            ))),
+        }
+    }
+}
 
 /// A bot: the three parts a run needs.
 pub struct Agent {
@@ -838,9 +881,19 @@ impl Agent {
         // turn's span, by ambient context. The adapters exist only
         // for this drive; dropping them after costs nothing the next
         // turn does not rebuild.
+        // A main conversation's tool calls are bounded (see
+        // `MainTurnTimeout`); a task's are not. SpanTools stays outermost
+        // either way, so a given-up call still closes its tool span.
+        let tools: Arc<dyn ToolHost> = if is_task_context(context.as_str()) {
+            Arc::clone(&self.host)
+        } else {
+            Arc::new(MainTurnTimeout {
+                inner: Arc::clone(&self.host),
+            })
+        };
         let (model, host): (Arc<dyn Model>, Arc<dyn ToolHost>) = (
             Arc::new(crate::tracing::SpanModel::new(Arc::clone(&self.model))),
-            Arc::new(crate::tracing::SpanTools::new(Arc::clone(&self.host))),
+            Arc::new(crate::tracing::SpanTools::new(tools)),
         );
         let mut driver = Driver::new(&*model, &*host, &*self.store);
         // Watched, the model is asked to stream; nobody watching, the turn is what it was.

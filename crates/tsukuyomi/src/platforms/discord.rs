@@ -92,19 +92,22 @@
 //! overrides the shipped file; the file is the fallback. A form whose source cannot be
 //! read, or whose data is not a modal's, wakes it with the reason, naming the source.
 //!
-//! **`/compact`** is the one command this platform registers (see
-//! [`register_compact`]): one global application command, upserted by name when
-//! the shard first readies — created when absent, updated when its shape drifted,
-//! never bulk-deleted, so commands registered outside this codebase stand. An
-//! admin (`[agent].admins`) invoking it compacts the conversation of the channel
-//! it was invoked in — a thread is a channel of its own here, so a thread compacts
-//! as itself — without waking the bot: no arrival, no judge, no message in the
-//! channel. The reply is deferred ephemerally within Discord's three seconds and
+//! **`/compact` and `/stop`** are the commands this platform registers (see
+//! [`register_compact`] and [`register_stop`]): global application commands,
+//! upserted by name when the shard first readies — created when absent,
+//! updated when a shape drifted, never bulk-deleted, so commands registered
+//! outside this codebase stand. An admin (`[agent].admins`) invoking
+//! `/compact` compacts the conversation of the channel it was invoked in —
+//! a thread is a channel of its own here, so a thread compacts as itself —
+//! without waking the bot: no arrival, no judge, no message in the channel.
+//! The reply is deferred ephemerally within Discord's three seconds and
 //! then edited with the outcome (tokens before and after, or why not). The
-//! optional `mode` choice picks the flavor: `summary` (the default) turns the
-//! page through a model call; `soft` trims the old tool results past the
-//! kept tail, no model call. Anyone else is refused ephemerally and nothing is
-//! compacted.
+//! optional `mode` choice picks the flavor: `summary` (the default) turns
+//! the page through a model call; `soft` trims the old tool results past
+//! the kept tail, no model call. `/stop` cancels the turn running in the
+//! invoking channel the same way — flagged to stop at its next step
+//! boundary, checkpoint cleared, nothing posted — or says no turn is
+//! running. Anyone else is refused ephemerally and nothing happens.
 //!
 //! The token comes from `[discord]`'s `env` or `file`, the rule every secret here follows.
 //! The bot needs the privileged Message Content intent enabled in the developer portal, or
@@ -162,13 +165,15 @@ const BACKFILL_PAGE: usize = 100;
 /// than paging a long outage without bound.
 const BACKFILL_MAX_PAGES: usize = 10;
 
-/// The one application command this platform registers: its name, its
-/// description, and its one option's name. The shape itself is
-/// [`compact_command_body`]; these are the pieces the handler and the upsert
-/// comparison both read.
+/// The application commands this platform registers: their names and
+/// descriptions, and `/compact`'s one option's name. The shapes
+/// themselves are [`compact_command_body`] and [`stop_command_body`];
+/// these are the pieces the handlers and the upsert comparisons read.
 const COMPACT_COMMAND: &str = "compact";
 const COMPACT_DESCRIPTION: &str = "Compact this conversation";
 const COMPACT_MODE_OPTION: &str = "mode";
+const STOP_COMMAND: &str = "stop";
+const STOP_DESCRIPTION: &str = "Stop the turn running in this channel";
 
 /// How long one image attachment fetch at ingestion may take. The signed CDN
 /// URL is freshest on arrival yet still bounds the wait: past this the image
@@ -347,13 +352,17 @@ impl Platform for Discord {
                     tracing::info!(user = %ready.user.name, id = %ready.user.id, "Discord ready");
                     me = Some(ready.user.id);
                     // The application id `Ready` carries names the command
-                    // registry; register `/compact` once, in its own task, so
-                    // a slow answer never stalls the shard's event loop.
+                    // registry; register the slash commands once, in their
+                    // own task, so a slow answer never stalls the shard's
+                    // event loop.
                     if !registered {
                         registered = true;
                         let app = ready.application.id;
                         let http = Arc::clone(http);
-                        sends.spawn(async move { register_compact(&http, app).await });
+                        sends.spawn(async move {
+                            register_compact(&http, app).await;
+                            register_stop(&http, app).await;
+                        });
                     }
                     // (Re)connected, so what came while the gateway was down
                     // is filled in from the high-water marks — the stored
@@ -1060,6 +1069,44 @@ fn compact_upsert(existing: &Value) -> CompactUpsert {
     }
 }
 
+/// `/stop` as Discord should know it: one global chat-input command with
+/// no options — there is nothing to choose when asked to stop.
+fn stop_command_body() -> Value {
+    json!({
+        "name": STOP_COMMAND,
+        "description": STOP_DESCRIPTION,
+        "type": 1,
+    })
+}
+
+/// [`stop_upsert`]'s decision over the `GET` answer, mirroring
+/// [`compact_upsert`]'s: a row matches when its name, description and type
+/// read as [`stop_command_body`] says. `CompactUpsert` is reused as the
+/// shared upsert verdict naming.
+fn stop_upsert(existing: &Value) -> CompactUpsert {
+    let Some(commands) = existing.as_array() else {
+        return CompactUpsert::Create;
+    };
+    let Some(row) = commands
+        .iter()
+        .find(|command| command.get("name").and_then(Value::as_str) == Some(STOP_COMMAND))
+    else {
+        return CompactUpsert::Create;
+    };
+    let wanted = stop_command_body();
+    let same = row.get("description").and_then(Value::as_str)
+        == wanted.get("description").and_then(Value::as_str)
+        && row.get("type").and_then(Value::as_u64) == wanted.get("type").and_then(Value::as_u64)
+        && option_shapes(row.get("options")) == option_shapes(wanted.get("options"));
+    if same {
+        return CompactUpsert::Current;
+    }
+    match row.get("id").and_then(Value::as_str) {
+        Some(id) => CompactUpsert::Update(id.to_string()),
+        None => CompactUpsert::Create,
+    }
+}
+
 /// An options array as a comparable shape: each option's name, whether it is
 /// required (absent reads false, as Discord means it), and its choices'
 /// name/value pairs. Anything else about an option is not shape. A missing
@@ -1156,6 +1203,45 @@ async fn register_compact(http: &Client, app: Id<ApplicationMarker>) {
     }
 }
 
+/// Register `/stop` for `app` if Discord does not already have this shape
+/// of it, as [`register_compact`] does for `/compact`: list, then create
+/// or patch by [`stop_upsert`]. Upsert-by-name only — nothing else is
+/// touched. Every failure is a warning naming the step, never a startup
+/// failure.
+async fn register_stop(http: &Client, app: Id<ApplicationMarker>) {
+    let commands = format!("applications/{app}/commands");
+    let existing = match bot_json(http, Method::Get, commands.clone(), None).await {
+        Ok(existing) => existing,
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                %app,
+                "listing Discord application commands failed; /stop is not registered this startup"
+            );
+            return;
+        }
+    };
+    let body = stop_command_body();
+    match stop_upsert(&existing) {
+        CompactUpsert::Current => {
+            tracing::debug!(%app, "/stop is already registered with this shape");
+        }
+        CompactUpsert::Create => match bot_json(http, Method::Post, commands, Some(&body)).await {
+            Ok(_) => tracing::info!(%app, "registered the /stop application command"),
+            Err(error) => {
+                tracing::warn!(%error, %app, "registering /stop failed")
+            }
+        },
+        CompactUpsert::Update(id) => {
+            let path = format!("{commands}/{id}");
+            match bot_json(http, Method::Patch, path, Some(&body)).await {
+                Ok(_) => tracing::info!(%app, %id, "updated the /stop application command"),
+                Err(error) => tracing::warn!(%error, %app, %id, "updating /stop failed"),
+            }
+        }
+    }
+}
+
 /// Answer an interaction within Discord's 3 seconds, then send what it says through the wire:
 /// a click or a choice, a form's submission, or a form that would not open.
 async fn interaction(
@@ -1179,6 +1265,15 @@ async fn interaction(
             // `/compact` never becomes an arrival: it compacts between turns
             // and answers in its own ephemeral reply (see `compact_command`).
             compact_command(&wire, &http, &admins, &interaction, channel, &data.options).await;
+            return;
+        }
+        (InteractionType::ApplicationCommand, Some(InteractionData::ApplicationCommand(data)))
+            if data.name == STOP_COMMAND =>
+        {
+            // `/stop` never becomes an arrival either: it cancels the
+            // turn running in this channel and answers ephemerally
+            // (see `stop_command`).
+            stop_command(&wire, &http, &admins, &interaction, channel).await;
             return;
         }
         (InteractionType::MessageComponent, Some(InteractionData::MessageComponent(data))) => {
@@ -1376,6 +1471,46 @@ async fn compact_command(
     let report = match mode {
         CompactMode::Summary => compact_and_report(wire, &target).await,
         CompactMode::Soft => soft_and_report(wire, &target).await,
+    };
+    edit_original(http, interaction, &report).await;
+}
+
+/// Run one `/stop`: gate by admin (the same gate as `/compact`), defer
+/// ephemerally, cancel this channel's running turn through the wire, and
+/// edit the outcome into the deferred reply. The cancel flags the turn
+/// to stop at its next step boundary — a model or tool call already
+/// running finishes first, bounded in a main turn by its 30-second tool
+/// timeout and in a `task` wait by the wait's own cap. What the turn
+/// already said stands; what it had not finished is abandoned with its
+/// checkpoint cleared, so the next message here starts fresh rather
+/// than resuming the stopped work. No arrival reaches the hub through
+/// here: no wake, no judge, no channel message.
+async fn stop_command(
+    wire: &Wire,
+    http: &Client,
+    admins: &[String],
+    interaction: &Interaction,
+    channel: Id<ChannelMarker>,
+) {
+    let Some(target) = compact_target(admins, interaction.author_id(), channel) else {
+        refuse(http, interaction, "Only admins can stop turns.").await;
+        return;
+    };
+    if let Err(error) = respond(http, interaction, &compact_deferral()).await {
+        tracing::warn!(
+            %error,
+            interaction = %interaction.id,
+            "a /stop could not be deferred, so no cancel was sent"
+        );
+        return;
+    }
+    let report = match wire.cancel(&target).await {
+        Ok(true) => "Stopped. The turn running in this channel was cancelled \u{2014} it stops at its \
+                      next step, whatever it already said stands, and the next message here starts \
+                      fresh."
+            .to_string(),
+        Ok(false) => "No turn is running in this channel right now.".to_string(),
+        Err(error) => format!("Could not stop the turn: {error}"),
     };
     edit_original(http, interaction, &report).await;
 }
@@ -2513,6 +2648,31 @@ mod tests {
         assert_eq!(
             compact_upsert(&json!([bare])),
             CompactUpsert::Update("7".to_string())
+        );
+    }
+
+    /// `/stop` registration follows the same upsert-by-name rule: absent
+    /// creates, ours matching the wanted shape is left alone, ours
+    /// drifted updates under its own id — and `/compact`'s row is not
+    /// `/stop`'s business.
+    #[test]
+    fn stop_registration_creates_updates_or_leaves_the_command_alone() {
+        assert_eq!(stop_upsert(&json!([])), CompactUpsert::Create);
+        assert_eq!(
+            stop_upsert(&json!([{ "name": "compact", "id": "5", "type": 1 }])),
+            CompactUpsert::Create
+        );
+        let wanted = stop_command_body();
+        let mut current = wanted.clone();
+        current["id"] = json!("11");
+        current["version"] = json!("3");
+        assert_eq!(stop_upsert(&json!([current])), CompactUpsert::Current);
+        let mut drifted = wanted.clone();
+        drifted["description"] = json!("Halt!");
+        drifted["id"] = json!("11");
+        assert_eq!(
+            stop_upsert(&json!([drifted])),
+            CompactUpsert::Update("11".to_string())
         );
     }
 
