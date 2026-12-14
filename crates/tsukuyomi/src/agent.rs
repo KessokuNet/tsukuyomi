@@ -47,7 +47,7 @@ use rig_core::completion::message::{
 };
 use tsukuyomi_core::{
     Compacted, ContextBudget, Driver, Error as CoreError, Fragment, Model, RunConfig, RunStore,
-    Stop, ToolDef, ToolHost,
+    Stop, TASK_MAX_TURNS, ToolDef, ToolHost,
 };
 use tsukuyomi_store::verdict::Kept;
 use tsukuyomi_store::{Held, Memories};
@@ -790,6 +790,18 @@ impl Agent {
             Some(budget) => config.with_budget(budget),
             None => config,
         };
+        // The step budget follows what kind of conversation this is: a task
+        // (a subagent working a brief in its own conversation) gets the task
+        // tier, because "fix this and run the tests" legitimately spends
+        // dozens of model calls; a chat turn keeps the chat tier. The loop
+        // breaker bounds both — a task repeating itself is answered with a
+        // warning long before either cap — and exhaustion is answered
+        // visibly on both (below).
+        let config = if is_task_context(context.as_str()) {
+            config.with_max_turns(TASK_MAX_TURNS)
+        } else {
+            config
+        };
         let emit = |fragment: Fragment| watchers.emit(fragment);
         // The model and tools are adapted at the seams core calls
         // through (see `crate::tracing`): each call a span under this
@@ -837,6 +849,38 @@ impl Agent {
             .await
         {
             Ok(outcome) => outcome,
+            Err(error @ CoreError::StepLimit { max_turns }) => {
+                // Budget spent without finishing: answer visibly instead of
+                // failing into silence. The driver has settled the run
+                // finished (checkpoint cleared — never saved open at the
+                // spent budget, which would wedge this conversation: the
+                // next turn would resume it and refuse instantly, every
+                // message, forever; the 2026-12-14 prod wedge, cleared by
+                // hand that day) and abandoned the partial turn — no batch
+                // is dangling — so this turn is over either way; what
+                // reaches the surface is a plain "I gave up on that", posted
+                // like any answer. The trace says exhaustion, not a clean
+                // "done": `step_limit` outcome, the typed error still on
+                // the record. Every other error keeps the failure path
+                // below untouched.
+                let answer = step_limit_answer(max_turns);
+                let why = error.to_string();
+                turn_span.record("turn.outcome", "step_limit");
+                turn_span.record("error", why.as_str());
+                tracing::event!(name: "turn.settled", target: crate::tracing::TRACE_TARGET, tracing::Level::DEBUG, turn.outcome = "step_limit", turn.answer = answer.as_str(), error = why.as_str());
+                tracing::warn!(%context, %error, "turn exhausted its step limit; answering visibly instead of failing silently");
+                // The turn settled — visibly, if not successfully — so the
+                // held rows it read are consumed, exactly as a finished
+                // turn's are: leaving them standing would replay the ask
+                // the give-up already answered.
+                if let Some(store) = &self.verdicts
+                    && !held_keys.is_empty()
+                    && let Err(error) = store.release_arrivals(&held_keys).await
+                {
+                    tracing::warn!(%context, %error, "held arrivals were read but not released; the next turn reads them again");
+                }
+                return Ok(answer);
+            }
             Err(error) => {
                 turn_span.record("turn.outcome", "failed");
                 turn_span.record("error", &error.to_string());
@@ -903,6 +947,37 @@ impl Agent {
         // drive saved, not a line remembered beside it.
         Ok(answer)
     }
+}
+
+/// What a step-exhausted turn answers with: short, plain, and honest that
+/// the bot gave up — the alternative (2026-12-14) was a turn that looped
+/// identical tool calls until rig refused it and nothing was ever posted.
+fn step_limit_answer(max_turns: usize) -> String {
+    format!(
+        "I hit my step limit ({max_turns} model calls) and gave up on that — I may have \
+         been stuck repeating myself. Ask me again, maybe more narrowly."
+    )
+}
+
+/// Whether `context` is a task conversation: one a task started with a brief
+/// is working in, as opposed to a chat surface's.
+///
+/// Detection is by context shape, because that is where the fact already
+/// lives: `tasks.rs` mints exactly two forms — `task:<ulid>` for a task with
+/// no parent, and `<parent>/<ulid>` for one forked from a conversation — and
+/// a nested task forks from its parent's task context, so it too ends in a
+/// `<ulid>` segment. The alternative, a store lookup by context, would need
+/// a new query and plumbing a concrete Surreal-backed tasks handle into
+/// every `Agent` (bot and tests alike) for a fact the context string
+/// already states, minted by this same crate. A chat context that merely
+/// ends in a ULID-shaped segment (an A2A fork a client named so) would be
+/// misread as a task; the cost of that mistake is a larger step backstop
+/// behind the same loop breaker, never correctness — which is why the
+/// shape is enough here and a lookup would be ceremony.
+fn is_task_context(context: &str) -> bool {
+    let tail = context.rsplit('/').next().unwrap_or(context);
+    let tail = tail.strip_prefix("task:").unwrap_or(tail);
+    tail.parse::<ulid::Ulid>().is_ok()
 }
 
 /// The accumulated text lines as one text block, in place: consecutive
@@ -1496,5 +1571,23 @@ mod tests {
         assert_eq!(line.author.as_deref(), Some("Kaguya"));
         assert_eq!(line.author_is.as_deref(), Some("me"));
         assert_eq!(line.text, "checking the deploy");
+    }
+
+    /// The task tier follows the context `tasks.rs` mints: `task:<ulid>` at
+    /// the root, `<parent>/<ulid>` forked, and a nested task ending in
+    /// another `<ulid>` — while a chat surface's numeric or named segments
+    /// never read as one. These strings are the two formations plus one
+    /// nesting of them.
+    #[test]
+    fn a_task_context_is_one_ending_in_the_ulid_tasks_mint() {
+        assert!(is_task_context("task:01ARZ3NDEKTSV4RRFFQ69G5FAV"));
+        assert!(is_task_context("discord:111/222/01ARZ3NDEKTSV4RRFFQ69G5FAV"));
+        assert!(is_task_context(
+            "discord:111/222/01ARZ3NDEKTSV4RRFFQ69G5FAV/01BX5ZZKBKACTAV9WEVGEMMVRZ"
+        ));
+        assert!(!is_task_context("discord:111/222"));
+        assert!(!is_task_context("terminal:kaguya"));
+        assert!(!is_task_context("openai:c1"));
+        assert!(!is_task_context("task:not-a-ulid"));
     }
 }

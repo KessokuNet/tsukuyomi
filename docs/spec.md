@@ -210,7 +210,22 @@ checkpoint it starts a fresh run with that history and saves **before the first 
 call**. With a checkpoint it resumes the saved prompt; a new `prompt` argument does not
 replace a resumed run's input. Configuration is supplied on resume, rather than frozen in
 the checkpoint. Tool definitions are supplied through `RunConfig`; the socket host caches
-its catalogue. A fresh run currently defaults to a budget of 16 model calls.
+its catalogue. A fresh chat run defaults to a budget of 32 model calls — runaway
+protection, not a design budget: the driver breaks a loop first, answering a third
+identical (tool, arguments) call with a warning instead of executing it, so a run
+repeating itself is stopped by the breaker and only a run that keeps varying its
+calls spends the budget. Spending it settles the run like a cancel (checkpoint
+cleared, partial turn abandoned) and comes back as the typed `StepLimit` outcome
+for the caller to surface — never as a rig refusal matched by its message text. A
+task conversation does not share the chat tier: the forms the task runner mints
+(`task:<ulid>` at the root, `<parent>/<ulid>` forked, nested tasks likewise) run
+with a 256-call backstop instead, because a brief like "fix this and run the tests"
+legitimately spends dozens of model calls and rig has no unbounded budget (zero
+emits no calls at all). The agent reads the tier off that minted shape — the same
+crate forms the context and drives the turn — and misreading a chat fork that
+merely ends in a ULID-shaped segment costs only a larger backstop behind the same
+loop breaker. Spending either tier ends the same way: the agent answers visibly
+that it hit its step limit and gave up, and the trace records the exhaustion.
 
 The machine then asks for a model call, a tool batch, or `Done`. A model call is one prepared
 request in and one complete `ModelReply` out; when the turn is watched, the same call is
