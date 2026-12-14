@@ -1448,6 +1448,7 @@ async fn backfill_channel(
                 Arc::clone(typing),
                 message,
                 parts,
+                format!("#{}/{}", message.channel_id, message.id),
                 addressed,
             )
             .await;
