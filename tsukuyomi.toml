@@ -103,6 +103,17 @@ url = "nats://127.0.0.1:4222"
 # auto_recall = true
 # extract = "off"                   # or "main", or a [profiles.<name>]
 
+# --- published artifact URLs ----------------------------------------------------
+#
+# The bot serves no artifact HTTP itself: `tsukuyomi-web` is the read-only viewer,
+# a separate binary and deploy, and this is the URL its answers carry. The template
+# must contain `{id}` (refused at startup otherwise) and renders with the artifact's
+# bare 16-hex id; `TSUKUYOMI_WEB_URL_TEMPLATE` wins over it. Absent — the default —
+# no URLs are published and artifact answers are as they always were.
+#
+# [web]
+# url_template = "https://kaguya.cappuchino.xyz/{id}"
+
 # --- dreaming -----------------------------------------------------------------
 #
 # The sweep that prunes the bot's own bookkeeping by age, hourly by default

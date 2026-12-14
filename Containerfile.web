@@ -1,0 +1,157 @@
+# syntax=docker/dockerfile:1
+
+# An OCI image for `tsukuyomi-web`: the read-only artifact viewer, and nothing else.
+# It is the bot image's sibling, not its variant — the bot (`Containerfile`) is a
+# control plane, this is ingress-facing, so it ships alone under one name:
+#
+# ```sh
+# podman build --isolation=oci -f Containerfile.web -t tsukuyomi-web:dev .
+# podman run -d --name tsukuyomi-web -p 127.0.0.1:7420:7420 \
+#   -e SURREALDB_AUTH -e SURREALDB_URL=ws://host.containers.internal:8000 \
+#   tsukuyomi-web:dev
+# curl http://127.0.0.1:7420/healthz
+# ```
+#
+# Build context is the repo root, as the bot's is: the workspace resolves only
+# whole, and the Rust stage copies the tree it is given.
+#
+# The image carries no configuration and no secret. Everything the binary needs
+# arrives as flags or environment (see `crates/tsukuyomi-web/src/main.rs`): the
+# store's address and namespace/database, and the credential by the name of the
+# variable that holds it (`SURREALDB_AUTH` by default) or a file a secret mount
+# provides (`--surreal-auth-file`). The viewer token is `TSUKUYOMI_WEB_TOKEN`,
+# when the deployment wants one at all.
+#
+# Publishing this image (a registry, tags, CI) is a follow-up outside this file:
+# the binary path and name below are the stable surface it needs, and
+# `GIT_SHA`/`VERSION` build args feed the labels the same way the bot image's do.
+#
+# `--locked` is not decoration, here either: the image must be the dependency
+# set the repository tested, and `Cargo.lock` is the only record of it.
+
+# The frontend. Node builds the Vite app into `dist/`, which the Rust stage
+# copies over the committed copy before compiling — so the image's UI is always
+# the one this build made, while a plain `cargo build` embeds the committed
+# `dist/` (see the crate's module docs for why both exist). `npm ci`, not
+# install: the lockfile is the frontend's Cargo.lock.
+FROM docker.io/library/node:22-bookworm-slim AS frontend
+
+WORKDIR /src/crates/tsukuyomi-web/frontend
+COPY crates/tsukuyomi-web/frontend/package.json crates/tsukuyomi-web/frontend/package-lock.json ./
+RUN npm ci
+COPY crates/tsukuyomi-web/frontend/index.html crates/tsukuyomi-web/frontend/vite.config.ts crates/tsukuyomi-web/frontend/tsconfig.json ./
+COPY crates/tsukuyomi-web/frontend/src ./src
+RUN npm run build
+
+# The workspace's `rust-version` is 1.97.1; this is the toolchain the bot image
+# is built and tested with here. A newer one would work, and would be a
+# different image.
+FROM docker.io/library/rust:1.100-slim-bookworm AS build
+
+# What the slim builder lacks and the workspace's C builds need: `aws-lc-sys`
+# (rustls's aws_lc_rs provider, in Cargo.lock) compiles AWS-LC through CMake
+# with a C compiler, and bindgen-driven crates want clang present. Verified by
+# the bot image's build stage, whose dependency tree this binary shares;
+# drop a package only when a build without it still passes.
+# `APT::Sandbox::User=root`: under a rootless buildah the usual `_apt` sandbox
+# user is not mapped into the build namespace and apt dies on setgroups; as
+# root it is a no-op.
+RUN apt-get -o APT::Sandbox::User=root update \
+ && apt-get -o APT::Sandbox::User=root install --no-install-recommends --yes \
+      build-essential \
+      clang \
+      cmake \
+      ninja-build \
+      pkg-config \
+ && rm -rf /var/lib/apt/lists/*
+
+# Deliberately no sccache, unlike the bot image. That image builds three
+# binaries over a large tree and rebuilds often enough for an explicit
+# server lifecycle (start, trap-stop) to pay for itself; this one builds a
+# single binary, and on the measured box cache mounts do not persist across
+# builds at all, so a disk sccache here would be machinery around an empty
+# cache. If rebuild time starts to matter, this is the place to add it, with
+# the bot's pattern copied whole rather than reinvented.
+
+# Two crates at a time, not one per core: `surrealdb-core` is the largest
+# crate in the tree and a parallel release build of it plus its neighbours is
+# what gets killed on a box with 8 GB (the bot image's measured failure).
+# Pass `--build-arg CARGO_BUILD_JOBS=` to use more room on a bigger builder.
+ARG CARGO_BUILD_JOBS=2
+ENV CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}
+
+WORKDIR /src
+
+# Sources, manifests, lockfile and the vendored patch target. The workspace
+# patches surrealkit from vendor/ (`[patch.crates-io]` in Cargo.toml); without
+# it resolution/fetch fails with "patch location /src/vendor/surrealkit does
+# not contain packages matching surrealkit". The schema (`database/`) is not
+# copied: only this crate and its deps compile here, and nothing in that
+# subtree embeds the schema files.
+COPY Cargo.toml Cargo.lock ./
+COPY vendor ./vendor
+COPY crates ./crates
+# The frontend this build just made, over the committed dist/ the COPY above
+# brought in: the embedded UI is this build's, never Git's stale copy.
+COPY --from=frontend /src/crates/tsukuyomi-web/frontend/dist ./crates/tsukuyomi-web/frontend/dist
+
+# The registry cache mount is populated by the fetch at the top of this same
+# step and then used offline by the build: one mount, one step, no layer
+# carrying crates. In-step fetch is not fussiness — measured on the bot image,
+# buildah cache mounts do not persist across builds here, so a separate fetch
+# layer either re-downloads per build anyway or, worse, leaves the compile
+# mount empty when the layer cache hits. `sharing=locked` serializes builders
+# on one machine. The binary is copied to /out inside the step, so the target
+# directory (several gigabytes) never enters a layer.
+RUN --mount=type=cache,id=registry,target=/usr/local/cargo/registry,sharing=locked \
+    set -eu; \
+    cargo fetch --locked --offline || cargo fetch --locked; \
+    CARGO_NET_OFFLINE=true cargo build --locked --release -p tsukuyomi-web; \
+    mkdir -p /out; \
+    cp target/release/tsukuyomi-web /out/
+
+# The runtime. glibc, because the build is a glibc build and a musl image
+# would need a second toolchain rather than a second stage. Slim plus the two
+# things this binary actually uses: certificates for a `wss://` store, and
+# tini as PID 1. No shell tools, no workspace, no config directory — the
+# viewer reads a database and writes nothing to disk.
+FROM docker.io/library/debian:bookworm-slim
+
+RUN apt-get -o APT::Sandbox::User=root update \
+ && apt-get -o APT::Sandbox::User=root install --no-install-recommends --yes \
+      ca-certificates \
+      tini \
+ && rm -rf /var/lib/apt/lists/*
+
+RUN useradd --system --uid 10001 --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin tsukuyomi-web
+
+COPY --from=build /out/tsukuyomi-web /usr/local/bin/tsukuyomi-web
+
+# The binary's own default listen is 127.0.0.1:7420 — right on a host, useless
+# in a container, where loopback reaches nothing the published port or an
+# ingress can see. The image defaults it open; a deployment that wants the
+# flag instead overrides TSUKUYOMI_WEB_LISTEN or passes --listen.
+ENV RUST_LOG=info \
+    TSUKUYOMI_WEB_LISTEN=0.0.0.0:7420
+
+USER tsukuyomi-web
+
+# The viewer's default listen port, when nothing overrides `--listen`. Nothing
+# is published by the image; `-p 127.0.0.1:7420:7420` (or an ingress) is the
+# deployment's decision.
+EXPOSE 7420
+
+# Provenance, from build args (CI will pass both; a plain local build leaves
+# them empty):
+#   podman build --build-arg GIT_SHA=$(git rev-parse HEAD) --build-arg VERSION=0.1.0 -f Containerfile.web .
+ARG GIT_SHA=""
+ARG VERSION=""
+LABEL org.opencontainers.image.title="tsukuyomi-web" \
+      org.opencontainers.image.description="The read-only artifact viewer: the artifact list and bytes from the store, and nothing else." \
+      org.opencontainers.image.source="https://git.cappuchino.xyz/KessokuNet/tsukuyomi" \
+      org.opencontainers.image.revision="${GIT_SHA}" \
+      org.opencontainers.image.version="${VERSION}"
+
+# tini as PID 1; the binary with no arguments is the whole job — listen,
+# connect to the store its environment names, and serve.
+ENTRYPOINT ["tini", "--", "tsukuyomi-web"]

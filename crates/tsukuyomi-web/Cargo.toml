@@ -1,0 +1,39 @@
+[package]
+name = "tsukuyomi-web"
+description = "The read-only artifact viewer: a small web binary serving the artifact list and bytes from the store, and nothing else."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "tsukuyomi-web"
+path = "src/main.rs"
+
+[dependencies]
+# The store, over the same typed (WebSocket) client the bot connects with
+# (`typed::connect` in `../tsukuyomi/src/bot.rs`): this binary reads artifact
+# rows and bytes through `Artifacts::list`/`get` and never writes.
+tsukuyomi-store.workspace = true
+axum.workspace = true
+# The built SPA (`frontend/dist`, committed) embedded at compile time; see
+# the serving notes in `src/main.rs` for why `include_dir` over a runtime
+# folder or a build step.
+include_dir = "0.7"
+clap.workspace = true
+stable-eyre.workspace = true
+# Only for the artifact record id's key type (`RecordIdKey`), as in the bot.
+surrealdb.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["signal"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+# The credential-file test reads a file it wrote itself.
+tempfile.workspace = true
+
+[lints]
+workspace = true

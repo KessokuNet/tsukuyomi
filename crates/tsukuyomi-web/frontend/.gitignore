@@ -1,0 +1,3 @@
+# Installed, never committed: `npm ci` recreates it from package-lock.json.
+# The built dist/ beside it IS committed, on purpose (see ../src/main.rs).
+node_modules/
