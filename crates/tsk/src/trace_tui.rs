@@ -44,9 +44,7 @@ use stable_eyre::eyre::{Context, Result, eyre};
 
 use crate::client::Client;
 use crate::trace::{Frame, Sse};
-use crate::trace_state::{
-    BlockKind, Episode, Span, TraceStore, format_duration, transcript_spans,
-};
+use crate::trace_state::{BlockKind, Episode, Span, TraceStore, format_duration, transcript_spans};
 
 /// How often the screen redraws its running durations with no input and
 /// no frames: a quarter second keeps the header honest without spinning.
@@ -395,9 +393,13 @@ fn transcript_lines(view: &View) -> Vec<Line<'static>> {
                 BlockKind::User => {
                     if let Some(text) = span.block_text() {
                         for text_line in text.lines() {
-                            lines.push(Line::from(text_line.to_string()).style(
-                                Style::default().fg(Color::DarkGray).add_modifier(Modifier::BOLD),
-                            ));
+                            lines.push(
+                                Line::from(text_line.to_string()).style(
+                                    Style::default()
+                                        .fg(Color::DarkGray)
+                                        .add_modifier(Modifier::BOLD),
+                                ),
+                            );
                         }
                     }
                 }
@@ -441,9 +443,7 @@ fn transcript_lines(view: &View) -> Vec<Line<'static>> {
                                 .style(body_style),
                         );
                     }
-                    if is_error
-                        && let Some(error) = &span.error
-                    {
+                    if is_error && let Some(error) = &span.error {
                         lines.push(Line::from(error.clone()).style(body_style));
                     }
                 }
@@ -455,8 +455,10 @@ fn transcript_lines(view: &View) -> Vec<Line<'static>> {
                     };
                     let mut text = name.to_string();
                     if span.finished {
-                        if let Some(duration) =
-                            span.duration_ms().map(format_duration).filter(|d| !d.is_empty())
+                        if let Some(duration) = span
+                            .duration_ms()
+                            .map(format_duration)
+                            .filter(|d| !d.is_empty())
                         {
                             text.push_str(" · ");
                             text.push_str(&duration);

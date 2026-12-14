@@ -888,9 +888,15 @@ mod tests {
             "flat, chronological, depth-free"
         );
         let arrival = episode.span("s1").expect("the arrival");
-        assert_eq!(arrival.block_text().as_deref(), Some("why did the token die"));
+        assert_eq!(
+            arrival.block_text().as_deref(),
+            Some("why did the token die")
+        );
         let model = episode.span("s2").expect("the model call");
-        assert!(model.has_reasoning(), "streamed reasoning is behind the label");
+        assert!(
+            model.has_reasoning(),
+            "streamed reasoning is behind the label"
+        );
         assert_eq!(model.block_text().as_deref(), Some("It died because JWT"));
         let judge = episode.span("s4").expect("the judge");
         assert_eq!(judge.block_text(), None, "plumbing shows no full-size text");
