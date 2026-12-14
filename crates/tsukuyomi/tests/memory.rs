@@ -487,16 +487,31 @@ async fn a_turn_is_given_what_bears_on_its_batch() {
         .expect("a fact");
 
     let recall = Recall::new(memories.clone(), None);
-    let section = recall
-        .section(&[Message::say(
-            "can we ship the deploy from the release branch?",
-        )])
-        .await
-        .expect("a section");
+    let context = tsukuyomi::channels::ContextId::from("discord:#1");
+    let batch = [Message::say(
+        "can we ship the deploy from the release branch?",
+    )];
+    // Stale-while-revalidate: the first turn in a context goes without a section and
+    // kicks off the fill, so a later turn has one. Poll the cached read (letting the
+    // background refresh run) until the fill lands.
+    assert_eq!(
+        recall.section(&context, &batch),
+        None,
+        "a first turn is a miss"
+    );
+    let mut section = None;
+    for _ in 0..1_000 {
+        if let Some(section_) = recall.section(&context, &batch) {
+            section = Some(section_);
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    let section = section.expect("the background fill landed");
     assert!(section.contains("[memory]"), "{section}");
     assert!(section.contains("release branch"), "{section}");
-    // A batch with nothing to be about asks nothing.
-    assert_eq!(recall.section(&[Message::say("ok")]).await, None);
+    // A batch with nothing to be about asks nothing, cached section or not.
+    assert_eq!(recall.section(&context, &[Message::say("ok")]), None);
 
     // And the turn's prompt carries it: the section is a document rig places after the
     // preamble.
@@ -510,7 +525,7 @@ async fn a_turn_is_given_what_bears_on_its_batch() {
     )
     .await
     .expect("the host answers with its catalogue")
-    .with_recall(Recall::new(memories.clone(), None));
+    .with_recall(recall);
     let hub = Hub::new(agent);
     let asked = hub
         .ask(

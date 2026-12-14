@@ -683,9 +683,11 @@ impl Agent {
         }
         // What the store says bears on this batch goes into the prompt as a document, which
         // rig places after the system preamble; a resumed run keeps the prompt it was
-        // checkpointed with, so this is the new run's.
+        // checkpointed with, so this is the new run's. The section is the conversation's
+        // cached one (stale-while-revalidate, `crate::recall`): read at once, refreshed
+        // in the background for this batch's question.
         if let Some(recall) = &self.recall
-            && let Some(section) = recall.section(&batch).await
+            && let Some(section) = recall.section(context, &batch)
         {
             spec.static_context.push(Document {
                 id: "memory".to_string(),
