@@ -64,7 +64,7 @@ transitional window on the bot, not evidence that tsukuyomi already runs an edit
 
 ## The pieces and their boundaries
 
-There are seven crates today. The split is by ownership, not by one crate per protocol or
+There are eight crates today. The split is by ownership, not by one crate per protocol or
 per platform. In particular, the following table describes the crates actually in the
 workspace; it does not reserve names for unwritten ones.
 
@@ -77,6 +77,7 @@ workspace; it does not reserve names for unwritten ones.
 | `tsukuyomi-toolserver` | the other end of that wire, built-in tools, gateway-compatible environment RPC and host-local MCP connections | conversations, model calls, or agent permissions/approvals |
 | `tsukuyomi-codemode` | the intended JavaScript-to-tools seam; currently a definition and a wrapper that refuses `codemode` execution | a working QuickJS runtime today |
 | `tsukuyomi-acp` | ACP on stdio, translating an editor's session into a bot session through HTTP and SSE | its own prompt, model, transcript store, or tool execution in an ACP turn today |
+| `tsk` | a terminal client for the A2A wire: the card (`check`), one `SendMessage` in a caller context (`ask`), the `/trace` tail (`trace`), and an ACP shim over A2A (`acp`); hand-rolled JSON-RPC over reqwest, no tsukuyomi crate | bot state, prompt, model, or transcript: it speaks the wire only, and the bot must have `[a2a] listen` set for there to be a wire |
 
 `tsukuyomi-core` depends on no other tsukuyomi crate. Rig's `AgentRun` is the sans-I/O,
 serialisable step machine; `prepare_request` builds the request. The driver decides when to
@@ -577,7 +578,11 @@ by itself decide that a DM and a thread share one run.
 An ACP client spawns `tsukuyomi-acp` and speaks JSON-RPC over stdio. The implemented methods
 are `initialize`, `session/new`, `session/load`, `session/prompt`, `session/cancel`, and
 outward session updates for text, thoughts and tool calls/results. The crate uses ACP's SDK
-types. Protocol frames alone go to stdout while serving.
+types. Protocol frames alone go to stdout while serving. `tsk acp` is the same shim over the
+A2A wire instead of the web place: a session's contextId is derived from its working
+directory (or pinned with `--context`), a prompt is one blocking `SendMessage` whose answer
+arrives as a single chunk at turn end, and `session/load` is not advertised (the A2A wire
+here has no transcript read).
 
 Today a session is a bot web place. A directory ending in `foo` derives room
 `tsukuyomi-foo`, place `web:#tsukuyomi-foo`, and session id `pots:web:#tsukuyomi-foo`.
@@ -667,6 +672,7 @@ today are not yet a complete bot-definition format:
 | toolserver settings | `--config`, or `$XDG_CONFIG_HOME/tsukuyomi/toolserver.toml` (falling back under `~/.config`), with host name, socket and host-local MCP definitions |
 | tool transport | `--socket` or `--stdio`; with `XDG_RUNTIME_DIR`, the server defaults to `tsukuyomi-tools.sock` there |
 | ACP bridge | `TSUKUYOMI_POTS_URL`, `TSUKUYOMI_POTS_TOKEN`, prefix/room/timeout and `TSUKUYOMI_TOOLS`, with corresponding flags |
+| `tsk` client | `--url`/`TSK_URL` (default `http://127.0.0.1:7420`) and `--token`/`TSK_TOKEN`, flags winning; `ask`'s context defaults to `$USER` (else `tsk`), the ACP shim's to the working directory |
 
 Socket defaults without a runtime directory are not uniform yet: the toolserver uses a
 process-named temporary socket while ACP can derive `/run/user/<uid>/tsukuyomi-tools.sock`.

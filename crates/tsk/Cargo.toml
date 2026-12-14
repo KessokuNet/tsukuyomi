@@ -1,0 +1,28 @@
+[package]
+name = "tsk"
+description = "A small command-line client for a running tsukuyomi bot: check its agent card, ask it a question over A2A, follow its trace stream, or lend an editor an ACP session over A2A."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "tsk"
+path = "src/main.rs"
+
+[dependencies]
+# The ACP shim's protocol types and stdio transport, as in tsukuyomi-acp. The A2A side is
+# hand-rolled over reqwest on purpose (see src/client.rs): no a2a client crate, and no
+# tsukuyomi crate at all — `tsk` is a client of the wire, not part of the bot.
+agent-client-protocol = { version = "5.7.0", features = ["stdio"] }
+clap.workspace = true
+reqwest = { workspace = true, features = ["stream"] }
+serde_json.workspace = true
+stable-eyre.workspace = true
+tokio = { workspace = true, features = ["io-std", "signal"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

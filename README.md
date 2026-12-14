@@ -23,6 +23,23 @@ is read from the environment only. `docker compose down` keeps the volumes and `
 them away. The stack publishes both ports on 127.0.0.1 only and its password is `root`, which
 is why only the credential needs to stay out of Git.
 
+## Talking to it
+
+`tsk` (`crates/tsk`) is a small CLI client for a running bot, over the same A2A wire other
+agents call. The bot serves that wire only when `[a2a] listen` is set in `tsukuyomi.toml`
+(or `TSUKUYOMI_A2A_LISTEN`); without a listener there is nothing to talk to.
+
+```sh
+cargo run -p tsk -- check                 # the agent card: name, skills, interfaces
+cargo run -p tsk -- ask say hello         # one message (context $USER), answer printed
+cargo run -p tsk -- trace                 # the bot's trace stream, one line per event
+cargo run -p tsk -- acp                   # ACP on stdio for an editor, over A2A
+```
+
+`--url`/`TSK_URL` (default `http://127.0.0.1:7420`) and `--token`/`TSK_TOKEN` say where the
+bot is; flags win over the environment. When the bot's `[a2a]` section names a bearer token,
+everything but the card refuses a caller without it.
+
 ## The image
 
 ```sh
