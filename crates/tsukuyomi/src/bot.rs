@@ -39,6 +39,7 @@ use tsukuyomi_store::{Memories, SurrealRunStore, TypedRunStore, typed};
 use tsukuyomi_toolhost::{Hello, SocketToolHost};
 
 use crate::agent::{Agent, WakeHook};
+use crate::attach::AttachTools;
 use crate::channels::{Debounce, Hub, Inbox};
 use crate::clock::{Backend, Poster, Scheduler};
 use crate::config::{ApiType, Config, ExtractSetting, JudgeSetting, SchedulerBackend};
@@ -195,6 +196,12 @@ async fn run_bot(
     let mut tools = MemoryTools::new(memories.clone(), actions)
         .with_artifacts(artifacts.clone())
         .with_artifact_url_template(config.web_url_template()?);
+    // One poster for the wakes' answers, chat turns' progress and the
+    // `attach` tool's file posts: the same record-before-send path says all
+    // three, so a file posted mid-turn is kept in the outbox exactly like a
+    // wake's answer. Built here, before the tools, because `attach` holds it
+    // from the start; the hub and the clock below share this one.
+    let poster = Arc::new(Poster::with_sending(&platforms, sending));
     if let Some(embedder) = &embedder {
         tools = tools.with_embedder(Arc::clone(embedder), Arc::clone(&written));
     }
@@ -290,6 +297,14 @@ async fn run_bot(
     );
     // The toy `decision` profile beside them: deterministic heuristics, no model.
     let tools: Arc<dyn tsukuyomi_core::ToolHost> = Arc::new(DecisionTools::new(tools));
+    // A kept artifact posted in chat as a file beside them: `attach` over
+    // the bucket store and the shared poster above, so a file the model kept
+    // with `artifact_put` can ride a message of its own at a place.
+    let tools: Arc<dyn tsukuyomi_core::ToolHost> = Arc::new(
+        AttachTools::new(tools)
+            .with_artifacts(Arc::new(artifacts.clone()) as Arc<dyn crate::attach::ArtifactSource>)
+            .with_poster(Arc::clone(&poster) as Arc<dyn crate::attach::PartsPoster>),
+    );
     // Tasks beside them: the runner needs the hub, which does not exist
     // until the agent below is built — so it is assembled here with an
     // empty inbox cell and handed the hub once the hub exists (below).
@@ -381,10 +396,9 @@ async fn run_bot(
         agent = agent.with_recall(Recall::new(memories.clone(), embedder.clone()));
     }
     let extractor = extractor(config, &model, &memories, &written)?;
-    // One poster for the wakes' answers and for chat turns' progress: the
-    // same record-before-send path says both, so a step said mid-turn and
-    // the answer said at its end are kept the same way.
-    let poster = Arc::new(Poster::with_sending(&platforms, sending));
+    // The poster built beside the tools above: the same record-before-send
+    // path says a step said mid-turn, the answer said at its end, and a
+    // file `attach` posted along the way.
     let hub = Arc::new(
         Hub::new(agent)
             .with_debounce(Debounce::CHAT)

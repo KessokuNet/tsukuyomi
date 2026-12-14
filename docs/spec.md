@@ -582,6 +582,17 @@ not counted against the arrival message's image count, and a summarizer reads on
 as a named marker, never its base64. A provider that rejects image tool results
 fails the turn through the normal turn-error path.
 
+Outbound, a kept artifact reaches a surface as file parts the same way a wake's
+answer does: the `attach` tool fetches the artifact's bytes, name and type from
+the store and posts them at a place of the model's copying (a task's context
+stripping to the root place it forked from, like progress), immediately as its
+own message ahead of the turn's answer. The posting is the clock's poster —
+record-before-send, then the owning surface's `Platform::send_parts` — so a
+surface attaches what it can (Discord uploads inline bytes within its limit)
+and names the rest in text; the tool reports the handoff, not an upload every
+surface may or may not have made. Publishing an artifact behind a URL is a
+separate, later surface and does not go through this path.
+
 Capabilities describe a surface's affordances: editing, buttons, threads, typing, maximum
 text, Markdown and streaming. An edit flag lets a renderer revise rather than post again; a
 maximum-text flag lets it split a reply; buttons let it render a question as a choice rather

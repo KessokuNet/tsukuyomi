@@ -120,7 +120,9 @@ const HALT: Duration = Duration::from_secs(5);
 /// record-before-send path ([`crate::platforms::Sending`]) as a wake's
 /// answer. A wake's own turn therefore shows its steps at its place
 /// ahead of the one answer message the clock posts when it settles;
-/// that final message keeps its exact shape, here and everywhere.
+/// that final message keeps its exact shape, here and everywhere. Only
+/// a root-context turn's progress is said there — a spawned task's is
+/// not (see the `ProgressPoster` impl below).
 pub struct Poster {
     platforms: BTreeMap<String, Arc<dyn Platform>>,
     /// How sends are recorded before they are made (see
@@ -197,7 +199,16 @@ impl Poster {
 #[async_trait::async_trait]
 impl crate::channels::ProgressPoster for Poster {
     fn wants(&self, place: &str) -> bool {
-        self.progress_place(crate::tasks::parent_place(place))
+        // Only a root-context turn may post progress to its channel: a
+        // place that is its own root (`discord:#123`, `terminal:kaguya`).
+        // A spawned task turns in a `<parent>/<ulid>` sub-context (any
+        // deeper one likewise, `parent_place(place) != place`): the
+        // person reading the main channel gets only noise and duplication
+        // from its mid-work narration there, and the task's result already
+        // reaches its parent via the settled-row wake. So a sub-context
+        // gets no chat watcher at all — its fragments still record as
+        // trace spans and still stream to real watchers (`/trace`).
+        crate::tasks::parent_place(place) == place && self.progress_place(place)
     }
 
     /// Say one step's progress at `place`, whole. Best-effort by contract:
@@ -205,11 +216,13 @@ impl crate::channels::ProgressPoster for Poster {
     /// the place — costs a warning naming the place, and nothing else:
     /// never the turn, never its answer, never a retry.
     async fn progress(&self, place: &str, text: &str) {
-        // A spawned task turns in a `<parent>/<ulid>` context shaped for
-        // the hub, not a place a surface can say: progress belongs at the
-        // root place the task forked from, and the `Sending` record names
-        // that same place, because that is where it was actually said.
-        let place = crate::tasks::parent_place(place);
+        // Defensive counterpart to `wants`, for a caller that did not ask:
+        // a sub-context's progress is dropped here too, before `post` —
+        // so it is neither said nor recorded (`Sending` records inside
+        // `post`, and is never reached).
+        if crate::tasks::parent_place(place) != place {
+            return;
+        }
         if says_nothing(text) || !self.progress_place(place) {
             return;
         }
@@ -1941,12 +1954,14 @@ mod tests {
         );
     }
 
-    /// Regression (kaguya, 2026-12-14): a spawned task's streamed progress
-    /// was posted at its `<parent>/<ulid>` context, which Discord refuses
-    /// as not an address, so the turn showed nothing until its final
-    /// answer. Progress is said at the root place it forked from.
+    /// Policy (kaguya, 2026-12-14): only a root-context turn posts its
+    /// progress to its own channel. A spawned task's mid-work narration
+    /// must not appear in the main channel it forked from — its result
+    /// reaches the parent via the settled-row wake instead. (This
+    /// inverts the earlier strip-to-root behaviour, which put every
+    /// task step in that channel as separate bot messages.)
     #[tokio::test]
-    async fn a_spawned_tasks_progress_is_said_at_the_place_it_forked_from() {
+    async fn progress_is_said_only_for_a_root_context_turn() {
         use crate::channels::ProgressPoster as _;
 
         let echo = Arc::new(Echo {
@@ -1954,17 +1969,33 @@ mod tests {
         });
         let platforms: Vec<Arc<dyn Platform>> = vec![Arc::clone(&echo) as Arc<dyn Platform>];
         let poster = Poster::new(&platforms);
+        let root_place = "discord:#123";
         let task_place = "discord:#123/01M9T3DAZ8T5K6Z3E67D8V0H55";
-        assert!(poster.wants(task_place), "the task context is wanted");
+        let nested_place = format!("{task_place}/01M9T3DAZ8T5K6Z3E67D8V0H55");
+        assert!(poster.wants(root_place), "a root-context turn is wanted");
         assert!(
-            poster.progress_place(task_place),
-            "the wants-check and the send agree on the root place"
+            !poster.wants(task_place),
+            "a spawned task's sub-context is not wanted"
         );
-        poster.progress(task_place, "still working").await;
+        assert!(
+            !poster.wants(&nested_place),
+            "a deeper sub-context is not wanted either"
+        );
+        poster.progress(root_place, "root step").await;
         assert_eq!(
             echo.said.lock().unwrap().clone(),
-            [("#123".to_string(), "still working".to_string())],
-            "the platform was asked at the stripped parent address"
+            [("#123".to_string(), "root step".to_string())],
+            "a root turn's progress is posted at its own place"
+        );
+        // Defensive: even called directly, a sub-context posts and
+        // records nothing — the drop is before `post`, whose `Sending`
+        // record-before-send is never reached.
+        poster.progress(task_place, "task narration").await;
+        poster.progress(&nested_place, "nested narration").await;
+        assert_eq!(
+            echo.said.lock().unwrap().clone(),
+            [("#123".to_string(), "root step".to_string())],
+            "no sub-context progress was posted"
         );
     }
 

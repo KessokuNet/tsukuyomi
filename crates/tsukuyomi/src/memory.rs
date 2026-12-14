@@ -234,7 +234,7 @@ impl MemoryTools {
                      At most {} bytes. name: what to call it. about: what it is, in your words, so a later artifact_list can find it. \
                      source: where it came from, such as a message address, a task or a URL (by default, the place). by: who put it (by default, the bot). \
                      content_type: when the name does not say. place: the conversation you are in — the address this conversation is at — so the file is linked to its latest message and rides with that conversation's returns; omit it for a file that belongs to no message here. \
-                     The same bytes put twice are one artifact: the second put returns the first, with its name and source.",
+                     The same bytes put twice are one artifact: the second put returns the first, with its name and source. Keeping a file shows it to no one by itself: sharing it is either the published url its answer carries when one is configured — pass that link to the person — or attach, which posts the file itself into a chat message as a file part at a place you copy.",
                     size_of(MAX_ARTIFACT_BYTES)
                 ),
                 object(

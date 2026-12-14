@@ -54,6 +54,7 @@
 #![forbid(unsafe_code)]
 
 pub mod agent;
+pub mod attach;
 pub mod bot;
 pub mod channels;
 pub mod children;
