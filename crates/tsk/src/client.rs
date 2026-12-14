@@ -181,15 +181,28 @@ impl Client {
 
     /// Begin the `/trace` SSE stream: replay from `after` (an RFC3339
     /// instant, or the endpoint's recent-history default when none is
-    /// given), then the live tail.
+    /// given), in batches of `limit` (the endpoint caps it), then the
+    /// live tail, which keeps paging forward through any backlog.
     ///
     /// The status is known before any frame arrives — a refused caller or a
     /// bot with no trace source wired answers here, not mid-stream — so the
     /// caller checks it and then reads the body as it comes.
-    pub async fn trace_response(&self, after: Option<&str>) -> Result<reqwest::Response, String> {
-        let url = match after {
-            Some(after) => format!("{}/trace?after={}", self.base, percent_encode(after)),
-            None => format!("{}/trace", self.base),
+    pub async fn trace_response(
+        &self,
+        after: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<reqwest::Response, String> {
+        let mut query = Vec::new();
+        if let Some(after) = after {
+            query.push(format!("after={}", percent_encode(after)));
+        }
+        if let Some(limit) = limit {
+            query.push(format!("limit={limit}"));
+        }
+        let url = if query.is_empty() {
+            format!("{}/trace", self.base)
+        } else {
+            format!("{}/trace?{}", self.base, query.join("&"))
         };
         let mut request = self.http.get(&url).header("accept", "text/event-stream");
         if let Some(token) = &self.token {

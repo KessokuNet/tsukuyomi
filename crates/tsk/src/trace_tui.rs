@@ -1,7 +1,9 @@
 //! `tsk trace` as a terminal UI: the `/trace` stream, folded by
-//! [`crate::trace_state`] into episodes and span trees, drawn in three
-//! panes — episodes, the selected episode's spans, and the selected
-//! span's detail — under a header and a keybinding footer.
+//! [`crate::trace_state`] into episodes and span trees, drawn as one
+//! continuous waterfall — every episode's spans stream past in a single
+//! scroll, newest at the bottom — under a header and a keybinding
+//! footer. No panes, no selection: the scroll is the interface, which
+//! is what makes replaying a long history readable.
 //!
 //! The loop never blocks on either side: the network stream, terminal
 //! events, and a redraw tick are `tokio::select!`-ed together, so input
@@ -10,17 +12,20 @@
 //! is restored by a drop guard, so an error return or a panic unwinds
 //! through the same cleanup as a clean quit.
 //!
-//! Keys: `q` or Ctrl-C quit; `Tab` cycles pane focus; in the episode pane
-//! `↑`/`↓` (or `k`/`j`) pick an episode and `Enter`/`→` focuses its spans;
-//! in the span pane `↑`/`↓` move, `Enter` expands or collapses a span,
-//! `→` expands, `←` collapses or jumps to the parent; in the detail pane
-//! `j`/`k` and `PgUp`/`PgDn` scroll. `PgUp`/`PgDn` page the list panes.
+//! Keys: `q` or Ctrl-C quit; `↑`/`↓` (or `k`/`j`) scroll by line,
+//! `PgUp`/`PgDn` by page, `Home`/`g` to the top, `End`/`G` back to the
+//! latest (the default: the view sticks to the newest line until you
+//! scroll away, and new arrivals don't move a scrolled-up viewport);
+//! the mouse wheel scrolls too. Space pauses the stream.
 
 use std::collections::{HashSet, VecDeque};
 use std::io;
 use std::time::Duration;
 
-use crossterm::event::{Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    DisableMouseCapture, EnableMouseCapture, Event, EventStream, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers, MouseEventKind,
+};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -31,7 +36,7 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Layout};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Line;
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::widgets::Paragraph;
 use serde_json::Value;
 use stable_eyre::eyre::{Context, Result, eyre};
 
@@ -43,37 +48,11 @@ use crate::trace_state::{Episode, Span, TraceStore, format_duration, span_rows};
 /// no frames: a quarter second keeps the header honest without spinning.
 const TICK: Duration = Duration::from_millis(250);
 
-/// How far a page key moves a selection, or scrolls the detail.
-const PAGE: usize = 10;
+/// How far a page key scrolls the waterfall, in lines.
+const PAGE: usize = 20;
 
-/// Which pane the keys steer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Focus {
-    Episodes,
-    Spans,
-    Detail,
-}
-
-impl Focus {
-    fn cycle(self, forward: bool) -> Self {
-        let panes = [Focus::Episodes, Focus::Spans, Focus::Detail];
-        let at = panes.iter().position(|pane| *pane == self).unwrap_or(0);
-        let next = if forward {
-            (at + 1) % panes.len()
-        } else {
-            (at + panes.len() - 1) % panes.len()
-        };
-        panes[next]
-    }
-
-    fn label(self) -> &'static str {
-        match self {
-            Focus::Episodes => "episodes",
-            Focus::Spans => "spans",
-            Focus::Detail => "detail",
-        }
-    }
-}
+/// How far one mouse-wheel notch scrolls, in lines.
+const WHEEL: usize = 3;
 
 /// The stream's state, as the header prints it.
 #[derive(Debug, Clone)]
@@ -95,19 +74,17 @@ impl ConnState {
     }
 }
 
-/// Everything the screen shows, and where the keys point: the store, the
-/// selections, the expansion state, and the scroll. Rendering only reads a
-/// `View`; the loop and the key handler are the only writers.
+/// Everything the screen shows: the store and the scroll position.
+/// `scroll_up` counts lines away from the latest line (0 = following
+/// the tail), so new arrivals never move a scrolled-up viewport and
+/// the view sticks to the newest line by default. Rendering only reads
+/// a `View`; the loop and the key handler are the only writers.
 #[derive(Debug)]
 struct View {
     url: String,
     state: ConnState,
-    focus: Focus,
     store: TraceStore,
-    episode_at: usize,
-    span_id: Option<String>,
-    collapsed: HashSet<String>,
-    detail_scroll: u16,
+    scroll_up: usize,
     paused: bool,
     pending: VecDeque<(String, Value)>,
     quit: bool,
@@ -118,28 +95,21 @@ impl View {
         Self {
             url,
             state: ConnState::Connecting,
-            focus: Focus::Episodes,
             store: TraceStore::default(),
-            episode_at: 0,
-            span_id: None,
-            collapsed: HashSet::new(),
-            detail_scroll: 0,
+            scroll_up: 0,
             paused: false,
             pending: VecDeque::new(),
             quit: false,
         }
     }
 
-    /// Fold one event in — or buffer it while paused. The selections are
-    /// re-clamped afterwards, since a new episode or span can move the end
-    /// of either list under the cursor.
+    /// Fold one event in — or buffer it while paused.
     fn apply_event(&mut self, kind: &str, body: &Value) {
         if self.paused {
             self.pending.push_back((kind.to_string(), body.clone()));
             return;
         }
         self.store.apply(kind, body);
-        self.clamp();
     }
 
     fn set_paused(&mut self, paused: bool) {
@@ -149,125 +119,22 @@ impl View {
             for (kind, body) in buffered {
                 self.store.apply(&kind, &body);
             }
-            self.clamp();
         }
     }
 
-    fn clamp(&mut self) {
-        let count = self.store.episodes().len();
-        if count == 0 {
-            self.episode_at = 0;
-            return;
-        }
-        if self.episode_at >= count {
-            self.episode_at = count - 1;
-        }
-    }
-
-    fn episode(&self) -> Option<&Episode> {
-        self.store.episodes().get(self.episode_at)
-    }
-
-    fn rows(&self) -> Vec<crate::trace_state::SpanRow> {
-        match self.episode() {
-            Some(episode) => span_rows(episode, &self.collapsed),
-            None => Vec::new(),
-        }
-    }
-
-    /// The selected span row's index, resolving the remembered span id
-    /// (falling back to the first row when it is not showing — collapsed
-    /// under its parent, or not seen yet).
-    fn span_at(&self, rows: &[crate::trace_state::SpanRow]) -> Option<usize> {
-        if rows.is_empty() {
-            return None;
-        }
-        match &self.span_id {
-            Some(id) => Some(rows.iter().position(|row| &row.span_id == id).unwrap_or(0)),
-            None => Some(0),
-        }
-    }
-
-    fn span(&self) -> Option<&Span> {
-        let episode = self.episode()?;
-        let rows = self.rows();
-        let at = self.span_at(&rows)?;
-        episode.span(&rows[at].span_id)
-    }
-
-    fn move_episode(&mut self, step: isize) {
-        let count = self.store.episodes().len();
-        if count == 0 {
-            return;
-        }
-        let next = (self.episode_at as isize + step).clamp(0, count as isize - 1);
-        if next != self.episode_at as isize {
-            self.episode_at = next as usize;
-            self.span_id = None;
-            self.detail_scroll = 0;
-        }
-    }
-
-    fn move_span(&mut self, step: isize) {
-        let rows = self.rows();
-        let Some(at) = self.span_at(&rows) else {
-            return;
-        };
-        let next = (at as isize + step).clamp(0, rows.len() as isize - 1) as usize;
-        self.span_id = Some(rows[next].span_id.clone());
-        self.detail_scroll = 0;
-    }
-
-    fn toggle_expand(&mut self) {
-        let rows = self.rows();
-        let Some(at) = self.span_at(&rows) else {
-            return;
-        };
-        let row = &rows[at];
-        if !row.has_children {
-            return;
-        }
-        if self.collapsed.contains(&row.span_id) {
-            self.collapsed.remove(&row.span_id);
+    /// Scroll the waterfall: positive steps move up (away from the
+    /// latest line), negative steps move back down toward it.
+    /// `scroll_up == 0` is following the tail.
+    fn scroll_by(&mut self, step: isize) {
+        if step > 0 {
+            self.scroll_up = self.scroll_up.saturating_add(step as usize);
         } else {
-            self.collapsed.insert(row.span_id.clone());
+            self.scroll_up = self.scroll_up.saturating_sub((-step) as usize);
         }
     }
 
-    fn expand(&mut self) {
-        let rows = self.rows();
-        let Some(at) = self.span_at(&rows) else {
-            return;
-        };
-        self.collapsed.remove(&rows[at].span_id);
-    }
-
-    /// `←` collapses the span, or — already collapsed, or a leaf — jumps
-    /// to its parent instead.
-    fn collapse_or_parent(&mut self) {
-        let rows = self.rows();
-        let Some(at) = self.span_at(&rows) else {
-            return;
-        };
-        let row = rows[at].clone();
-        if row.has_children && !row.collapsed {
-            self.collapsed.insert(row.span_id);
-            return;
-        }
-        let Some(span) = self.span() else { return };
-        if let Some(parent_id) = span.parent_id.clone() {
-            self.span_id = Some(parent_id);
-            self.detail_scroll = 0;
-        }
-    }
-
-    fn scroll_detail(&mut self, step: i32) {
-        let next = self.detail_scroll as i32 + step;
-        self.detail_scroll = next.clamp(0, i32::from(u16::MAX)) as u16;
-    }
-
-    /// One key press. `q` and Ctrl-C quit from any pane; everything else
-    /// steers the focused one.
+    /// One key press: scroll keys steer the waterfall, space pauses
+    /// applying events, `q`/Ctrl-C quit.
     fn on_key(&mut self, key: KeyEvent) {
         if key.modifiers.contains(KeyModifiers::CONTROL)
             && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
@@ -277,34 +144,22 @@ impl View {
         }
         match key.code {
             KeyCode::Char('q') | KeyCode::Char('Q') => self.quit = true,
-            KeyCode::Tab => self.focus = self.focus.cycle(true),
-            KeyCode::BackTab => self.focus = self.focus.cycle(false),
             KeyCode::Char(' ') => self.set_paused(!self.paused),
-            KeyCode::Up | KeyCode::Char('k') => self.steer(-1),
-            KeyCode::Down | KeyCode::Char('j') => self.steer(1),
-            KeyCode::PageUp => self.steer(-(PAGE as isize)),
-            KeyCode::PageDown => self.steer(PAGE as isize),
-            KeyCode::Enter => match self.focus {
-                Focus::Episodes => self.focus = Focus::Spans,
-                Focus::Spans => self.toggle_expand(),
-                Focus::Detail => {}
-            },
-            KeyCode::Right => match self.focus {
-                Focus::Episodes => self.focus = Focus::Spans,
-                Focus::Spans => self.expand(),
-                Focus::Detail => {}
-            },
-            KeyCode::Left if self.focus == Focus::Spans => self.collapse_or_parent(),
+            KeyCode::Up | KeyCode::Char('k') => self.scroll_by(1),
+            KeyCode::Down | KeyCode::Char('j') => self.scroll_by(-1),
+            KeyCode::PageUp => self.scroll_by(PAGE as isize),
+            KeyCode::PageDown => self.scroll_by(-(PAGE as isize)),
+            KeyCode::Home | KeyCode::Char('g') => self.scroll_up = usize::MAX,
+            KeyCode::End | KeyCode::Char('G') => self.scroll_up = 0,
             _ => {}
         }
     }
 
-    /// A vertical step in the focused pane: a list move, or a detail scroll.
-    fn steer(&mut self, step: isize) {
-        match self.focus {
-            Focus::Episodes => self.move_episode(step),
-            Focus::Spans => self.move_span(step),
-            Focus::Detail => self.scroll_detail(step as i32),
+    fn on_mouse(&mut self, kind: MouseEventKind) {
+        match kind {
+            MouseEventKind::ScrollUp => self.scroll_by(WHEEL as isize),
+            MouseEventKind::ScrollDown => self.scroll_by(-(WHEEL as isize)),
+            _ => {}
         }
     }
 }
@@ -312,9 +167,9 @@ impl View {
 /// Follow `/trace` in the TUI until `q`, Ctrl-C, or the process is killed.
 /// The connect happens before the alternate screen is entered, so a refused
 /// caller is an ordinary error line, not a screen full of escape codes.
-pub async fn run(client: &Client, after: Option<&str>) -> Result<()> {
+pub async fn run(client: &Client, after: Option<&str>, limit: usize) -> Result<()> {
     let mut response = client
-        .trace_response(after)
+        .trace_response(after, Some(limit))
         .await
         .map_err(|error| eyre!(error))?;
     let _guard = Restore::enter().context("entering the terminal")?;
@@ -341,6 +196,7 @@ pub async fn run(client: &Client, after: Option<&str>) -> Result<()> {
                     Some(Ok(Event::Key(key))) if key.kind != KeyEventKind::Release => {
                         view.on_key(key);
                     }
+                    Some(Ok(Event::Mouse(mouse))) => view.on_mouse(mouse.kind),
                     Some(Ok(_)) => {}
                     _ => keys_done = true,
                 }
@@ -395,7 +251,12 @@ struct Restore(bool);
 impl Restore {
     fn enter() -> io::Result<Self> {
         enable_raw_mode()?;
-        match execute!(io::stdout(), EnterAlternateScreen, crossterm::cursor::Hide) {
+        match execute!(
+            io::stdout(),
+            EnterAlternateScreen,
+            EnableMouseCapture,
+            crossterm::cursor::Hide
+        ) {
             Ok(()) => Ok(Self(true)),
             Err(error) => {
                 let _ = disable_raw_mode();
@@ -411,12 +272,19 @@ impl Drop for Restore {
             return;
         }
         let _ = disable_raw_mode();
-        let _ = execute!(io::stdout(), LeaveAlternateScreen, crossterm::cursor::Show);
+        let _ = execute!(
+            io::stdout(),
+            DisableMouseCapture,
+            LeaveAlternateScreen,
+            crossterm::cursor::Show
+        );
     }
 }
 
 /// Draw the whole screen from the view. Pure read: the same view always
-/// draws the same screen.
+/// draws the same screen. The waterfall is sliced to the visible window
+/// here (not `Paragraph::scroll`, whose u16 offset would wrap on a long
+/// history): the offset counts back from the latest line by `scroll_up`.
 fn draw(frame: &mut ratatui::Frame<'_>, view: &View) {
     let rows = Layout::vertical([
         Constraint::Length(1),
@@ -424,12 +292,6 @@ fn draw(frame: &mut ratatui::Frame<'_>, view: &View) {
         Constraint::Length(1),
     ])
     .split(frame.area());
-    let panes = Layout::horizontal([
-        Constraint::Percentage(26),
-        Constraint::Percentage(34),
-        Constraint::Percentage(40),
-    ])
-    .split(rows[1]);
 
     let paused_note = if view.paused {
         format!(" · PAUSED ({} buffered)", view.pending.len())
@@ -446,60 +308,122 @@ fn draw(frame: &mut ratatui::Frame<'_>, view: &View) {
     );
     frame.render_widget(Paragraph::new(header), rows[0]);
 
-    frame.render_widget(episode_lines(view), panes[0]);
-    frame.render_widget(span_lines(view), panes[1]);
-    frame.render_widget(detail_lines(view), panes[2]);
+    let lines = waterfall_lines(view);
+    let height = rows[1].height as usize;
+    let offset = lines
+        .len()
+        .saturating_sub(height.saturating_add(view.scroll_up));
+    let end = (offset + height).min(lines.len());
+    frame.render_widget(Paragraph::new(lines[offset..end].to_vec()), rows[1]);
 
+    let position = if view.scroll_up == 0 {
+        "following latest"
+    } else if view.paused {
+        "paused"
+    } else {
+        "scrolled up — End for latest"
+    };
     let footer = format!(
-        "focus: {} · q/Ctrl-C quit · Tab pane · ↑↓/jk move · Enter expand · space pause · PgUp/PgDn page — {}",
-        view.focus.label(),
-        if view.paused {
-            "streaming paused"
-        } else {
-            "streaming"
-        },
+        "↑↓/jk scroll · PgUp/PgDn page · Home/End jump · wheel scroll · space pause · q/Ctrl-C quit — {position}"
     );
     frame.render_widget(Paragraph::new(footer), rows[2]);
 }
 
-fn pane<'a>(title: &str, focused: bool, lines: Vec<Line<'a>>) -> Paragraph<'a> {
-    let mut block = Block::default()
-        .borders(Borders::ALL)
-        .title(title.to_string());
-    if focused {
-        block = block.border_style(Style::default().fg(Color::Yellow));
-    }
-    Paragraph::new(lines).block(block)
-}
-
-fn episode_lines(view: &View) -> Paragraph<'_> {
+/// The whole stream as waterfall lines: each episode as a header, its
+/// spans indented by depth in start order, and a span's detail (stored
+/// attributes, or its live streamed text while it runs) inline beneath
+/// it, capped so one verbose span cannot flood the scroll.
+fn waterfall_lines(view: &View) -> Vec<Line<'static>> {
+    let collapsed = HashSet::new();
     let mut lines = Vec::new();
-    for (at, episode) in view.store.episodes().iter().enumerate() {
-        let selected = at == view.episode_at && view.focus == Focus::Episodes;
-        let prefix = if at == view.episode_at { "> " } else { "  " };
-        let marker = episode_marker(episode);
+    for episode in view.store.episodes() {
         let duration = episode
             .duration_ms()
             .map(format_duration)
             .unwrap_or_default();
-        let text = format!(
-            "{prefix}{marker} {} {} {} {} {}",
+        let mut head = format!(
+            "{} {} {} · {} · {}",
+            episode_marker(episode),
+            short_time(&episode.started_at),
             episode.name,
             episode.conversation.as_deref().unwrap_or("-"),
             episode.status,
-            short_time(&episode.started_at),
-            duration,
         );
-        let mut line = Line::from(text);
-        if selected {
+        if !duration.is_empty() {
+            head.push(' ');
+            head.push_str(&duration);
+        }
+        let mut line = Line::from(head);
+        if episode.status.contains("error") || episode.status.contains("fail") {
+            line = line.style(Style::default().fg(Color::Red).add_modifier(Modifier::BOLD));
+        } else if !episode.ended() {
+            line = line.style(
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            );
+        } else {
             line = line.style(Style::default().add_modifier(Modifier::BOLD));
         }
         lines.push(line);
+        for row in span_rows(episode, &collapsed) {
+            let Some(span) = episode.span(&row.span_id) else {
+                continue;
+            };
+            let indent = "  ".repeat(row.depth);
+            let name = if span.name.is_empty() {
+                span.span_id.as_str()
+            } else {
+                span.name.as_str()
+            };
+            let running = if span.finished {
+                span.duration_ms().map(format_duration).unwrap_or_default()
+            } else {
+                "running".to_string()
+            };
+            let mut text = format!("{indent}{name}");
+            if !running.is_empty() {
+                text.push(' ');
+                text.push_str(&running);
+            }
+            if !span.status.is_empty() {
+                text.push(' ');
+                text.push_str(&span.status);
+            }
+            let mut line = Line::from(text);
+            if span.status.contains("error") || span.status.contains("fail") || span.error.is_some()
+            {
+                line = line.style(Style::default().fg(Color::Red));
+            } else if !span.finished {
+                line = line.style(Style::default().fg(Color::Yellow));
+            }
+            lines.push(line);
+            let detail = span.detail_text();
+            if detail.starts_with('(') {
+                continue; // "(no attributes)" / "(running — …)": no inline detail to show
+            }
+            let detail_lines: Vec<&str> = detail.lines().collect();
+            for dl in detail_lines.iter().take(10) {
+                lines.push(
+                    Line::from(format!("{indent}  {dl}"))
+                        .style(Style::default().add_modifier(Modifier::DIM)),
+                );
+            }
+            if detail_lines.len() > 10 {
+                lines.push(
+                    Line::from(format!(
+                        "{indent}  ⋮ {} more lines",
+                        detail_lines.len() - 10
+                    ))
+                    .style(Style::default().add_modifier(Modifier::DIM)),
+                );
+            }
+        }
     }
     if lines.is_empty() {
         lines.push(Line::from("(waiting for episodes…)"));
     }
-    pane("episodes", view.focus == Focus::Episodes, lines)
+    lines
 }
 
 fn episode_marker(episode: &Episode) -> &'static str {
@@ -512,69 +436,7 @@ fn episode_marker(episode: &Episode) -> &'static str {
     }
 }
 
-fn span_lines(view: &View) -> Paragraph<'_> {
-    let rows = view.rows();
-    let selected = view.span_at(&rows);
-    let episode = view.episode();
-    let mut lines = Vec::new();
-    for (at, row) in rows.iter().enumerate() {
-        let Some(span) = episode.and_then(|episode| episode.span(&row.span_id)) else {
-            continue;
-        };
-        let marker = if !row.has_children {
-            "  "
-        } else if row.collapsed {
-            "▸ "
-        } else {
-            "▾ "
-        };
-        let running = if span.finished {
-            span.duration_ms().map(format_duration).unwrap_or_default()
-        } else {
-            "running".to_string()
-        };
-        let name = if span.name.is_empty() {
-            span.span_id.as_str()
-        } else {
-            span.name.as_str()
-        };
-        let indent = "  ".repeat(row.depth);
-        let prefix = if Some(at) == selected { "> " } else { "  " };
-        let mut line = Line::from(format!(
-            "{prefix}{indent}{marker}{name} {running} {}",
-            span.status
-        ));
-        if Some(at) == selected && view.focus == Focus::Spans {
-            line = line.style(Style::default().add_modifier(Modifier::BOLD));
-        }
-        lines.push(line);
-    }
-    if lines.is_empty() {
-        lines.push(Line::from("(no spans yet)"));
-    }
-    pane("spans", view.focus == Focus::Spans, lines)
-}
-
-fn detail_lines(view: &View) -> Paragraph<'_> {
-    let (title, text) = match view.span() {
-        Some(span) => {
-            let title = if span.name.is_empty() {
-                "detail".to_string()
-            } else {
-                format!("detail: {}", span.name)
-            };
-            (title, span.detail_text())
-        }
-        None => ("detail".to_string(), "(select a span)".to_string()),
-    };
-    let lines: Vec<Line<'static>> = text
-        .lines()
-        .map(|line| Line::from(line.to_string()))
-        .collect();
-    pane(&title, view.focus == Focus::Detail, lines).scroll((view.detail_scroll, 0))
-}
-
-/// The clock part of an RFC3339 instant, for the episode list.
+/// The clock part of an RFC3339 instant, for episode headers.
 fn short_time(started_at: &str) -> &str {
     match started_at.get(11..19) {
         Some(time) if started_at.len() >= 19 => time,
@@ -617,10 +479,7 @@ mod tests {
 
     #[test]
     fn the_screen_names_the_episode_and_its_spans() {
-        let mut view = seeded();
-        // Select the finished child span, whose attributes the detail shows.
-        view.on_key(key(KeyCode::Tab));
-        view.on_key(key(KeyCode::Char('j')));
+        let view = seeded();
         let backend = TestBackend::new(100, 30);
         let mut terminal = Terminal::new(backend).expect("a test terminal");
         terminal.draw(|frame| draw(frame, &view)).expect("a draw");
@@ -638,25 +497,29 @@ mod tests {
     }
 
     #[test]
-    fn keys_move_select_and_expand() {
+    fn keys_scroll_the_waterfall() {
         let mut view = seeded();
-        // Tab into spans, j down to the child span.
-        view.on_key(key(KeyCode::Tab));
-        assert_eq!(view.focus, Focus::Spans);
-        view.on_key(key(KeyCode::Char('j')));
-        assert_eq!(
-            view.span().map(|span| span.name.as_str()),
-            Some("model.call")
-        );
-        // k back up to the root, Enter collapses it.
+        assert_eq!(view.scroll_up, 0, "following the latest line");
+        view.on_key(key(KeyCode::Up));
         view.on_key(key(KeyCode::Char('k')));
-        assert_eq!(view.span().map(|span| span.name.as_str()), Some("turn"));
-        view.on_key(key(KeyCode::Enter));
-        assert!(view.collapsed.contains("s0"));
-        assert_eq!(view.rows().len(), 1, "the child is hidden while collapsed");
-        // Enter again expands.
-        view.on_key(key(KeyCode::Enter));
-        assert_eq!(view.rows().len(), 2);
+        assert_eq!(view.scroll_up, 2);
+        // New arrivals do not move a scrolled-up viewport.
+        view.apply_event(
+            "trace.created",
+            &json!({"trace":{"id":"t2","name":"wake","started_at":"2026-01-01T00:01:00Z"}}),
+        );
+        assert_eq!(view.scroll_up, 2);
+        view.on_key(key(KeyCode::Down));
+        assert_eq!(view.scroll_up, 1);
+        view.on_key(key(KeyCode::PageDown));
+        assert_eq!(
+            view.scroll_up, 0,
+            "paging down saturates at the latest line"
+        );
+        view.on_key(key(KeyCode::Home));
+        assert_eq!(view.scroll_up, usize::MAX);
+        view.on_key(key(KeyCode::End));
+        assert_eq!(view.scroll_up, 0);
         // q quits.
         view.on_key(key(KeyCode::Char('q')));
         assert!(view.quit);

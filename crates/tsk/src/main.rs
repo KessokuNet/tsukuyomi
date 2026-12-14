@@ -3,8 +3,9 @@
 //! ```text
 //! tsk check                 print the bot's agent card, and stop
 //! tsk ask [--context ID] TEXT…   send one message over A2A, print the answer
-//! tsk trace [--tui|--raw]  follow the bot's /trace stream: a TUI on a TTY,
-//!                            one line per event when piped (or `--raw` payloads)
+//! tsk trace [--tui|--raw]  follow the bot's /trace stream as one scroll:
+//!                            every stored episode replays, then live tails
+//!                            (ratatui waterfall on a TTY; `--raw` payloads)
 //! tsk acp                   speak ACP on stdin/stdout, over A2A (for an editor)
 //! ```
 //!
@@ -101,29 +102,37 @@ enum Command {
         text: Vec<String>,
     },
 
-    /// Follow the bot's trace stream: a TUI on a terminal, lines otherwise.
+    /// Follow the bot's trace stream as one continuous scroll, like a
+    /// tail: every stored episode replays first (oldest first), then
+    /// live ones stream in as they happen.
     ///
-    /// Replays recent episodes first, then tails live ones. On a TTY the
-    /// default is the TUI (episodes, span tree, and span detail in panes;
-    /// select with the arrow keys or j/k, expand with Enter, Tab cycles
-    /// panes, PgUp/PgDn page or scroll, space pauses the stream, q or
-    /// Ctrl-C quits). `--raw` prints each event's data payload untouched;
-    /// `--tui` forces the TUI even when stdout is piped. Piped stdout
-    /// without either flag is the one-line-per-event mode, so the stream
-    /// can be filtered and saved like any other command's output.
+    /// On a terminal the default is the ratatui waterfall: one
+    /// continuous scroll (episode headers, spans indented by depth,
+    /// each span's detail inline beneath it) with proper scrolling
+    /// through the whole history — `↑`/`↓` or `j`/`k` by line,
+    /// `PgUp`/`PgDn` by page, `Home`/`End` to the ends, mouse wheel,
+    /// space pauses the stream, `q` or Ctrl-C quits. Piped stdout
+    /// gets the line stream instead, so it can be filtered and saved
+    /// like any other command's output; `--tui` forces the waterfall
+    /// even when piped. `--raw` prints each event's data payload
+    /// untouched.
     Trace {
-        /// Print SSE data payloads untouched, instead of the TUI or lines.
+        /// Print SSE data payloads untouched, instead of lines or the TUI.
         #[arg(long, conflicts_with = "tui")]
         raw: bool,
 
-        /// Force the trace TUI, even when stdout is not a terminal.
+        /// Open the ratatui waterfall even when stdout is not a terminal.
         #[arg(long)]
         tui: bool,
 
         /// Replay episodes that started at or after this RFC3339 instant,
-        /// instead of the endpoint's recent-history default.
+        /// instead of every stored episode.
         #[arg(long)]
         after: Option<String>,
+
+        /// Episodes per replay/poll batch (the bot caps this at 200).
+        #[arg(long)]
+        limit: Option<usize>,
     },
 
     /// Speak ACP on stdin and stdout, over A2A: the editor shim.
@@ -153,7 +162,12 @@ async fn main() -> Result<()> {
     match arguments.command {
         Command::Check { json } => check(&client, json).await,
         Command::Ask { context, text } => ask(&client, context.as_deref(), &text.join(" ")).await,
-        Command::Trace { raw, tui, after } => trace(&client, raw, tui, after.as_deref()).await,
+        Command::Trace {
+            raw,
+            tui,
+            after,
+            limit,
+        } => trace(&client, raw, tui, after.as_deref(), limit).await,
         Command::Acp {
             context,
             turn_timeout,
@@ -291,23 +305,38 @@ async fn ask(client: &Client, context: Option<&str>, text: &str) -> Result<()> {
     Ok(())
 }
 
-/// Follow `/trace` in the mode the flags and the terminal pick: the TUI
-/// on a TTY (or under `--tui`), lines otherwise — `--raw` is always lines
-/// with the payloads untouched. A piped stdout is never a TUI by default:
-/// the stream has to stay filterable.
-async fn trace(client: &Client, raw: bool, tui: bool, after: Option<&str>) -> Result<()> {
+/// Where a default replay starts: every stored episode, oldest first.
+/// The endpoint's own no-`after` default is a 30-day window of recent
+/// history; naming the epoch asks for all of it, and the live tail keeps
+/// paging forward through the backlog in `limit` batches.
+const ALL_EPOCH: &str = "1970-01-01T00:00:00Z";
+
+/// Follow `/trace` in the mode the flags and the terminal pick: the
+/// ratatui waterfall on a TTY (or under `--tui`), scrolling lines
+/// otherwise — `--raw` is always lines with the payloads untouched.
+/// A piped stdout is never a TUI by default: the stream has to stay
+/// filterable.
+async fn trace(
+    client: &Client,
+    raw: bool,
+    tui: bool,
+    after: Option<&str>,
+    limit: Option<usize>,
+) -> Result<()> {
+    let after = after.or(Some(ALL_EPOCH));
+    let limit = limit.unwrap_or(200);
     if !raw && (tui || std::io::stdout().is_terminal()) {
-        return trace_tui::run(client, after).await;
+        return trace_tui::run(client, after, limit).await;
     }
-    trace_lines(client, raw, after).await
+    trace_lines(client, raw, after, limit).await
 }
 
 /// Follow `/trace` in line mode: replay, then live, until the stream ends
 /// or Ctrl-C. Each event is printed as it arrives and flushed, so a pipe
 /// sees it when it happens, not when the buffer fills.
-async fn trace_lines(client: &Client, raw: bool, after: Option<&str>) -> Result<()> {
+async fn trace_lines(client: &Client, raw: bool, after: Option<&str>, limit: usize) -> Result<()> {
     let mut response = client
-        .trace_response(after)
+        .trace_response(after, Some(limit))
         .await
         .map_err(|error| eyre!(error))?;
     let mut sse = trace::Sse::default();
