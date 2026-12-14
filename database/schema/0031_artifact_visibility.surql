@@ -20,11 +20,19 @@
 -- the same bytes does not restate it. Existing rows hold no value yet, and
 -- on a SCHEMAFULL table with rows at compatibility level 4 the migration
 -- must say what they become (`MIGRATE EXISTING ROWS`, as `0027` does):
--- none becomes 'unlisted'.
+-- none becomes 'unlisted', a stored 'listed'/'private' is kept.
+--
+-- No `IF NOT EXISTS`: when this migration first reached production the
+-- field did not exist yet and `artifact_put` (which writes it) failed;
+-- the bot added it by hand as `none | string` via `memory_sql`
+-- (2026-12-14). This DEFINE therefore (re)types the field either way —
+-- creating the union field, or tightening the hand-added one — and the
+-- MIGRATE clause backfills every row to a real value, so no row is left
+-- holding NONE for readers to decode.
 --
 -- NOTE: numbered 0031 here; a sibling slice adds a different 0031 in its own
 -- fork, and the parent renumbers at merge.
 
-DEFINE FIELD IF NOT EXISTS visibility ON artifact TYPE 'listed' | 'unlisted' | 'private' DEFAULT 'unlisted'
-  MIGRATE EXISTING ROWS AS visibility_before_0031 USING IF $value IS NONE THEN 'unlisted' ELSE <string> $value END FALLBACK 'unlisted'
+DEFINE FIELD visibility ON artifact TYPE 'listed' | 'unlisted' | 'private' DEFAULT 'unlisted'
+  MIGRATE EXISTING ROWS AS visibility_before_0031 USING IF $value = 'listed' THEN 'listed' ELSE IF $value = 'private' THEN 'private' ELSE 'unlisted' END END FALLBACK 'unlisted'
   COMMENT 'Viewer visibility: listed appears in the tsukuyomi-web list; unlisted (the default) is reachable by link and id only; private is reserved for owner-only access (enforced by the OIDC slice). No value hides an artifact from the bot artifact_list.';
