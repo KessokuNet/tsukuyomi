@@ -12,7 +12,11 @@
 #   build partway through (which is exactly what happened once). sccache's directory lives
 #   inside it, so one bind carries both.
 # * **the layer cache** (`--cache-from`/`--cache-to`) keeps the stages themselves: the rust
-#   toolchain, the tools, the sccache install. With `TSUKUYOMI_BUILD_CACHE_REF` set it is a
+#   toolchain, the tools, the sccache install, and the `cargo fetch` layer — the downloaded
+#   crate registry, keyed on `Cargo.lock`, the crate manifests and `vendor/`, so a
+#   source-only change does not re-download every crate (the registry is a real layer, not
+#   a cache mount, which would start empty on a fresh CI builder). With
+#   `TSUKUYOMI_BUILD_CACHE_REF` set it is a
 #   registry cache, shared with CI and other machines; without it the local layer store is
 #   used, which already survives between builds on this host.
 #

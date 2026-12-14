@@ -105,16 +105,42 @@ WORKDIR /src
 ARG CARGO_BUILD_JOBS=2
 ENV CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}
 
-# The whole workspace, because a crate's build depends on its siblings' sources, not only on
-# their manifests. `Cargo.lock` is part of it: the build is `--locked`, so a layer without the
-# lock file fails rather than quietly upgrading a crate.
+# Dependency fetch, layered ahead of the sources. Only the manifests, the lock file and the
+# vendored patch target are copied first, and `cargo fetch` runs with no cache mount, so the
+# downloaded registry lands in a real image layer. The layer cache (`--cache-from`/`--cache-to`,
+# the CI buildcache) keys that layer on exactly these inputs, so a source-only change reuses it
+# instead of re-downloading every crate. A registry *cache mount* could not do this in CI: every
+# job gets fresh tmpfs podman storage, the mount starts empty, and a cache mount is never part
+# of a layer -- the sccache-install layer above keeps its own mount, which is fine there because
+# it is out of scope for this layering and its downloads are not the workspace's.
+#
+# Every member manifest is copied individually: `cargo fetch` must resolve the whole workspace
+# (the `crates/*` glob fails with no member manifests present), and a wildcard COPY would
+# flatten the per-crate paths. Keep this list in sync with `crates/` when a crate is added.
+# `Cargo.lock` is part of it: the build is `--locked`, so a layer without the lock file fails
+# rather than quietly upgrading a crate.
 COPY Cargo.toml Cargo.lock ./
-COPY crates ./crates
+COPY crates/tsukuyomi/Cargo.toml ./crates/tsukuyomi/Cargo.toml
+COPY crates/tsukuyomi-acp/Cargo.toml ./crates/tsukuyomi-acp/Cargo.toml
+COPY crates/tsukuyomi-codemode/Cargo.toml ./crates/tsukuyomi-codemode/Cargo.toml
+COPY crates/tsukuyomi-core/Cargo.toml ./crates/tsukuyomi-core/Cargo.toml
+COPY crates/tsukuyomi-store/Cargo.toml ./crates/tsukuyomi-store/Cargo.toml
+COPY crates/tsukuyomi-toolhost/Cargo.toml ./crates/tsukuyomi-toolhost/Cargo.toml
+COPY crates/tsukuyomi-toolserver/Cargo.toml ./crates/tsukuyomi-toolserver/Cargo.toml
 # The workspace patches surrealkit from vendor/ (`[patch.crates-io]` in
-# Cargo.toml); without it the build fails with "patch location
+# Cargo.toml); without it resolution/fetch fails with "patch location
 # /src/vendor/surrealkit does not contain packages matching surrealkit"
-# (run 23 — the copy predates the vendoring).
+# (run 23 — the copy predates the vendoring). It must therefore precede the fetch, not only
+# the compile.
 COPY vendor ./vendor
+
+# No `--mount=type=cache` on the registry here, deliberately (see above): the fetched crates
+# are the layer.
+RUN cargo fetch --locked
+
+# The whole workspace now, because a crate's build depends on its siblings' sources, not only on
+# their manifests. This COPY overlays the manifests copied above with the full trees.
+COPY crates ./crates
 # The schema is compiled in (`surrealkit::embed_schema!` in crates/tsukuyomi/src/schema.rs), so
 # `migrate` works from an image with no checkout beside it. Without it the build fails.
 COPY database ./database
@@ -136,16 +162,20 @@ ARG SCCACHE_REGION=
 ARG SCCACHE_S3_USE_SSL=false
 ARG SCCACHE_S3_KEY_PREFIX=tsukuyomi
 
-# The registry is a cache mount: a rebuild re-downloads nothing, and the cache never ends up in
-# a layer. The target directory is not one, because a release build of this workspace is several
+# No registry cache mount here either: it would shadow the fetch layer's registry with an empty
+# directory on a fresh builder (CI's empty tmpfs storage), which is the re-download this
+# layering exists to remove. `CARGO_NET_OFFLINE=true` is scoped to this one `cargo build` so a
+# registry the fetch layer did not cover fails loudly instead of silently downloading.
+#
+# The target directory is not a cache mount, because a release build of this workspace is several
 # gigabytes and a cache mount lives inside the build container's own storage — on a host with a
 # container-size quota that is where the build dies. For an incremental rebuild, bind one:
 #
 #   podman build -v $PWD/target:/src/target:Z -t tsukuyomi .
 #
-# The binaries are copied out inside the same step, since a cache mount is not part of the image.
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/sccache \
+# The binaries are copied to /out inside the same step, so the runtime stage can copy them from
+# there; the target directory itself stays out of the image either way.
+RUN --mount=type=cache,target=/sccache \
     --mount=type=secret,id=sccache_env,required=false \
     set -eu; \
     if [ -f /run/secrets/sccache_env ]; then set -a; . /run/secrets/sccache_env; set +a; fi; \
@@ -157,7 +187,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     else \
       echo "sccache: disk cache in $SCCACHE_DIR"; \
     fi; \
-    cargo build --locked --release --bins -p tsukuyomi -p tsukuyomi-toolserver -p tsukuyomi-acp; \
+    CARGO_NET_OFFLINE=true cargo build --locked --release --bins -p tsukuyomi -p tsukuyomi-toolserver -p tsukuyomi-acp; \
     mkdir -p /out; \
     cp target/release/tsukuyomi target/release/tsukuyomi-toolserver target/release/tsukuyomi-acp /out/; \
     sccache --show-stats
