@@ -340,12 +340,17 @@ impl ReasoningCatch {
     }
 }
 
-/// The reply as a reader reads it: the answer text — the head's text
-/// projection, its text blocks concatenated — then the calls it made,
-/// by id and name. Their arguments are not repeated here; the
-/// `tool.call` spans carry them.
+/// The reply as a reader reads it: the answer text — the content's text
+/// blocks concatenated — then the calls it made, by id and name. Their
+/// arguments are not repeated here; the `tool.call` spans carry them.
+///
+/// The text comes from `content`, not the head: rig's `head()` is
+/// origin-and-stop with empty content, so `head.text()` is always `""`
+/// and every real provider reply recorded an empty `model.reply`
+/// (only the call list survived). `turn.answer` stayed correct because
+/// it is projected from the run's final response, not this span.
 fn reply_text(reply: &ModelReply) -> String {
-    let mut text = reply.head.text();
+    let mut text = AssistantContent::concat_text(&reply.content);
     let calls: Vec<String> = reply
         .content
         .iter()
@@ -1410,6 +1415,32 @@ mod tests {
         }
         assert!(got.iter().all(|k| k == "model.delta"), "{got:?}");
         watchers.unregister(id);
+    }
+
+    /// Regression pin: `reply_text` read `head.text()`, and rig's
+    /// `head()` carries no content (`content: Vec::new()`, origin and
+    /// stop only) — every real provider reply recorded an empty
+    /// `model.reply`, so no trace viewer could show what the model
+    /// said. The text lives in `content`.
+    #[test]
+    fn the_recorded_reply_carries_the_models_words() {
+        // A reply whose head is content-less, as every provider reply's
+        // is (`provider::reply` takes the head from `response.head()`
+        // and the words from `response.choice`): the words must still
+        // be found, and the calls listed after them.
+        let mut reply = ModelReply::tool_calls(vec![("call_1", "bash", serde_json::json!({"command": "true"}))])
+            .expect("a named call");
+        reply.content.insert(
+            0,
+            rig_core::completion::AssistantContent::text("something useful"),
+        );
+        assert_eq!(reply.head.text(), "", "the head carries no content");
+        let text = reply_text(&reply);
+        assert!(text.starts_with("something useful"), "{text}");
+        assert!(text.contains("[tool calls: call_1 bash]"), "{text}");
+        // And the plain-speaking reply, no calls: just the words.
+        let spoken = ModelReply::text("extremely. i'm a bot of few words");
+        assert_eq!(reply_text(&spoken), "extremely. i'm a bot of few words");
     }
 
     #[test]
