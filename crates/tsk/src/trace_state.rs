@@ -260,7 +260,8 @@ fn human_bytes(n: i64) -> String {
 }
 
 /// A finished span's attributes as readable lines, by span kind.
-/// Shared by the waterfall and the line stream (`trace::human_lines`).
+/// Shared by the transcript's tool cards and the line stream
+/// (`trace::human_lines`).
 pub fn finished_summary(name: &str, attributes: &Value) -> Vec<String> {
     let Some(attrs) = attributes.as_object() else {
         return Vec::new();
@@ -390,6 +391,82 @@ fn generic_summary(attrs: &serde_json::Map<String, Value>) -> Vec<String> {
     lines
 }
 
+/// What a span is in the transcript view: the chat-shaped blocks a session
+/// view is made of, versus the plumbing spans that collapse to one line.
+/// Pi's session view is the model — a user message, assistant prose with
+/// tool-call cards inline, and nothing else at full size. Depth and
+/// parentage do not survive into the transcript: order is chronological.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockKind {
+    /// An incoming message (`arrival`): the user's text.
+    User,
+    /// A model reply (`model.call`): streamed text while it runs, the
+    /// stored reply once finished, reasoning collapsed behind a label.
+    Assistant,
+    /// A tool invocation (`tool.call`): a card — header, capped output.
+    Tool,
+    /// Everything else (intake, judge, turn, wake, …): one muted line.
+    System,
+}
+
+impl Span {
+    /// This span's transcript kind, by name — the names are the bot's own
+    /// span names (`channels.rs`, `tracing.rs`), so this stays a name match.
+    pub fn block_kind(&self) -> BlockKind {
+        match self.name.as_str() {
+            "arrival" => BlockKind::User,
+            "model.call" => BlockKind::Assistant,
+            "tool.call" => BlockKind::Tool,
+            _ => BlockKind::System,
+        }
+    }
+
+    /// The text this block shows at full size, or `None` when the block is
+    /// only its header line. A finished span reads its stored attributes;
+    /// a running one streams what its deltas accumulated.
+    pub fn block_text(&self) -> Option<String> {
+        match self.block_kind() {
+            BlockKind::User => {
+                let text = self.attr_str("arrival.text")?;
+                let text = text.trim();
+                (!text.is_empty()).then(|| text.to_string())
+            }
+            BlockKind::Assistant => self.assistant_text(),
+            BlockKind::Tool | BlockKind::System => None,
+        }
+    }
+
+    fn assistant_text(&self) -> Option<String> {
+        if self.finished {
+            let reply = self.attr_str("model.reply")?;
+            // Without a turn's own text the reply is only the call list;
+            // the tool cards that follow say it better, so show nothing.
+            let text = reply.split("\n[tool calls:").next().unwrap_or(reply).trim();
+            return (!text.is_empty()).then(|| text.to_string());
+        }
+        let text = self.live.get("text")?.trim();
+        (!text.is_empty()).then(|| text.to_string())
+    }
+
+    /// Whether this assistant block has reasoning to show behind its
+    /// collapsed label: streamed reasoning while running, or the stored
+    /// `model.reasoning` once finished.
+    pub fn has_reasoning(&self) -> bool {
+        if self.finished {
+            self.attr_str("model.reasoning")
+                .is_some_and(|text| !text.trim().is_empty())
+        } else {
+            self.live
+                .get("reasoning")
+                .is_some_and(|text| !text.trim().is_empty())
+        }
+    }
+
+    fn attr_str(&self, key: &str) -> Option<&str> {
+        self.attributes.get(key).and_then(Value::as_str)
+    }
+}
+
 /// One visible span-tree row: the span, its depth, and whether its children
 /// are showing.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -442,6 +519,18 @@ pub fn span_rows(episode: &Episode, collapsed: &HashSet<String>) -> Vec<SpanRow>
     let mut rows = Vec::new();
     walk(episode, None, 0, collapsed, &mut rows);
     rows
+}
+
+/// The episode's spans as a transcript reads them: every span once, in
+/// start order, flat. Parentage is deliberately dropped — a session view
+/// is a sequence of messages and tool calls, not a tree — so a child that
+/// finished before its parent still lands where it started. Spans with no
+/// parseable start keep arrival order at the head, as [`span_rows`]'s
+/// orphan rule treats them.
+pub fn transcript_spans(episode: &Episode) -> Vec<&Span> {
+    let mut spans: Vec<&Span> = episode.spans.iter().collect();
+    spans.sort_by_key(|span| parse_rfc3339_ms(&span.started_at).unwrap_or(i64::MIN));
+    spans
 }
 
 /// Every episode seen, in arrival order — the endpoint replays oldest
@@ -761,6 +850,50 @@ mod tests {
         assert_eq!((rows[0].span_id.as_str(), rows[0].depth), ("s0", 0));
         assert_eq!((rows[1].span_id.as_str(), rows[1].depth), ("s1", 1));
         assert!(rows[0].has_children && !rows[0].collapsed);
+    }
+
+    #[test]
+    fn the_transcript_is_flat_kinds_in_start_order() {
+        // The regression this pins: the view used to print the span tree
+        // indented by depth ("indentation hell") instead of a transcript.
+        let mut store = TraceStore::default();
+        feed(
+            &mut store,
+            vec![
+                json!({"type":"trace.created","trace_id":"t5","trace":{"id":"t5","name":"turn","conversation":"discord:#1","started_at":T0}}),
+                json!({"type":"span.started","trace_id":"t5","span_id":"s0","span":{"id":"s0","name":"turn","started_at":T0}}),
+                json!({"type":"span.started","trace_id":"t5","span_id":"s1","span":{"id":"s1","name":"arrival","parent_id":"s0","started_at":"2026-01-01T00:00:00.010Z"}}),
+                json!({"type":"span.finished","trace_id":"t5","span_id":"s1","span":{"id":"s1","name":"arrival","parent_id":"s0","started_at":"2026-01-01T00:00:00.010Z","ended_at":"2026-01-01T00:00:00.020Z","status":"ok","attributes":{"arrival.text":"why did the token die"}}}),
+                json!({"type":"span.started","trace_id":"t5","span_id":"s2","span":{"id":"s2","name":"model.call","parent_id":"s0","started_at":"2026-01-01T00:00:00.100Z"}}),
+                json!({"type":"model.delta","trace_id":"t5","span_id":"s2","span_name":"model.call","delta":{"kind":"reasoning","text":"checking the log"}}),
+                json!({"type":"model.delta","trace_id":"t5","span_id":"s2","span_name":"model.call","delta":{"kind":"text","text":"It died because JWT"}}),
+                json!({"type":"span.started","trace_id":"t5","span_id":"s3","span":{"id":"s3","name":"tool.call","parent_id":"s0","started_at":"2026-01-01T00:00:00.200Z"}}),
+                json!({"type":"span.finished","trace_id":"t5","span_id":"s3","span":{"id":"s3","name":"tool.call","parent_id":"s0","started_at":"2026-01-01T00:00:00.200Z","ended_at":"2026-01-01T00:00:00.300Z","status":"ok","attributes":{"tool.name":"bash","tool.args":"{\"command\":\"journalctl -u kaguya\"}","tool.result":"{\"output\":\"one line\",\"exitCode\":0}","tool.bytes":8}}}),
+                json!({"type":"span.started","trace_id":"t5","span_id":"s4","span":{"id":"s4","name":"judge","parent_id":"s0","started_at":"2026-01-01T00:00:00.400Z"}}),
+                json!({"type":"span.finished","trace_id":"t5","span_id":"s4","span":{"id":"s4","name":"judge","parent_id":"s0","started_at":"2026-01-01T00:00:00.400Z","ended_at":"2026-01-01T00:00:00.410Z","status":"ok","attributes":{"judge.decision":"woke","judge.respond_milli":750}}}),
+            ],
+        );
+        let episode = the_episode(&store);
+        let spans = transcript_spans(episode);
+        let kinds: Vec<BlockKind> = spans.iter().map(|span| span.block_kind()).collect();
+        assert_eq!(
+            kinds,
+            [
+                BlockKind::System,
+                BlockKind::User,
+                BlockKind::Assistant,
+                BlockKind::Tool,
+                BlockKind::System,
+            ],
+            "flat, chronological, depth-free"
+        );
+        let arrival = episode.span("s1").expect("the arrival");
+        assert_eq!(arrival.block_text().as_deref(), Some("why did the token die"));
+        let model = episode.span("s2").expect("the model call");
+        assert!(model.has_reasoning(), "streamed reasoning is behind the label");
+        assert_eq!(model.block_text().as_deref(), Some("It died because JWT"));
+        let judge = episode.span("s4").expect("the judge");
+        assert_eq!(judge.block_text(), None, "plumbing shows no full-size text");
     }
 
     #[test]
