@@ -30,8 +30,9 @@
 //!   the `a2a` tool that hands the model that reach.
 //! * [`openai`] — OpenAI's `/v1` on that same endpoint: models, Chat Completions and Responses,
 //!   streamed as the model writes.
-//! * [`webhook`] — an authenticated `POST /wake` that inserts a wake for a named
-//!   place; the clock runs it and the owning platform posts the answer there.
+//! * [`webhook`] — the authenticated `POST /wake` routes that insert a wake for a named
+//!   place, served on the [`a2a`] listener behind their own token; the clock runs the wake
+//!   and the owning platform posts the answer there.
 //!
 //! # The platform's own API
 //!

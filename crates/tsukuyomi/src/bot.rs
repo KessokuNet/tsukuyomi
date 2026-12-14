@@ -4,8 +4,8 @@
 //! stateless ([`Agent`]); every platform reaches them through a [`Wire`] of its own — an A2A
 //! session onto the same hub, named after the platform. The terminal is always plugged in;
 //! the HTTP endpoint other agents call is when `[a2a]` says where it listens, Discord when
-//! `[discord]` names its token, and the webhook wake endpoint when `[webhook]` says where
-//! it listens.
+//! `[discord]` names its token, and the webhook wake routes when `[webhook]` is there —
+//! served on the `[a2a]` listener, behind their own token.
 //!
 //! The turn's tools are the host's plus the channel actions — `send`, `react` and `call`
 //! ([`Actions`]) — so the agent speaks where it judges it should, and uses each platform's own
@@ -54,7 +54,6 @@ use crate::platforms::a2a::A2a;
 use crate::platforms::delta::{DeltaPlatform, DeltaThread, SOURCE as DELTA_SOURCE};
 use crate::platforms::discord::Discord;
 use crate::platforms::terminal::Terminal;
-use crate::platforms::webhook::Webhook;
 use crate::platforms::{Actions, Platform};
 use crate::provider::Provider;
 use crate::recall::Recall;
@@ -566,25 +565,25 @@ async fn platforms(
 ) -> Result<(Vec<Arc<dyn Platform>>, Option<WakeHook>)> {
     let user = std::env::var("USER").unwrap_or_else(|_| "you".to_string());
     let mut platforms: Vec<Arc<dyn Platform>> = vec![Arc::new(Terminal::new(user))];
+    // Resolved before the listener below, outside its branch: a `[webhook]` section with
+    // no `[a2a]` listener to share is refused there, not silently dropped here.
+    let webhook = config.webhook()?;
     if let Some(listener) = config.a2a()? {
         // `/v1` sessions live in the same store the memory tools use, and
         // `/trace` reads the same store's episodes.
         let memories = Memories::new(store.as_ref().clone(), MEMORY_WAIT);
         let source: Arc<dyn crate::platforms::trace::TraceSource> =
             Arc::new(crate::platforms::trace::StoreSource::new(traces));
-        platforms.push(Arc::new(
-            A2a::bind_memories(listener, Some(memories))
-                .await?
-                .with_traces(source)
-                .with_trace_watchers(trace_watchers),
-        ));
-    }
-    if let Some(listener) = config.webhook()? {
-        platforms.push(Arc::new(
-            Webhook::bind(listener)
-                .await?
-                .with_wake_sink(Arc::new(schedule)),
-        ));
+        let mut a2a = A2a::bind_memories(listener, Some(memories))
+            .await?
+            .with_traces(source)
+            .with_trace_watchers(trace_watchers);
+        // `/wake` rides this listener, behind the webhook token — the `[a2a]`
+        // bearer above neither guards it nor is accepted by it.
+        if let Some(webhook) = webhook {
+            a2a = a2a.with_webhook(Arc::new(schedule), webhook.token);
+        }
+        platforms.push(Arc::new(a2a));
     }
     let mut wake_hook: Option<WakeHook> = None;
     if let Some(token) = config.discord()? {

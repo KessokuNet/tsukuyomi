@@ -11,19 +11,25 @@
 //! * a `SendStreamingMessage` streams the turn as a stream-only task's artifact chunks and
 //!   ends with the same answer, as its `completed` status;
 //! * the task methods say there is no such task, because a message is not one;
-//! * with a token, nothing but the card answers a caller that does not present it.
+//! * with a token, nothing but the card answers a caller that does not present it;
+//! * the card, `/wake` and the A2A bindings share one listener, `/wake` answering to the
+//!   webhook token and the bindings to the A2A one — neither token opens the other's routes.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use std::sync::Mutex;
+
 use a2a::{SendMessageResponse, StreamResponse, TaskState, error_code};
+use async_trait::async_trait;
 use rig_agent::run::RunSpec;
 use serde_json::{Value, json};
 use tsukuyomi::agent::Agent;
 use tsukuyomi::channels::Hub;
 use tsukuyomi::offline::{ANSWER, NoteToolHost, OfflineModel};
-use tsukuyomi::platforms::a2a::{card, router};
+use tsukuyomi::platforms::a2a::{card, router_with_wake};
+use tsukuyomi::platforms::webhook::WakeSink;
 use tsukuyomi::wire::Wire;
 use tsukuyomi_core::{FileRunStore, RunStore};
 
@@ -51,6 +57,13 @@ struct Served {
 }
 
 async fn serve(token: Option<&str>) -> Served {
+    serve_inner(token, None).await
+}
+
+async fn serve_inner(
+    token: Option<&str>,
+    wake: Option<(Arc<dyn WakeSink>, Option<String>)>,
+) -> Served {
     let scratch = tempfile::tempdir().expect("a scratch directory");
     let log = scratch.path().join("tools.log");
     let store = Arc::new(FileRunStore::new(scratch.path().join("store")));
@@ -68,10 +81,11 @@ async fn serve(token: Option<&str>) -> Served {
         .await
         .expect("a loopback port");
     let base = format!("http://{}", socket.local_addr().expect("its address"));
-    let routes = router(
+    let routes = router_with_wake(
         Arc::new(Wire::open(hub, "a2a")),
         card(&base, token.is_some()),
         token.map(str::to_string),
+        wake,
     );
     tokio::spawn(async move { axum::serve(socket, routes).await });
     Served {
@@ -263,6 +277,91 @@ async fn the_card_says_where_and_how_to_call() {
     assert_eq!(card.supported_interfaces.len(), 2);
     assert_eq!(card.capabilities.push_notifications, Some(true));
     assert!(card.security_schemes.is_some(), "a token is advertised");
+}
+
+/// A wake sink that records what it was asked — the store's stand-in.
+#[derive(Default)]
+struct RecordingSink {
+    calls: Mutex<Vec<(String, String)>>,
+}
+
+#[async_trait]
+impl WakeSink for RecordingSink {
+    async fn wake(
+        &self,
+        place: &str,
+        text: &str,
+    ) -> Result<String, tsukuyomi::platforms::Error> {
+        self.calls
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push((place.to_string(), text.to_string()));
+        Ok("wake:01TEST".to_string())
+    }
+}
+
+/// One `POST /wake`, answered with the whole response.
+async fn post_wake(served: &Served, token: Option<&str>, body: Value) -> reqwest::Response {
+    let mut post = reqwest::Client::new().post(format!("{}/wake", served.base)).json(&body);
+    if let Some(token) = token {
+        post = post.bearer_auth(token);
+    }
+    tokio::time::timeout(TIMEOUT, post.send())
+        .await
+        .expect("the wire should answer")
+        .expect("the request should reach it")
+}
+
+#[tokio::test]
+async fn the_card_and_the_wake_share_one_listener_but_not_a_token() {
+    let sink = Arc::new(RecordingSink::default());
+    let wake: Arc<dyn WakeSink> = sink.clone();
+    let served = serve_inner(
+        Some("a2a-t0ken"),
+        Some((wake, Some("wake-t0ken".to_string()))),
+    )
+    .await;
+
+    // The card stays public on the shared listener.
+    let card: a2a::AgentCard = reqwest::get(format!(
+        "{}{}",
+        served.base,
+        a2a_server::WELL_KNOWN_AGENT_CARD_PATH
+    ))
+    .await
+    .expect("the card is public")
+    .json()
+    .await
+    .expect("an agent card");
+    assert_eq!(card.name, "tsukuyomi");
+
+    let body = json!({ "place": "discord:#123", "text": "hello" });
+    for presented in [None, Some("a2a-t0ken")] {
+        let refused = post_wake(&served, presented, body.clone()).await;
+        assert_eq!(
+            refused.status(),
+            reqwest::StatusCode::UNAUTHORIZED,
+            "{presented:?}: the A2A token is not the webhook token"
+        );
+    }
+    assert!(
+        sink.calls.lock().expect("unpoisoned").is_empty(),
+        "a refused wake inserts nothing"
+    );
+
+    let accepted = post_wake(&served, Some("wake-t0ken"), body).await;
+    assert_eq!(accepted.status(), reqwest::StatusCode::ACCEPTED);
+    let answer: Value = accepted.json().await.expect("the wake's id");
+    assert_eq!(answer, json!({ "wake": "wake:01TEST", "place": "discord:#123" }));
+    assert_eq!(
+        sink.calls.lock().expect("unpoisoned").as_slice(),
+        [("discord:#123".to_string(), "hello".to_string())]
+    );
+
+    // And the webhook token the other way: it does not open the A2A bindings.
+    let sent = serde_json::to_value(request("room", "x", "hello")).unwrap();
+    let refused = call(&served, Some("wake-t0ken"), "SendMessage", sent).await;
+    assert_eq!(refused.status(), reqwest::StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]

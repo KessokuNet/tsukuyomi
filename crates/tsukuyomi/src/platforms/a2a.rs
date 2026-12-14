@@ -4,7 +4,8 @@
 //! at its well-known path. The A2A bindings are the
 //! SDK's (`a2a_server::jsonrpc`, `a2a_server::rest`), so the wire format, the error taxonomy
 //! and SSE framing are never ours to get wrong; this module only mounts them, generates the
-//! card, and refuses callers without the token.
+//! card, and refuses callers without the token. The webhook wake routes ([`super::webhook`])
+//! are mounted on this same listener when wired, behind their own token.
 //!
 //! The wire is an **open** one: a caller's `contextId` is a context under `a2a:`, and what it
 //! says about who it is is not read. With a token, every route but the card answers 401
@@ -27,7 +28,7 @@ use axum::response::{IntoResponse, Response};
 use stable_eyre::eyre::{Context, Result};
 use tokio::net::TcpListener;
 
-use super::{Error, Platform, Stop, openai, stopped, trace};
+use super::{Error, Platform, Stop, openai, stopped, trace, webhook};
 use crate::config::Listener;
 use crate::wire::Wire;
 
@@ -44,6 +45,9 @@ pub struct A2a {
     traces: Option<Arc<dyn trace::TraceSource>>,
     /// The tracer's live watchers `/trace` pushes frames to, when wired.
     trace_watchers: Option<Arc<crate::tracing::TraceWatchers>>,
+    /// The webhook wake routes' sink and its own token, when `[webhook]` is
+    /// configured: `/wake` shares this listener (see [`Self::with_webhook`]).
+    wake: Option<(Arc<dyn webhook::WakeSink>, Option<String>)>,
 }
 
 impl A2a {
@@ -57,6 +61,19 @@ impl A2a {
     /// (the tracer's registry, shared with the bot's one tracer).
     pub fn with_trace_watchers(mut self, watchers: Arc<crate::tracing::TraceWatchers>) -> Self {
         self.trace_watchers = Some(watchers);
+        self
+    }
+
+    /// Serve the webhook wake routes (`POST /wake`) on this listener too,
+    /// inserting wakes through `sink` behind the webhook token `token` —
+    /// kept separate from this endpoint's own bearer, which `/wake` neither
+    /// needs nor accepts as its own.
+    pub fn with_webhook(
+        mut self,
+        sink: Arc<dyn webhook::WakeSink>,
+        token: Option<String>,
+    ) -> Self {
+        self.wake = Some((sink, token));
         self
     }
 
@@ -81,6 +98,7 @@ impl A2a {
             memories,
             traces: None,
             trace_watchers: None,
+            wake: None,
         })
     }
 }
@@ -111,8 +129,15 @@ impl Platform for A2a {
             openai::KEEPALIVE,
             self.traces.clone(),
             self.trace_watchers.clone(),
+            self.wake.clone(),
         );
         tracing::info!(%address, url = %self.url, "A2A endpoint listening");
+        if let Some((_, token)) = &self.wake {
+            tracing::info!(
+                secured = token.is_some(),
+                "webhook wake endpoint mounted on the A2A listener"
+            );
+        }
         axum::serve(socket, routes)
             .with_graceful_shutdown(async move { stopped(&mut stop).await })
             .await?;
@@ -184,6 +209,27 @@ pub fn router(wire: Arc<Wire>, card: AgentCard, token: Option<String>) -> axum::
     router_memories(wire, card, token, None)
 }
 
+/// [`router`], plus the webhook wake routes when `wake` is wired: `POST /wake` beside the
+/// card and the A2A bindings, behind its own token (the pair's second half), never this
+/// endpoint's bearer.
+pub fn router_with_wake(
+    wire: Arc<Wire>,
+    card: AgentCard,
+    token: Option<String>,
+    wake: Option<(Arc<dyn webhook::WakeSink>, Option<String>)>,
+) -> axum::Router {
+    router_configured(
+        wire,
+        card,
+        token,
+        None,
+        openai::KEEPALIVE,
+        None,
+        None,
+        wake,
+    )
+}
+
 /// [`router`], with the store `/v1` sessions are kept in.
 pub fn router_memories(
     wire: Arc<Wire>,
@@ -191,7 +237,7 @@ pub fn router_memories(
     token: Option<String>,
     memories: Option<tsukuyomi_store::Memories>,
 ) -> axum::Router {
-    router_configured(wire, card, token, memories, openai::KEEPALIVE, None, None)
+    router_configured(wire, card, token, memories, openai::KEEPALIVE, None, None, None)
 }
 
 /// [`router`], with `/v1` streams kept alive every `keepalive` (a test's is short).
@@ -217,7 +263,7 @@ pub fn router_with_traces(
     keepalive: std::time::Duration,
     traces: Option<Arc<dyn trace::TraceSource>>,
 ) -> axum::Router {
-    router_configured(wire, card, token, None, keepalive, traces, None)
+    router_configured(wire, card, token, None, keepalive, traces, None, None)
 }
 
 fn router_configured(
@@ -228,6 +274,7 @@ fn router_configured(
     keepalive: std::time::Duration,
     traces: Option<Arc<dyn trace::TraceSource>>,
     trace_watchers: Option<Arc<crate::tracing::TraceWatchers>>,
+    wake: Option<(Arc<dyn webhook::WakeSink>, Option<String>)>,
 ) -> axum::Router {
     let v1 = openai::router_configured(
         wire.sibling("openai"),
@@ -250,9 +297,15 @@ fn router_configured(
         )),
         None => api,
     };
-    api.merge(a2a_server::agent_card::agent_card_router(Arc::new(
+    let routes = api.merge(a2a_server::agent_card::agent_card_router(Arc::new(
         StaticAgentCard::new(card),
-    )))
+    )));
+    // `/wake` merges outside the bearer layer above, beside the public card:
+    // it answers to the webhook token its handler checks, not this endpoint's.
+    match wake {
+        Some((sink, token)) => routes.merge(webhook::router(sink, token)),
+        None => routes,
+    }
 }
 
 /// Refuse a request that does not carry the token.

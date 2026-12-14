@@ -157,11 +157,12 @@ url = "nats://127.0.0.1:4222"
 # The webhook wake endpoint: `POST /wake` with `{ "place": "discord:#123", "text": "..." }`
 # inserts a wake (reason `webhook`) for that place's conversation; the clock runs it like a
 # routine wake and the answer is posted at the place — it is not returned in the HTTP
-# response (202 with the wake id = queued). `TSUKUYOMI_WEBHOOK_LISTEN` wins over `listen`.
-# Like [a2a], a non-loopback address needs a token, named by `env` or `file`.
+# response (202 with the wake id = queued). It has no listen of its own: the section being
+# here serves it on the [a2a] listener above, behind its own token (not the [a2a] one).
+# Like [a2a], a tokenless endpoint is refused unless that shared address is loopback, and
+# a [webhook] section with no [a2a] listen at all is refused at start.
 #
 # [webhook]
-# listen = "127.0.0.1:7421"
 # env = "TSUKUYOMI_WEBHOOK_TOKEN"      # or: file = "/run/secrets/webhook.token"
 
 # --- Discord ------------------------------------------------------------------------
