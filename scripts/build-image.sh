@@ -18,11 +18,11 @@
 #   mount namespaces, so a daemonized sccache server dies with its step container
 #   instead of escaping into the host (where it poisoned later builds, zombies on
 #   loopback 4226 failing to spawn `cc`).
-# * **the crate registry** is a cache mount (`id=registry` in the Containerfile): it lives
-#   in this host's podman storage, survives between builds, and is never copied into a
-#   layer. A fresh builder (CI) downloads into it once per build via the fetch step's
-#   online fallback; a warm builder resolves offline instantly. Seed it once from the
-#   host's own cargo registry if you have one (see the Containerfile fetch comment).
+# * **the crate registry** is a cache mount (`id=registry` in the Containerfile): never
+#   copied into a layer (that cost minutes per local build). Buildah mounts do not
+#   persist across builds here (measured), so the compile step fetches into the mount
+#   first (offline-first, online fallback), pays the downloads once per build, and
+#   builds offline against it. See the Containerfile comment above the sources.
 # * **the layer cache** (`--cache-from`/`--cache-to`) keeps the stages themselves: the rust
 #   toolchain, the tools, and the sccache install. With
 #   `TSUKUYOMI_BUILD_CACHE_REF` set it is a

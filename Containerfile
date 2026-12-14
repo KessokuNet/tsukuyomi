@@ -113,50 +113,21 @@ WORKDIR /src
 ARG CARGO_BUILD_JOBS=2
 ENV CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}
 
-# Dependency fetch, layered ahead of the sources. Only the manifests, the lock file and the
-# vendored patch target are copied first. The registry is a *cache mount* (`id=registry`):
-# it persists in the builder's podman storage across builds, so a warm builder never
-# re-downloads and never copies 2.7G of crates into a layer (a bind-mounted host registry
-# copied into the fetch layer was measured at minutes per build and is gone). On a fresh
-# builder (CI) the mount starts empty and the fetch below downloads into it once for that
-# build; the compile step mounts the same cache, so the downloads are paid once per job,
-# not once per step. `sharing=locked` serializes builders on one machine.
+# Sources, manifests, lockfile and the vendored patch target. The workspace patches
+# surrealkit from vendor/ (`[patch.crates-io]` in Cargo.toml); without it resolution/fetch
+# fails with "patch location /src/vendor/surrealkit does not contain packages matching
+# surrealkit" (run 23).
 #
-# Every member manifest is copied individually: `cargo fetch` must resolve the whole workspace
-# (the `crates/*` glob fails with no member manifests present), and a wildcard COPY would
-# flatten the per-crate paths. Keep this list in sync with `crates/` when a crate is added.
-# `Cargo.lock` is part of it: the build is `--locked`, so a layer without the lock file fails
-# rather than quietly upgrading a crate.
+# The crate registry is a cache mount on the compile step (`id=registry`), and fetch +
+# compile are one step on purpose: measured 2026-12-14, buildah cache mounts do not
+# persist across builds here (a marker-file pair with identical mount spec saw only its
+# own writes), so a separate fetch layer either re-downloads per build anyway or — worse,
+# when the layer cache hits — leaves the compile mount empty and offline resolution
+# fails. In-step fetch pays the ~800 downloads once per build (~40s online, instant
+# offline if a builder's mount does persist) and never copies a 2.7G registry into a
+# layer (minutes, measured). `sharing=locked` serializes builders on one machine.
 COPY Cargo.toml Cargo.lock ./
-COPY crates/tsukuyomi/Cargo.toml ./crates/tsukuyomi/Cargo.toml
-COPY crates/tsukuyomi-acp/Cargo.toml ./crates/tsukuyomi-acp/Cargo.toml
-COPY crates/tsukuyomi-codemode/Cargo.toml ./crates/tsukuyomi-codemode/Cargo.toml
-COPY crates/tsukuyomi-core/Cargo.toml ./crates/tsukuyomi-core/Cargo.toml
-COPY crates/tsukuyomi-store/Cargo.toml ./crates/tsukuyomi-store/Cargo.toml
-COPY crates/tsukuyomi-toolhost/Cargo.toml ./crates/tsukuyomi-toolhost/Cargo.toml
-COPY crates/tsukuyomi-toolserver/Cargo.toml ./crates/tsukuyomi-toolserver/Cargo.toml
-COPY crates/tsk/Cargo.toml ./crates/tsk/Cargo.toml
-# The workspace patches surrealkit from vendor/ (`[patch.crates-io]` in
-# Cargo.toml); without it resolution/fetch fails with "patch location
-# /src/vendor/surrealkit does not contain packages matching surrealkit"
-# (run 23 — the copy predates the vendoring). It must therefore precede the fetch, not only
-# the compile.
 COPY vendor ./vendor
-
-# `cargo fetch` still validates that every member manifest has a target, so empty
-# lib.rs/main.rs dummies stand in for the sources fetch does not read; they are removed in
-# this same layer, before the real sources are copied over them. Offline first: a seeded
-# or warm cache mount (local builder) resolves instantly with no network — container-side
-# index updates have been observed stalling outright where the host's own cargo completes
-# in seconds. On a cold mount the offline fetch fails fast and the online one populates it.
-RUN --mount=type=cache,id=registry,target=/usr/local/cargo/registry,sharing=locked \
-    set -eu; \
-    for d in crates/*/; do mkdir -p "$d/src"; : > "$d/src/lib.rs"; : > "$d/src/main.rs"; done; \
-    cargo fetch --locked --offline || cargo fetch --locked; \
-    rm -rf crates/*/src
-
-# The whole workspace now, because a crate's build depends on its siblings' sources, not only on
-# their manifests. This COPY overlays the manifests copied above with the full trees.
 COPY crates ./crates
 # The schema is compiled in (`surrealkit::embed_schema!` in crates/tsukuyomi/src/schema.rs), so
 # `migrate` works from an image with no checkout beside it. Without it the build fails.
@@ -179,11 +150,8 @@ ARG SCCACHE_REGION=
 ARG SCCACHE_S3_USE_SSL=false
 ARG SCCACHE_S3_KEY_PREFIX=tsukuyomi
 
-# The registry cache mount from the fetch step is mounted again here: it is what
-# `CARGO_NET_OFFLINE=true` resolves against, and on a warm builder it is already populated.
-# (The mount is populated by the fetch step of this same build before compiling, so even a
-# cold CI builder sees the crates — the mount is never the empty-shadow problem it would be
-# if the fetch had gone into a layer instead.)
+# The registry cache mount is populated by the fetch at the top of this same step (see
+# above) and then used offline by the build: one mount, one step, no layer carrying crates.
 #
 # sccache server lifecycle: exactly one server is started explicitly (foreground under
 # NO_DAEMON, backgrounded in this shell) and stopped by the EXIT trap. Without this,
@@ -215,6 +183,7 @@ RUN --mount=type=cache,id=registry,target=/usr/local/cargo/registry,sharing=lock
     fi; \
     SCCACHE_NO_DAEMON=1 sccache --start-server & \
     for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50; do sccache --show-stats >/dev/null 2>&1 && break; sleep 0.2; done; \
+    cargo fetch --locked --offline || cargo fetch --locked; \
     CARGO_NET_OFFLINE=true cargo build --locked --release --bins -p tsukuyomi -p tsukuyomi-toolserver -p tsukuyomi-acp; \
     mkdir -p /out; \
     cp target/release/tsukuyomi target/release/tsukuyomi-toolserver target/release/tsukuyomi-acp /out/; \
