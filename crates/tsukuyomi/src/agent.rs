@@ -214,9 +214,12 @@ impl Agent {
                 related: kept.related,
                 respond: kept.respond,
             })
+            // A batch wakes if any event in it needs a response, so
+            // `respond` combines by max; `related` (recorded, no longer
+            // gating) keeps the stricter min as the batch's stance.
             .reduce(|a, b| Verdict {
                 related: a.related.min(b.related),
-                respond: a.respond.min(b.respond),
+                respond: a.respond.max(b.respond),
             })
     }
 

@@ -4,7 +4,11 @@
 //! The judge: a configured model is shown the conversation as people see it (its
 //! last messages, the new ones marked), who the bot is and what it is responsible for, and
 //! asked two yes-or-no questions — is this about the bot, and does the bot need to respond —
-//! answering each as a probability. The gate wakes the bot when both reach the threshold. A
+//! answering each as a probability. The gate wakes the bot when `respond` reaches the
+//! threshold; `related` is recorded and shown in traces/logs but does not veto — a judge
+//! that says the bot needs to respond has answered the question the gate exists to ask,
+//! and a low `related` alongside a high `respond` declined real messages in prod
+//! (2026-12-14). A
 //! message addressed to the bot never comes here: a DM, a mention and a click on its own
 //! component wake it at once.
 //!
@@ -75,9 +79,9 @@ pub struct Verdict {
 }
 
 impl Verdict {
-    /// The rule: both answers at least `threshold`.
+    /// The rule: `respond` at least `threshold`. `related` does not veto.
     pub fn wakes(&self, threshold: f64) -> bool {
-        self.related >= threshold && self.respond >= threshold
+        self.respond >= threshold
     }
 }
 
@@ -102,7 +106,7 @@ pub struct Judge {
 }
 
 impl Judge {
-    /// The chat `model` as judge, waking the bot when both answers reach `threshold`.
+    /// The chat `model` as judge, waking the bot when `respond` reaches `threshold`.
     pub fn new(model: Arc<dyn Model>, name: impl Into<String>, threshold: f64) -> Self {
         Self::asking(Asker::Chat(model), name, threshold)
     }
@@ -294,13 +298,13 @@ fn asked(bot: &str) -> [Asked; 2] {
         Asked {
             id: "respond",
             instructions: format!(
-                "Does {bot} need to respond to the new events? A message that replies to another team member is for that team member to answer, unless it also asks {bot}."
+                "Does {bot} need to respond to the new events? A message that replies to another team member is normally for that team member to answer, unless it also asks {bot}, or the exchange is about something {bot} is responsible for and {bot} is the one who can actually help."
             ),
             yes: format!(
-                "{bot} should respond: the events are addressed to {bot} or reply to {bot}, or no one else is the one to answer"
+                "{bot} should respond: the events are addressed to {bot} or reply to {bot}, or no one else is the one to answer, or they are about something {bot} is responsible for and {bot} can help"
             ),
             no: format!(
-                "{bot} does not need to respond: the events reply to someone else, or need no answer"
+                "{bot} does not need to respond: the events reply to someone else about something else, or need no answer"
             ),
         },
     ]
@@ -460,7 +464,7 @@ mod tests {
     }
 
     #[test]
-    fn both_answers_must_reach_the_threshold() {
+    fn respond_reaching_the_threshold_wakes_regardless_of_related() {
         assert!(
             Verdict {
                 related: 0.5,
@@ -475,10 +479,12 @@ mod tests {
             }
             .wakes(0.5)
         );
+        // The 2026-12-14 prod shape: respond 0.65 over a 0.5 threshold was
+        // declined on related 0.24 alone. Respond is the decision.
         assert!(
-            !Verdict {
-                related: 0.4,
-                respond: 0.9
+            Verdict {
+                related: 0.24,
+                respond: 0.65
             }
             .wakes(0.5)
         );
