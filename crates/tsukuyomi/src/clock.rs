@@ -197,7 +197,7 @@ impl Poster {
 #[async_trait::async_trait]
 impl crate::channels::ProgressPoster for Poster {
     fn wants(&self, place: &str) -> bool {
-        self.progress_place(place)
+        self.progress_place(crate::tasks::parent_place(place))
     }
 
     /// Say one step's progress at `place`, whole. Best-effort by contract:
@@ -205,6 +205,11 @@ impl crate::channels::ProgressPoster for Poster {
     /// the place — costs a warning naming the place, and nothing else:
     /// never the turn, never its answer, never a retry.
     async fn progress(&self, place: &str, text: &str) {
+        // A spawned task turns in a `<parent>/<ulid>` context shaped for
+        // the hub, not a place a surface can say: progress belongs at the
+        // root place the task forked from, and the `Sending` record names
+        // that same place, because that is where it was actually said.
+        let place = crate::tasks::parent_place(place);
         if says_nothing(text) || !self.progress_place(place) {
             return;
         }
@@ -1897,6 +1902,10 @@ mod tests {
             "discord"
         }
 
+        fn posts_progress(&self) -> bool {
+            true
+        }
+
         async fn run(
             &self,
             _wire: Arc<crate::wire::Wire>,
@@ -1929,6 +1938,33 @@ mod tests {
             echo.said.lock().unwrap().clone(),
             [("#123".to_string(), "standup time".to_string())],
             "the address loses its platform prefix and the text is posted as the answer"
+        );
+    }
+
+    /// Regression (kaguya, 2026-12-14): a spawned task's streamed progress
+    /// was posted at its `<parent>/<ulid>` context, which Discord refuses
+    /// as not an address, so the turn showed nothing until its final
+    /// answer. Progress is said at the root place it forked from.
+    #[tokio::test]
+    async fn a_spawned_tasks_progress_is_said_at_the_place_it_forked_from() {
+        use crate::channels::ProgressPoster as _;
+
+        let echo = Arc::new(Echo {
+            said: Mutex::new(Vec::new()),
+        });
+        let platforms: Vec<Arc<dyn Platform>> = vec![Arc::clone(&echo) as Arc<dyn Platform>];
+        let poster = Poster::new(&platforms);
+        let task_place = "discord:#123/01M9T3DAZ8T5K6Z3E67D8V0H55";
+        assert!(poster.wants(task_place), "the task context is wanted");
+        assert!(
+            poster.progress_place(task_place),
+            "the wants-check and the send agree on the root place"
+        );
+        poster.progress(task_place, "still working").await;
+        assert_eq!(
+            echo.said.lock().unwrap().clone(),
+            [("#123".to_string(), "still working".to_string())],
+            "the platform was asked at the stripped parent address"
         );
     }
 

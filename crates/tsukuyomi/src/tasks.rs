@@ -68,6 +68,39 @@ pub struct TaskTools {
     running: Arc<Mutex<HashMap<String, tokio::task::AbortHandle>>>,
 }
 
+/// The root place of a conversation: every trailing `/<ulid>` segment of a
+/// spawned task's context stripped off (see [`TaskTools::start`], which forms
+/// `<parent>/<ulid>`), so `discord:#123/<ulid>` becomes `discord:#123`.
+///
+/// A task's context is shaped for the hub and the store — one task per
+/// context, a nested task forking its parent's — not for a chat surface: a
+/// person only ever sees the place the task forked from, so that is where
+/// its progress belongs. Said at the task context verbatim, the progress
+/// names an address no platform owns (`discord:#123/<ulid>` is not a
+/// Discord address) and is dropped — on kaguya (2026-12-14) every step of
+/// a spawned task's turn vanished until the one final bundled answer.
+///
+/// Only a segment that parses as a ULID strips, and never a purely numeric
+/// one: a numeric segment is a platform id (a Discord snowflake in
+/// `#<channel>/<thread>`) and must survive untouched, even at 26 digits,
+/// where digits alone would parse as Crockford base32. A plain context and
+/// a standalone `task:<ulid>` — no `/`, so the rule never fires — return
+/// unchanged.
+pub(crate) fn parent_place(context: &str) -> &str {
+    let mut place = context;
+    while let Some((parent, segment)) = place.rsplit_once('/') {
+        if parent.is_empty()
+            || segment.is_empty()
+            || segment.bytes().all(|b| b.is_ascii_digit())
+            || ulid::Ulid::from_string(segment).is_err()
+        {
+            break;
+        }
+        place = parent;
+    }
+    place
+}
+
 impl TaskTools {
     /// The task tools over `store`, beside `inner`.
     pub fn new(store: Store, schedule: Schedule, inner: Arc<dyn ToolHost>) -> Self {
@@ -776,6 +809,51 @@ impl ToolHost for TaskTools {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Regression (kaguya, 2026-12-14): a spawned task's progress was said
+    /// at its `<parent>/<ulid>` context, which no platform can address, so
+    /// every step of its turn was dropped. The root place is what strips
+    /// back to the place a person sees — and a numeric segment is a
+    /// platform snowflake, never a task suffix, even at 26 digits where
+    /// digits alone would parse as a ULID.
+    #[test]
+    fn a_spawned_tasks_context_strips_to_the_place_it_forked_from() {
+        let ulid = "01M9T3DAZ8T5K6Z3E67D8V0H55";
+        assert_eq!(ulid::Ulid::from_string(ulid).is_ok(), true, "{ulid}");
+        // A plain context is already its own root place.
+        assert_eq!(
+            parent_place("discord:#1472633405316268043"),
+            "discord:#1472633405316268043"
+        );
+        // One ULID suffix, and a nested task's two, strip to the root.
+        assert_eq!(
+            parent_place(&format!("discord:#1472633405316268043/{ulid}")),
+            "discord:#1472633405316268043"
+        );
+        assert_eq!(
+            parent_place(&format!("discord:#1472633405316268043/{ulid}/{ulid}")),
+            "discord:#1472633405316268043"
+        );
+        // Not a task suffix: a snowflake segment, short or 26 digits.
+        assert_eq!(
+            parent_place("discord:#1472633405316268043/123456789012345678"),
+            "discord:#1472633405316268043/123456789012345678"
+        );
+        assert_eq!(
+            parent_place("discord:#1472633405316268043/12345678901234567890123456"),
+            "discord:#1472633405316268043/12345678901234567890123456"
+        );
+        // A standalone task has no parent place; no `/`, nothing strips.
+        assert_eq!(
+            parent_place(&format!("task:{ulid}")),
+            format!("task:{ulid}")
+        );
+        // The rule is platform-blind: a terminal task forks the same way.
+        assert_eq!(
+            parent_place(&format!("terminal:kaguya/{ulid}")),
+            "terminal:kaguya"
+        );
+    }
 
     /// A webhook receiver parses what it is POSTed with an A2A
     /// `StreamResponse` reader (spec §4.3.3), so the pushed shape is a

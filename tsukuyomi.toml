@@ -150,6 +150,16 @@ url = "nats://127.0.0.1:4222"
 # url = "http://100.95.2.77:8790/"
 # env = "KIKURI_A2A_TOKEN"             # or: file = "/run/secrets/kikuri.token"
 # timeout = "30s"
+#
+# The webhook wake endpoint: `POST /wake` with `{ "place": "discord:#123", "text": "..." }`
+# inserts a wake (reason `webhook`) for that place's conversation; the clock runs it like a
+# routine wake and the answer is posted at the place — it is not returned in the HTTP
+# response (202 with the wake id = queued). `TSUKUYOMI_WEBHOOK_LISTEN` wins over `listen`.
+# Like [a2a], a non-loopback address needs a token, named by `env` or `file`.
+#
+# [webhook]
+# listen = "127.0.0.1:7421"
+# env = "TSUKUYOMI_WEBHOOK_TOKEN"      # or: file = "/run/secrets/webhook.token"
 
 # --- Discord ------------------------------------------------------------------------
 #

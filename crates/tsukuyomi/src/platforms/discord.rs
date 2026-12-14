@@ -24,6 +24,20 @@
 //! (`#<channel>/<message>:preview`), and the judge decides it. Pins and flag flips say
 //! nothing and are ignored.
 //!
+//! # What was missed while the gateway was down
+//!
+//! Messages sent while the gateway was disconnected never arrive on it, so a restart (or a
+//! fresh session) fills them in: before the shard connects, the platform reads through its
+//! wire the newest stored arrival id of every conversation on this wire — the known places,
+//! `discord:#<channel>` — and after `Ready` it pages each one's history after that id,
+//! oldest first, through the same [`answer`] path a live message takes ([`heard`] and the
+//! roles check included). A per-channel high-water mark, seeded from those stored ids and
+//! advanced by every message live or backfilled, keeps a resume replay or the overlap from
+//! firing twice. Known places only: a channel never heard in has no stored arrival and no
+//! watermark, so what was said there while the bot was down stays missed — enumerating the
+//! bot's guilds is not done. A burst of backfilled addressed messages shows the bot typing
+//! while it answers them, exactly as live ones do.
+//!
 //! # What an answer looks like
 //!
 //! A plain message in the channel the turn was woken in, split at Discord's 2000-character
@@ -95,7 +109,10 @@ use twilight_model::id::marker::{
 };
 
 use super::{Error, FormSource, Platform, Seen, Stop, incoming, incoming_text, stopped};
-use crate::channels::{FileSource, Part, PartContent, extension_mime_type, part_text, says_nothing};
+use crate::agent::{WakeGuard, WakeHook};
+use crate::channels::{
+    ContextId, FileSource, Part, PartContent, extension_mime_type, part_text, says_nothing,
+};
 use crate::wire::Wire;
 
 /// The longest message Discord accepts, in characters.
@@ -108,6 +125,15 @@ const MAX_ATTACHMENT_BYTES: usize = 25 * 1024 * 1024;
 
 /// How many attachments Discord takes in one message.
 const MAX_ATTACHMENTS: usize = 10;
+
+/// How many messages one history page asks Discord for while backfilling: the
+/// most a page holds.
+const BACKFILL_PAGE: usize = 100;
+
+/// How many pages one channel may backfill on a reconnect. Past the cap the
+/// channel warns and stops: the newest of what was missed stays missed rather
+/// than paging a long outage without bound.
+const BACKFILL_MAX_PAGES: usize = 10;
 
 /// A Discord bot connection. Holds the token, so it has no `Debug`.
 pub struct Discord {
@@ -123,6 +149,10 @@ pub struct Discord {
     stored_forms: Option<Arc<dyn FormSource>>,
     /// `[agent].admins`: people whose clicks go through on anyone's components.
     admins: Arc<[String]>,
+    /// The channels a turn is working in, for the typing sign. On the struct
+    /// (not a local of `run`) so a judge-woken turn can show the sign through
+    /// the agent's wake hook as well as an addressed arrival can.
+    typing: Arc<Typing>,
 }
 
 impl Discord {
@@ -139,7 +169,26 @@ impl Discord {
             forms: None,
             stored_forms: None,
             admins: Arc::from([]),
+            typing: Arc::new(Typing::default()),
         }
+    }
+
+    /// The hook the agent calls when its gate woke an overheard batch (the
+    /// judge let it through, a kept verdict woke it, or no judge is
+    /// configured): start the typing sign in the context's channel and hold
+    /// it for the turn — the returned guard is a [`Working`]. A context that
+    /// is not a Discord channel (another surface's, a person) starts nothing
+    /// and never panics. An addressed arrival already shows the sign from
+    /// `deliver`, so the agent never asks twice.
+    pub fn wake_typing(&self) -> WakeHook {
+        let typing = Arc::clone(&self.typing);
+        let http = Arc::clone(&self.http);
+        Arc::new(move |context: &ContextId| -> WakeGuard {
+            match wake_channel(context.as_str()) {
+                Some(channel) => Box::new(Typing::start(&typing, &http, channel)),
+                None => Box::new(()),
+            }
+        })
     }
 
     /// The same connection, letting `admins` use components meant for someone else.
@@ -209,6 +258,16 @@ impl Platform for Discord {
     }
 
     async fn run(&self, wire: Arc<Wire>, mut stop: Stop) -> Result<(), Error> {
+        // Where a backfill starts, read before the shard connects: live
+        // messages logged after this must not move the start past what came
+        // while the gateway was down. The overlap is harmless — the
+        // high-water mark below, seeded from these ids, dedupes it.
+        let stored = wire.newest_arrivals().await;
+        let marks = watermarks(&stored);
+        if marks.is_empty() {
+            tracing::info!("no stored Discord arrivals; a reconnect backfills nothing");
+        }
+        let high_water = Arc::new(HighWater(Mutex::new(marks)));
         let http = &self.http;
         let intents = Intents::GUILD_MESSAGES | Intents::DIRECT_MESSAGES | Intents::MESSAGE_CONTENT;
         let mut shard = Shard::new(ShardId::ONE, self.token.clone(), intents);
@@ -223,9 +282,10 @@ impl Platform for Discord {
         // message's one preview is let through once. Its own set, not `seen` above: those ids
         // are the arrivals' own, and `deliver` counts them to post an answer once.
         let updates = Arc::new(Mutex::new(Seen::default()));
-        let typing = Arc::new(Typing::default());
+        let typing = Arc::clone(&self.typing);
         let roles = Arc::new(Roles::default());
         let mut sends = JoinSet::new();
+        let mut filling: Option<tokio::task::JoinHandle<()>> = None;
         let mut me: Option<Id<UserMarker>> = None;
         loop {
             let event = tokio::select! {
@@ -248,11 +308,35 @@ impl Platform for Discord {
                 Event::Ready(ready) => {
                     tracing::info!(user = %ready.user.name, id = %ready.user.id, "Discord ready");
                     me = Some(ready.user.id);
+                    // (Re)connected, so what came while the gateway was down
+                    // is filled in from the high-water marks — the stored
+                    // ones at startup, advanced live since, which is also
+                    // what heals a disconnect mid-run. Its own task, one at
+                    // a time: a second `Ready` while one runs stacks none.
+                    if filling.as_ref().is_none_or(|task| task.is_finished()) {
+                        filling = Some(tokio::spawn(backfill(
+                            Arc::clone(http),
+                            Arc::clone(&wire),
+                            Arc::clone(&seen),
+                            Arc::clone(&typing),
+                            Arc::clone(&roles),
+                            Arc::clone(&high_water),
+                            ready.user.id,
+                            high_water.places(),
+                        )));
+                    }
                 }
                 Event::MessageCreate(created) => {
                     // Before `Ready` the bot does not know its own id, so cannot tell a
                     // mention of itself from one of anybody.
                     let Some(me) = me else { continue };
+                    // At or below the channel's mark, this message was
+                    // already processed — a resume replay, or the overlap
+                    // with a backfill — and must not fire twice. The mark
+                    // advances here, before `heard`, on every message.
+                    if !high_water.admit(created.message.channel_id, created.message.id.get()) {
+                        continue;
+                    }
                     let Some((parts, addressed)) = heard(&created.message, me) else {
                         continue;
                     };
@@ -348,6 +432,9 @@ impl Platform for Discord {
             while sends.try_join_next().is_some() {}
         }
         while sends.join_next().await.is_some() {}
+        if let Some(filling) = filling.take() {
+            let _ = filling.await;
+        }
         Ok(())
     }
 
@@ -479,6 +566,19 @@ fn target(address: &str) -> Result<Target, Error> {
         channel: channel.to_string(),
         message: message.map(|message| message.to_string()),
     })
+}
+
+/// The channel a context is a turn in, for the typing sign: `discord:#<channel>`
+/// (a thread is a channel of its own, so it is the same shape), parsed the way
+/// an address is — `#<channel>/<message>` is its channel, `#<channel>/<thread>/<message>`
+/// the thread's. Anything else (another surface, a person, garbage) is none:
+/// no sign is shown, and nothing panics.
+fn wake_channel(context: &str) -> Option<Id<ChannelMarker>> {
+    let channel = match target(context.strip_prefix("discord:")?)? {
+        Target::Place { channel, .. } => channel,
+        Target::Person(_) => return None,
+    };
+    channel.parse::<u64>().ok().map(Id::new)
 }
 
 /// The text as Discord takes it: a person or channel address in angle brackets (also with an
@@ -680,7 +780,9 @@ fn answer(
     if !addressed {
         sent = sent.overheard();
     }
-    // Overheard, the judge may let it pass: the channel is not shown the bot typing for it.
+    // Overheard, the judge may let it pass: no typing is shown for it yet.
+    // If the gate wakes it, the agent's wake hook starts the sign then
+    // (`Discord::wake_typing`), so the channel sees typing from the wake on.
     let typing = addressed.then_some(typing);
     deliver(wire, http, seen, typing, channel, sent)
 }
@@ -1147,6 +1249,224 @@ impl Roles {
     }
 }
 
+/// The newest message id seen in each channel, by snowflake: seeded from the
+/// stored arrivals before the shard connects, advanced by every message,
+/// live or backfilled. Discord delivers one channel's messages in snowflake
+/// order, so an id at or below its channel's mark has been processed — a
+/// gateway resume replay, or the overlap between the stored watermark and a
+/// backfill, cannot fire twice.
+#[derive(Default)]
+struct HighWater(Mutex<HashMap<Id<ChannelMarker>, u64>>);
+
+impl HighWater {
+    /// Take `id` in `channel` if it is newer than anything seen there,
+    /// advancing the mark; `false` when it is not.
+    fn admit(&self, channel: Id<ChannelMarker>, id: u64) -> bool {
+        let mut marks = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mark = marks.entry(channel).or_insert(0);
+        if id <= *mark {
+            false
+        } else {
+            *mark = id;
+            true
+        }
+    }
+
+    /// Every known place and its mark, by channel id: where a backfill of
+    /// each starts.
+    fn places(&self) -> Vec<(Id<ChannelMarker>, u64)> {
+        let mut places: Vec<(Id<ChannelMarker>, u64)> = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .map(|(channel, mark)| (*channel, *mark))
+            .collect();
+        places.sort_by_key(|(channel, _)| channel.get());
+        places
+    }
+}
+
+/// A stored arrival as a backfill cursor: `(channel, snowflake)` from a
+/// conversation `discord:#<channel>` and its message id
+/// `discord:#<channel>/<snowflake>`, with or without this wire's
+/// `discord:` namespace, and with an interaction's `?interaction=…` suffix
+/// dropped. Anything else — another wire's conversation, a person, a
+/// malformed id, a message naming a different channel than its
+/// conversation — is `None`: no watermark, and that place is not backfilled.
+fn watermark(context: &str, message_id: &str) -> Option<(u64, u64)> {
+    fn digits(text: &str) -> Option<u64> {
+        (!text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()))
+            .then(|| text.parse().ok())
+            .flatten()
+    }
+    let channel = digits(context.strip_prefix("discord:#")?)?;
+    let message = message_id.split('?').next()?;
+    let message = message.strip_prefix("discord:").unwrap_or(message);
+    let (named, snowflake) = message.strip_prefix('#')?.split_once('/')?;
+    (digits(named)? == channel).then(|| (channel, digits(snowflake)?))
+}
+
+/// The stored arrivals as starting marks, per channel: the newest id a
+/// place stored, when its tables answered twice for one conversation.
+fn watermarks(stored: &[(String, String)]) -> HashMap<Id<ChannelMarker>, u64> {
+    let mut marks: HashMap<Id<ChannelMarker>, u64> = HashMap::new();
+    for (context, message_id) in stored {
+        if let Some((channel, snowflake)) = watermark(context, message_id) {
+            let mark = marks.entry(Id::new(channel)).or_insert(0);
+            *mark = (*mark).max(snowflake);
+        }
+    }
+    marks
+}
+
+/// One REST GET with the bot's token, answered with Discord's JSON (see
+/// [`Discord::rest`]): `null` for an empty answer. A history page carries
+/// its cursor as a query in `path`, which no body verb would.
+async fn get(http: &Client, path: String) -> Result<Value, Error> {
+    let response = http
+        .request::<Value>(RequestBuilder::raw(Method::Get, path).build()?)
+        .await?;
+    let answer = response.bytes().await?;
+    if answer.is_empty() {
+        return Ok(Value::Null);
+    }
+    Ok(serde_json::from_slice(&answer)?)
+}
+
+/// Whether another history page follows this one: a full page came back,
+/// and pages remain under the cap.
+fn backfill_more(page_len: usize, page: usize) -> bool {
+    page_len >= BACKFILL_PAGE && page + 1 < BACKFILL_MAX_PAGES
+}
+
+/// Fill in, per known place, the messages that came while the gateway was
+/// down. Each place starts after its mark; a channel Discord says has
+/// nothing newer is skipped without paging, and one that cannot be read is
+/// warned about once and skipped — the others still fill in. Delivered
+/// oldest first, sequentially, through the same path as a live message, so
+/// a place's order survives and its typing behaves as live addressed
+/// messages' does.
+#[allow(clippy::too_many_arguments)]
+async fn backfill(
+    http: Arc<Client>,
+    wire: Arc<Wire>,
+    seen: Arc<Mutex<Seen>>,
+    typing: Arc<Typing>,
+    roles: Arc<Roles>,
+    high_water: Arc<HighWater>,
+    me: Id<UserMarker>,
+    places: Vec<(Id<ChannelMarker>, u64)>,
+) {
+    let mut delivered = 0;
+    for (channel, cursor) in places {
+        match backfill_channel(
+            &http, &wire, &seen, &typing, &roles, &high_water, me, channel, cursor,
+        )
+        .await
+        {
+            Ok(count) => delivered += count,
+            Err(error) => {
+                tracing::warn!(%error, %channel, "a Discord place could not be backfilled; skipped")
+            }
+        }
+    }
+    tracing::info!(delivered, "Discord backfill done");
+}
+
+/// One place's missed messages, oldest first. Discord answers newest
+/// first, so each page is sorted before anything in it is delivered; the
+/// cursor advances to the page's newest id, and a short page — or the cap
+/// — ends it.
+#[allow(clippy::too_many_arguments)]
+async fn backfill_channel(
+    http: &Arc<Client>,
+    wire: &Arc<Wire>,
+    seen: &Arc<Mutex<Seen>>,
+    typing: &Arc<Typing>,
+    roles: &Arc<Roles>,
+    high_water: &Arc<HighWater>,
+    me: Id<UserMarker>,
+    channel: Id<ChannelMarker>,
+    cursor: u64,
+) -> Result<usize, Error> {
+    let info = get(http, format!("channels/{channel}")).await?;
+    let last = info
+        .get("last_message_id")
+        .and_then(Value::as_str)
+        .and_then(|text| text.parse().ok());
+    let Some(last) = last else {
+        tracing::debug!(%channel, "Discord named no last message there; not backfilled");
+        return Ok(0);
+    };
+    if last <= cursor {
+        return Ok(0);
+    }
+    let mut delivered = 0;
+    let mut after = cursor;
+    for page in 0..BACKFILL_MAX_PAGES {
+        let raw = get(
+            http,
+            format!("channels/{channel}/messages?after={after}&limit={BACKFILL_PAGE}"),
+        )
+        .await?;
+        let Value::Array(items) = raw else {
+            return Err(
+                format!("Discord answered a history page that is not a page: {raw}").into(),
+            );
+        };
+        let page_len = items.len();
+        let mut messages: Vec<DiscordMessage> = Vec::with_capacity(page_len);
+        for item in items {
+            match serde_json::from_value(item) {
+                Ok(message) => messages.push(message),
+                Err(error) => {
+                    tracing::warn!(%error, %channel, "a backfilled message could not be read; skipped")
+                }
+            };
+        }
+        messages.sort_by_key(|message| message.id.get());
+        for message in &messages {
+            if !high_water.admit(channel, message.id.get()) {
+                continue;
+            }
+            let Some((parts, addressed)) = heard(message, me) else {
+                continue;
+            };
+            // A mention of a role the bot has is a mention of the bot, as live.
+            let addressed = addressed || roles.mentioned(http, message, me).await;
+            answer(
+                Arc::clone(wire),
+                Arc::clone(http),
+                Arc::clone(seen),
+                Arc::clone(typing),
+                message,
+                parts,
+                addressed,
+            )
+            .await;
+            delivered += 1;
+        }
+        if page_len == 0 || messages.is_empty() {
+            break;
+        }
+        after = messages
+            .last()
+            .map(|message| message.id.get())
+            .unwrap_or(after);
+        if !backfill_more(page_len, page) {
+            if page_len >= BACKFILL_PAGE {
+                tracing::warn!(%channel, "Discord backfill stopped at {BACKFILL_MAX_PAGES} pages; the rest of what was missed stays missed");
+            }
+            break;
+        }
+    }
+    Ok(delivered)
+}
+
 /// What a person's message says, and whether it was meant for the bot; `None` for a bot's
 /// message, or one that says nothing (no words, no embed words and no attachment).
 ///
@@ -1557,6 +1877,39 @@ mod tests {
         }
     }
 
+    /// The wake hook's channel: a channel context is its channel, a thread
+    /// context the thread's (Discord makes a thread a channel), and anything
+    /// that is not a Discord place — another surface, a person, garbage —
+    /// shows no sign rather than panicking.
+    #[test]
+    fn a_wake_context_names_its_channel_or_no_channel() {
+        assert_eq!(
+            wake_channel("discord:#123"),
+            Some(Id::new(123)),
+            "a channel context"
+        );
+        assert_eq!(
+            wake_channel("discord:#123/456"),
+            Some(Id::new(123)),
+            "an address in a channel names the channel"
+        );
+        assert_eq!(
+            wake_channel("discord:#123/456/789"),
+            Some(Id::new(456)),
+            "in a thread, the thread is the channel"
+        );
+        for wrong in [
+            "terminal:kaguya",
+            "discord:@123",
+            "discord:#abc",
+            "discord:",
+            "garbage",
+            "",
+        ] {
+            assert_eq!(wake_channel(wrong), None, "{wrong}");
+        }
+    }
+
     #[test]
     fn an_address_in_brackets_is_a_mention_and_a_custom_emoji_is_its_name_and_id() {
         assert_eq!(
@@ -1579,6 +1932,65 @@ mod tests {
             chunks(&wide, 2)
                 .iter()
                 .all(|piece| piece.chars().count() <= 2)
+        );
+    }
+
+    #[test]
+    fn a_stored_arrival_is_a_watermark_only_when_it_agrees_with_its_place() {
+        assert_eq!(watermark("discord:#5", "discord:#5/999"), Some((5, 999)));
+        assert_eq!(
+            watermark("discord:#5", "#5/999"),
+            Some((5, 999)),
+            "the bare platform id, as the wire names it before namespacing"
+        );
+        assert_eq!(
+            watermark("discord:#5", "discord:#5/999?interaction=7"),
+            Some((5, 999)),
+            "an interaction suffix is not part of the message"
+        );
+        for (context, message) in [
+            ("discord:#5", "discord:#6/999"),
+            ("discord:#5", "discord:#5/"),
+            ("discord:#5", "discord:#5/x"),
+            ("discord:#", "discord:#5/999"),
+            ("discord:#x", "discord:#5/999"),
+            ("discord:@5", "discord:@5/999"),
+            ("telegram:#5", "telegram:#5/999"),
+            ("discord:#5", "999"),
+        ] {
+            assert_eq!(watermark(context, message), None, "{context} {message}");
+        }
+        // Two tables answering for one place: the newest id is the mark.
+        let marks = watermarks(&[
+            ("discord:#5".into(), "discord:#5/10".into()),
+            ("discord:#5".into(), "discord:#5/9".into()),
+            ("discord:#6".into(), "discord:#6/3".into()),
+            ("telegram:#7".into(), "telegram:#7/1".into()),
+        ]);
+        assert_eq!(marks.get(&Id::new(5)), Some(&10));
+        assert_eq!(marks.get(&Id::new(6)), Some(&3));
+        assert_eq!(marks.len(), 2);
+    }
+
+    #[test]
+    fn a_message_at_or_below_the_high_water_mark_is_not_processed_twice() {
+        let marks = HighWater(Mutex::new(HashMap::from([(Id::new(1), 100)])));
+        assert!(!marks.admit(Id::new(1), 100), "a redelivery of the mark itself");
+        assert!(!marks.admit(Id::new(1), 99), "an out-of-order older message");
+        assert!(marks.admit(Id::new(1), 101), "the next message");
+        assert!(!marks.admit(Id::new(1), 101), "its redelivery");
+        assert!(marks.admit(Id::new(2), 1), "another channel has its own mark");
+    }
+
+    #[test]
+    fn backfill_pages_until_a_short_page_or_the_cap() {
+        assert!(backfill_more(BACKFILL_PAGE, 0));
+        assert!(!backfill_more(BACKFILL_PAGE - 1, 0), "a short page is the end");
+        assert!(!backfill_more(0, 0));
+        assert!(backfill_more(BACKFILL_PAGE, BACKFILL_MAX_PAGES - 2));
+        assert!(
+            !backfill_more(BACKFILL_PAGE, BACKFILL_MAX_PAGES - 1),
+            "the last page is fetched, then the cap stops"
         );
     }
 

@@ -31,6 +31,7 @@
 //! rows (0016) — the rows are the hold, so a restart finds them again
 //! (docs/parity.md, "Ingress").
 
+use std::any::Any;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -74,6 +75,20 @@ pub(crate) const MAX_IMAGES: usize = 4;
 /// its bytes are never fetched, and the provider reads them at its own limit.
 pub(crate) const MAX_IMAGE_BYTES: usize = crate::channels::MAX_INLINE_FILE_BYTES;
 
+/// What a woken overheard turn holds while it works: dropping it ends the
+/// signal (a platform's typing sign) it started. A platform puts its own
+/// guard here, boxed as an `Any` — the agent never learns its type, and no
+/// platform concept rides on a canonical [`Message`].
+pub type WakeGuard = Box<dyn Any + Send + Sync>;
+
+/// Asked once per turn, when the gate woke a batch nobody addressed to the
+/// bot: given the turn's context, start whatever a platform shows while the
+/// bot works (Discord's typing sign), and hold the guard it returns for the
+/// turn. Addressed batches never ask — the platform already shows its sign
+/// for those from the arrival — and declined ones never wake, so neither
+/// asks.
+pub type WakeHook = Arc<dyn Fn(&ContextId) -> WakeGuard + Send + Sync>;
+
 /// A bot: the three parts a run needs.
 pub struct Agent {
     model: Arc<dyn Model>,
@@ -98,11 +113,18 @@ pub struct Agent {
     judge: Option<Judge>,
     /// Where the judge's verdicts are kept, one per message. `None` keeps none.
     verdicts: Option<Memories>,
+    /// The store's arrival rows, asked for their newest ids when a platform
+    /// reconnects after downtime. `None` knows none, and a platform behind
+    /// such a bot backfills nothing.
+    arrivals: Option<Memories>,
     /// What the store says bears on a turn, put into its prompt. `None` asks nothing.
     recall: Option<Recall>,
     /// The standing rules the store keeps, composed into the prompt's prefix.
     /// `None` keeps the base prompt alone, as before they were data.
     rules: Option<Rules>,
+    /// What a platform shows while a woken overheard turn works — Discord's
+    /// typing sign. `None` (no Discord wired) shows nothing, as before.
+    wake_hook: Option<WakeHook>,
 }
 
 impl Agent {
@@ -125,8 +147,10 @@ impl Agent {
             tools,
             judge: None,
             verdicts: None,
+            arrivals: None,
             recall: None,
             rules: None,
+            wake_hook: None,
         })
     }
 
@@ -136,9 +160,25 @@ impl Agent {
         self
     }
 
+    /// The same bot, asking `hook` to show a platform's working sign for a
+    /// woken batch nobody addressed to it, and holding what it returns for
+    /// the turn. The platform that owns the sign builds the hook (Discord's
+    /// `wake_typing`); the agent only ever calls it.
+    pub fn with_wake_hook(mut self, hook: WakeHook) -> Self {
+        self.wake_hook = Some(hook);
+        self
+    }
+
     /// The same bot, keeping the judge's verdicts in `store`.
     pub fn with_verdicts(mut self, store: Memories) -> Self {
         self.verdicts = Some(store);
+        self
+    }
+
+    /// The same bot, able to say where each conversation's stored arrivals
+    /// end, in `store`: what a reconnecting platform resumes from.
+    pub fn with_arrivals(mut self, store: Memories) -> Self {
+        self.arrivals = Some(store);
         self
     }
 
@@ -489,6 +529,23 @@ impl Turns for Agent {
         }
     }
 
+    /// Where the stored arrivals end, per conversation under `prefix`.
+    /// Read from the store this agent was handed; a store that cannot be
+    /// read is logged by name and answers none — a reconnecting platform
+    /// then backfills nothing rather than resuming from a guess.
+    async fn newest_arrivals(&self, prefix: &str) -> Vec<(String, String)> {
+        let Some(store) = &self.arrivals else {
+            return Vec::new();
+        };
+        match store.newest_arrivals(prefix).await {
+            Ok(newest) => newest,
+            Err(error) => {
+                tracing::warn!(%error, %prefix, "the newest stored arrivals could not be read; a reconnecting platform backfills nothing");
+                Vec::new()
+            }
+        }
+    }
+
     async fn turn(
         &self,
         context: &ContextId,
@@ -609,6 +666,17 @@ impl Agent {
         wake_span.record("wake.declined", false);
         wake_span.record("wake.events", arrivals.len() as i64);
         drop(wake_span);
+        // The gate woke this batch and nobody addressed it: the platform has
+        // shown no working sign for it yet (an addressed arrival starts one
+        // itself, before the gate), so ask the hook — once — and hold its
+        // guard to the end of the turn, every return here dropping it.
+        // Declined batches returned above, addressed ones skip this: neither
+        // is shown a second sign.
+        let _wake_guard = if arrivals.iter().any(|arrival| arrival.addressed()) {
+            None
+        } else {
+            self.wake_hook.as_ref().map(|hook| hook(context))
+        };
         // What the judge let pass before, then this: the unread delta, oldest
         // first. The rows are the hold (0016) — read back ahead of this
         // batch, deduped by platform id against it. Their keys are
@@ -1038,7 +1106,194 @@ fn assemble(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::channels::Part;
+    use crate::channels::{Part, Steer, Watchers};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tsukuyomi_core::ModelReply;
+
+    /// What the wake hook's guard counts: fired, dropped, and how many
+    /// guards were alive when the turn's model was asked — the turn itself,
+    /// no timing involved.
+    #[derive(Default)]
+    struct WakeProbe {
+        fired: AtomicUsize,
+        dropped: AtomicUsize,
+        alive_seen: AtomicUsize,
+    }
+
+    struct ProbeGuard(Arc<WakeProbe>);
+
+    impl Drop for ProbeGuard {
+        fn drop(&mut self) {
+            self.0.dropped.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// The turn's model: says one thing, and notes whether a wake guard was
+    /// alive while it worked.
+    struct ProbeModel(Arc<WakeProbe>);
+
+    #[async_trait::async_trait]
+    impl Model for ProbeModel {
+        async fn complete(
+            &self,
+            _request: rig_core::completion::CompletionRequest,
+        ) -> tsukuyomi_core::Result<ModelReply> {
+            let alive = self.0.fired.load(Ordering::SeqCst) - self.0.dropped.load(Ordering::SeqCst);
+            self.0.alive_seen.store(alive, Ordering::SeqCst);
+            Ok(ModelReply::text("the bot answered"))
+        }
+    }
+
+    /// The judge's model: one verdict, always.
+    struct VerdictModel(f64, f64);
+
+    #[async_trait::async_trait]
+    impl Model for VerdictModel {
+        async fn complete(
+            &self,
+            _request: rig_core::completion::CompletionRequest,
+        ) -> tsukuyomi_core::Result<ModelReply> {
+            Ok(ModelReply::text(format!(
+                "{{\"related\": {}, \"respond\": {}}}",
+                self.0, self.1
+            )))
+        }
+    }
+
+    /// No tools: the fake models never call one.
+    struct NoTools;
+
+    #[async_trait::async_trait]
+    impl ToolHost for NoTools {
+        async fn definitions(&self) -> tsukuyomi_core::Result<Vec<ToolDef>> {
+            Ok(Vec::new())
+        }
+
+        async fn execute(
+            &self,
+            name: &str,
+            _arguments: &serde_json::Value,
+        ) -> tsukuyomi_core::Result<serde_json::Value> {
+            Err(CoreError::Tool(format!("no tool `{name}`")))
+        }
+    }
+
+    /// An agent with the probe's hook installed, the probe's model working
+    /// its turns, and `judge` gating it when given.
+    async fn probed_agent(
+        probe: Arc<WakeProbe>,
+        judge: Option<Judge>,
+        scratch: &tempfile::TempDir,
+    ) -> Agent {
+        let store: Arc<dyn RunStore> = Arc::new(tsukuyomi_core::FileRunStore::new(
+            scratch.path().join("store"),
+        ));
+        let probe_hook = Arc::clone(&probe);
+        let hook: WakeHook = Arc::new(move |_context: &ContextId| -> WakeGuard {
+            probe_hook.fired.fetch_add(1, Ordering::SeqCst);
+            Box::new(ProbeGuard(Arc::clone(&probe_hook)))
+        });
+        let mut agent = Agent::new(
+            Arc::new(ProbeModel(probe)),
+            Arc::new(NoTools),
+            store,
+            RunSpec::default(),
+        )
+        .await
+        .expect("the host answers with its catalogue")
+        .with_wake_hook(hook);
+        if let Some(judge) = judge {
+            agent = agent.with_judge(judge);
+        }
+        agent
+    }
+
+    /// One turn in `discord:#1`, unwatched and unsteered, as a hub call runs it.
+    async fn turn(agent: &Agent, arrival: Message) -> String {
+        agent
+            .turn(
+                &ContextId::from("discord:#1"),
+                &[arrival],
+                &Watchers::none(),
+                &Steer::none(),
+            )
+            .await
+            .expect("the turn runs")
+    }
+
+    fn judged(related: f64, respond: f64) -> Judge {
+        Judge::new(Arc::new(VerdictModel(related, respond)), "fake", 0.5)
+    }
+
+    /// The gate woke an overheard batch: the hook fired once, its guard was
+    /// alive for the turn's work, and dropping it ended the sign.
+    #[tokio::test]
+    async fn a_judge_woken_overheard_batch_shows_the_wake_sign_for_the_turn() {
+        let scratch = tempfile::tempdir().expect("a scratch directory");
+        let probe = Arc::new(WakeProbe::default());
+        let agent = probed_agent(Arc::clone(&probe), Some(judged(0.9, 0.9)), &scratch).await;
+        let answer = turn(&agent, Message::say("anyone seen the deploy?").overheard()).await;
+        assert_eq!(answer, "the bot answered");
+        assert_eq!(probe.fired.load(Ordering::SeqCst), 1, "fired once");
+        assert_eq!(
+            probe.alive_seen.load(Ordering::SeqCst),
+            1,
+            "the guard was alive while the turn worked"
+        );
+        assert_eq!(
+            probe.dropped.load(Ordering::SeqCst),
+            1,
+            "and dropped when the turn ended"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_judge_declined_batch_never_shows_the_wake_sign() {
+        let scratch = tempfile::tempdir().expect("a scratch directory");
+        let probe = Arc::new(WakeProbe::default());
+        let agent = probed_agent(Arc::clone(&probe), Some(judged(0.1, 0.1)), &scratch).await;
+        let answer = turn(&agent, Message::say("just the two of you").overheard()).await;
+        assert_eq!(answer, "", "a declined batch runs no turn");
+        assert_eq!(
+            probe.fired.load(Ordering::SeqCst),
+            0,
+            "the hook never fired"
+        );
+        assert_eq!(probe.dropped.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn an_addressed_batch_never_shows_the_wake_sign() {
+        let scratch = tempfile::tempdir().expect("a scratch directory");
+        let probe = Arc::new(WakeProbe::default());
+        // Even with a judge that would wake it: addressed batches skip the
+        // gate, and the platform shows its own sign for them.
+        let agent = probed_agent(Arc::clone(&probe), Some(judged(0.9, 0.9)), &scratch).await;
+        let answer = turn(&agent, Message::say("bot, are you there?")).await;
+        assert_eq!(answer, "the bot answered");
+        assert_eq!(
+            probe.fired.load(Ordering::SeqCst),
+            0,
+            "the hook never fired"
+        );
+        assert_eq!(probe.dropped.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn an_unjudged_overheard_batch_shows_the_wake_sign() {
+        let scratch = tempfile::tempdir().expect("a scratch directory");
+        let probe = Arc::new(WakeProbe::default());
+        let agent = probed_agent(Arc::clone(&probe), None, &scratch).await;
+        let answer = turn(&agent, Message::say("anyone seen the deploy?").overheard()).await;
+        assert_eq!(answer, "the bot answered");
+        assert_eq!(probe.fired.load(Ordering::SeqCst), 1, "fired once");
+        assert_eq!(
+            probe.alive_seen.load(Ordering::SeqCst),
+            1,
+            "the guard was alive while the turn worked"
+        );
+        assert_eq!(probe.dropped.load(Ordering::SeqCst), 1);
+    }
 
     fn stored(id: &str, text: &str, at: chrono::DateTime<Utc>) -> Line {
         Line {

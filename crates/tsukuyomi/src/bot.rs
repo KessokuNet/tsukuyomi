@@ -3,8 +3,9 @@
 //! One process, one hub, one task per conversation. The pieces the turn needs are shared and
 //! stateless ([`Agent`]); every platform reaches them through a [`Wire`] of its own — an A2A
 //! session onto the same hub, named after the platform. The terminal is always plugged in;
-//! the HTTP endpoint other agents call is when `[a2a]` says where it listens, and Discord when
-//! `[discord]` names its token.
+//! the HTTP endpoint other agents call is when `[a2a]` says where it listens, Discord when
+//! `[discord]` names its token, and the webhook wake endpoint when `[webhook]` says where
+//! it listens.
 //!
 //! The turn's tools are the host's plus the channel actions — `send`, `react` and `call`
 //! ([`Actions`]) — so the agent speaks where it judges it should, and uses each platform's own
@@ -37,7 +38,7 @@ use tsukuyomi_core::{Error, RunStore, ToolDef, ToolHost};
 use tsukuyomi_store::{Memories, SurrealRunStore, TypedRunStore, typed};
 use tsukuyomi_toolhost::{Hello, SocketToolHost};
 
-use crate::agent::Agent;
+use crate::agent::{Agent, WakeHook};
 use crate::channels::{Debounce, Hub, Inbox};
 use crate::clock::{Backend, Poster, Scheduler};
 use crate::config::{ApiType, Config, ExtractSetting, JudgeSetting, SchedulerBackend};
@@ -53,6 +54,7 @@ use crate::platforms::a2a::A2a;
 use crate::platforms::delta::{DeltaPlatform, DeltaThread, SOURCE as DELTA_SOURCE};
 use crate::platforms::discord::Discord;
 use crate::platforms::terminal::Terminal;
+use crate::platforms::webhook::Webhook;
 use crate::platforms::{Actions, Platform};
 use crate::provider::Provider;
 use crate::recall::Recall;
@@ -78,28 +80,10 @@ pub async fn run(config: &Config) -> Result<()> {
             .await
             .map_err(|error| eyre!("the store: {error}"))?,
     );
-    // The store sign-in token expires; without a refresh the bot's
-    // store calls start failing 401 hours after a healthy start
-    // (seen live on `/trace` reads). Re-sign-in on this same client
-    // every five minutes — clones share the session, so this one
-    // timer covers every holder. A failed refresh logs and the
-    // next tick retries.
-    {
-        let refresh_db = runs.client().clone();
-        let refresh_address = address.clone();
-        tokio::spawn(async move {
-            let mut tick = tokio::time::interval(std::time::Duration::from_secs(300));
-            tick.tick().await;
-            loop {
-                tick.tick().await;
-                if let Err(error) =
-                    tsukuyomi_store::typed::refresh(&refresh_db, &refresh_address).await
-                {
-                    tracing::warn!(%error, "re-signing-in to the store failed; retrying next tick");
-                }
-            }
-        });
-    }
+    // No re-sign-in timer here: `typed::connect` starts one itself (every
+    // `typed::REFRESH_INTERVAL`, inside the one-hour token TTL), so every
+    // client it builds — this bot's, the schema tools', a test's — is covered
+    // by the same loop rather than each caller remembering its own.
     // Traces: the same connection writes episodes (background task) and
     // serves `/trace` reads. `Surreal<Any>` is the SDK's any-engine client
     // `typed::connect` hands back.
@@ -149,12 +133,17 @@ async fn run_bot(
     // agent that runs a turn in one, and the `read_context` tool that reads
     // another one. One store, so a read sees exactly what a turn saved.
     let run_store: Arc<dyn RunStore> = Arc::new(runs.clone());
-    let platforms = platforms(
+    // The timetable, built before the platforms so the webhook endpoint gets
+    // the same `Schedule` the clock and routines use below: it only inserts
+    // wakes, and the clock is what runs them.
+    let schedule = tsukuyomi_store::Schedule::new(store.as_ref().clone());
+    let (platforms, wake_hook) = platforms(
         config,
         Arc::clone(&store),
         traces.clone(),
         forms.clone(),
         trace_watchers.clone(),
+        schedule.clone(),
     )
     .await?;
     // The bot always has its database, so it always has its memory: the prompt says so, and
@@ -179,7 +168,6 @@ async fn run_bot(
         tools(config).await?,
         sending.clone(),
     ));
-    let schedule = tsukuyomi_store::Schedule::new(store.as_ref().clone());
     let written = Arc::new(tokio::sync::Notify::new());
     let embedder = embedder(config)?;
     // The bucket store the artifact tools keep files on, over the same typed
@@ -349,11 +337,21 @@ async fn run_bot(
     if let Some(judge) = judge(config, &model)? {
         agent = agent.with_judge(judge).with_verdicts(memories.clone());
     }
+    // Discord's typing sign for a woken overheard batch, built by the
+    // platform above (before the agent, in `platforms`) and handed over
+    // here, before the agent moves into the hub. No Discord configured:
+    // no hook, and terminal/a2a-only deployments show nothing, as before.
+    if let Some(wake_hook) = wake_hook {
+        agent = agent.with_wake_hook(wake_hook);
+    }
     // The standing rules live in the store (`rule`, 0026), so the bot always
     // has them to read: amending a row is the next turn's behavior, with no
     // redeploy. Read every turn in `Agent::turn`, throttled and never fatal.
     tracing::info!("each turn reads the standing rules from the store");
     agent = agent.with_rules(Rules::new(memories.clone()));
+    // A reconnecting platform (Discord) resumes from where the stored
+    // arrivals end, so the bot can always say that — judge or no judge.
+    agent = agent.with_arrivals(memories.clone());
     let memory = config.memory()?;
     if memory.auto_recall {
         tracing::info!(
@@ -528,7 +526,8 @@ async fn platforms(
     traces: tsukuyomi_store::Traces,
     forms: tsukuyomi_store::Forms,
     trace_watchers: Arc<crate::tracing::TraceWatchers>,
-) -> Result<Vec<Arc<dyn Platform>>> {
+    schedule: tsukuyomi_store::Schedule,
+) -> Result<(Vec<Arc<dyn Platform>>, Option<WakeHook>)> {
     let user = std::env::var("USER").unwrap_or_else(|_| "you".to_string());
     let mut platforms: Vec<Arc<dyn Platform>> = vec![Arc::new(Terminal::new(user))];
     if let Some(listener) = config.a2a()? {
@@ -544,6 +543,14 @@ async fn platforms(
                 .with_trace_watchers(trace_watchers),
         ));
     }
+    if let Some(listener) = config.webhook()? {
+        platforms.push(Arc::new(
+            Webhook::bind(listener)
+                .await?
+                .with_wake_sink(Arc::new(schedule)),
+        ));
+    }
+    let mut wake_hook: Option<WakeHook> = None;
     if let Some(token) = config.discord()? {
         let mut discord = Discord::new(token)
             .with_admins(config.admins().to_vec())
@@ -551,6 +558,9 @@ async fn platforms(
         if let Some(folder) = config.folder() {
             discord = discord.with_forms(folder.join("forms"));
         }
+        // Before the move: the agent (built after the platforms) asks this
+        // hook to show typing when its gate wakes an overheard batch.
+        wake_hook = Some(discord.wake_typing());
         platforms.push(Arc::new(discord));
     }
     // Delta answers where a `place` row says it may: the rows are how the agent invites
@@ -564,7 +574,7 @@ async fn platforms(
         .map(|thread| DeltaThread::new(thread, DELTA_SOURCE))
         .collect();
     platforms.push(Arc::new(DeltaPlatform::new(store, threads)));
-    Ok(platforms)
+    Ok((platforms, wake_hook))
 }
 
 /// The tool server's tools, or none when no server was asked for and none is listening.
@@ -785,6 +795,21 @@ impl crate::platforms::FormSource for StoredForms {
             .get(name)
             .await
             .map(|form| form.map(|form| form.modal))
+            .map_err(|error| -> crate::platforms::Error { error.to_string().into() })
+    }
+}
+
+/// The webhook endpoint's wake sink over the store's timetable: the glue
+/// between the platform seam (`platforms::webhook::WakeSink`) and the same
+/// `Schedule` the clock runs pending wakes from, keeping the platform
+/// itself store-free. The reason is fixed `webhook`; a store refusal is
+/// the sink not answering, said as such.
+#[async_trait]
+impl crate::platforms::webhook::WakeSink for tsukuyomi_store::Schedule {
+    async fn wake(&self, place: &str, text: &str) -> Result<String, crate::platforms::Error> {
+        // The inherent `Schedule::wake` — this trait method is only the seam.
+        tsukuyomi_store::Schedule::wake(self, place, text, "webhook", None)
+            .await
             .map_err(|error| -> crate::platforms::Error { error.to_string().into() })
     }
 }
