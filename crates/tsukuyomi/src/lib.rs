@@ -60,6 +60,7 @@ pub mod channels;
 pub mod children;
 pub mod duration;
 pub mod clock;
+pub mod compaction;
 pub mod config;
 pub mod context_tools;
 pub mod cron;

@@ -614,6 +614,24 @@ pub trait Turns: Send + Sync + 'static {
         )))
     }
 
+    /// Soft-compact `context` now: run the ephemeral soft pass over its
+    /// projection and report the trim, with no model call and no summary —
+    /// the manual twin of [`compact`](Turns::compact), for callers who want
+    /// the old tool-result payloads trimmed without turning the page.
+    /// Nothing is recorded: soft stays a derived projection. Refused while
+    /// a turn is in flight, exactly as `compact` is.
+    ///
+    /// The default refuses, as `compact` does.
+    fn compact_soft(
+        &self,
+        context: &ContextId,
+    ) -> impl Future<Output = Result<tsukuyomi_core::SoftCompacted, CompactError>> + Send {
+        let _ = context;
+        std::future::ready(Err(CompactError::Failed(
+            "this agent cannot soft-compact conversations".to_string(),
+        )))
+    }
+
     /// Cancel `context`: the turn in flight, when there is one, stops at its
     /// next boundary and settles rather than leaving its run for the next
     /// arrival to resume; with no turn running, a checkpointed run left
@@ -629,10 +647,7 @@ pub trait Turns: Send + Sync + 'static {
     /// platform that was down resumes from when it reconnects. The default
     /// knows none — a turns with no store behind it has no stored arrivals
     /// to resume from.
-    fn newest_arrivals(
-        &self,
-        prefix: &str,
-    ) -> impl Future<Output = Vec<(String, String)>> + Send {
+    fn newest_arrivals(&self, prefix: &str) -> impl Future<Output = Vec<(String, String)>> + Send {
         let _ = prefix;
         std::future::ready(Vec::new())
     }
@@ -689,6 +704,17 @@ pub trait Inbox: Send + Sync + 'static {
         ))
     }
 
+    /// [`Hub::compact_soft`]. The default refuses, as `compact` does.
+    async fn compact_soft(
+        &self,
+        context: ContextId,
+    ) -> Result<tsukuyomi_core::SoftCompacted, CompactError> {
+        let _ = context;
+        Err(CompactError::Failed(
+            "this door cannot soft-compact conversations".to_string(),
+        ))
+    }
+
     /// [`Hub::cancel`]. The default cancels nothing, for doors with no turn
     /// of their own to stop.
     async fn cancel(&self, context: ContextId) -> bool {
@@ -727,6 +753,13 @@ impl<T: Turns> Inbox for Hub<T> {
 
     async fn compact(&self, context: ContextId) -> Result<tsukuyomi_core::Compacted, CompactError> {
         Hub::compact(self, &context).await
+    }
+
+    async fn compact_soft(
+        &self,
+        context: ContextId,
+    ) -> Result<tsukuyomi_core::SoftCompacted, CompactError> {
+        Hub::compact_soft(self, &context).await
     }
 
     async fn cancel(&self, context: ContextId) -> bool {
@@ -834,6 +867,16 @@ impl<T: Turns> Hub<T> {
         context: &ContextId,
     ) -> Result<tsukuyomi_core::Compacted, CompactError> {
         self.turns.compact(context).await
+    }
+
+    /// Soft-compact `context` between turns, through the same agent
+    /// (see [`Turns::compact_soft`]). The run store refuses while a turn is
+    /// in flight here too, so this never trims across a running turn.
+    pub async fn compact_soft(
+        &self,
+        context: &ContextId,
+    ) -> Result<tsukuyomi_core::SoftCompacted, CompactError> {
+        self.turns.compact_soft(context).await
     }
 
     /// Cancel `context`'s turn: flag the running turn's steer, when one is
@@ -1237,8 +1280,7 @@ fn arrival_span(
     via: &str,
     outcome: &str,
 ) -> tracing::Span {
-    let span =
-        tracing::debug_span!(target: crate::tracing::TRACE_TARGET, parent: parent, "arrival",
+    let span = tracing::debug_span!(target: crate::tracing::TRACE_TARGET, parent: parent, "arrival",
         arrival.message_id = tracing::field::Empty, arrival.person = tracing::field::Empty, arrival.role = tracing::field::Empty,
         arrival.addressed = tracing::field::Empty, arrival.parts = tracing::field::Empty, arrival.via = tracing::field::Empty,
         arrival.outcome = tracing::field::Empty, arrival.text = tracing::field::Empty);

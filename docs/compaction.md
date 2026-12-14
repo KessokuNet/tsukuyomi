@@ -170,7 +170,7 @@ deleted; only a projection changes.
 
 | stage | runs | needs | record when `entry` lands |
 | --- | --- | --- | --- |
-| soft | every turn it has a window for | an estimate of the tokens | nothing — the projection is derived, not stored |
+| soft | every turn it has a window for, and on manual request (`/compact mode:soft`) | an estimate of the tokens | nothing — the projection is derived, not stored |
 | summary | when the soft pass is not enough | one model call | a `compaction` row: the summary, the entry range it replaced, tokens before and after |
 | provider | when the profile's model supports it | provider capability | whatever the provider reports in `applied_edits` |
 
@@ -224,7 +224,13 @@ summarize the span before a kept tail, records the summary, and seeds the turn f
   in flight, folds nothing when everything fits in the kept tail, and answers a
   Responses-shaped body whose output carries the `compaction` item. Resumed runs are
   never compacted, exactly as with soft: the history a run started with stands until
-  the next turn.
+  the next turn. Discord's admin-only `/compact` reaches the same method for the
+  invoking channel — `mode:soft` instead runs `Driver::compact_soft`, this soft pass
+  asked for on demand and reported, still recording nothing — answering ephemerally
+  in place and waking nobody. Beside both, a silent background sweep
+  (`compaction.rs`) summary-compacts stale conversations between turns on its own
+  clock: nothing is posted anywhere, busy conversations are skipped, and task
+  transcripts are never swept.
 
 * **A failed result is never trimmed.** It is short, and it is usually the reason the model
 changed course.
@@ -261,8 +267,10 @@ a detail of the first pass: the estimate is what decides, and it can be wrong in
 even with a good estimate, because the estimate and the provider's count disagree at the edges.
 * **Provider-native compaction.** Anthropic's `compact_20260112` and `clear_tool_uses` would do
 some of this server-side, for the cost of a cache-prefix miss and a dependency on one vendor.
-* **A manual trigger.** Delta ships automatic *and* a "Compact Now" next to a `592.4k / 900k`
-readout. The override is worth having; the automatic rule is what ships first.
+* **A manual trigger while a turn runs.** Between turns the manual triggers exist
+(HTTP above, Discord `/compact`); mid-run they are refused as busy, where Delta's
+"Compact Now" beside its `592.4k / 900k` readout can fold the live context. That
+needs the mid-run seam above, and stays out until then.
 
 **What is out of reach for now:** rig's run owns its own transcript while it is in flight, so a
 summary can only be applied *between* turns here. Pi can compact mid-run because it owns the

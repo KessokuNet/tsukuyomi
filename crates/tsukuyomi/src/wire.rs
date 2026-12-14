@@ -216,6 +216,20 @@ impl Wire {
         self.hub.compact(context).await
     }
 
+    /// Soft-compact the conversation `wire_context` names on this wire,
+    /// with no model call: run the ephemeral soft pass over its projection
+    /// (see [`Hub::compact_soft`]). The soft twin of
+    /// [`Wire::compact`].
+    pub async fn compact_soft(
+        &self,
+        wire_context: &str,
+    ) -> Result<tsukuyomi_core::SoftCompacted, CompactError> {
+        let context = self
+            .context(wire_context)
+            .map_err(|error| CompactError::Failed(error.to_string()))?;
+        self.hub.compact_soft(context).await
+    }
+
     /// Cancel the turn running in the conversation `wire_context` names on
     /// this wire: answers whether a live turn was flagged to stop at its
     /// next boundary. With no turn live, a run left checkpointed and

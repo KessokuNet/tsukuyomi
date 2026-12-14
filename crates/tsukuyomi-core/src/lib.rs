@@ -50,7 +50,9 @@ pub mod store;
 pub mod tool;
 
 pub use compact::{ContextBudget, Plan, Summary, Trimmed, soft};
-pub use driver::{Compacted, Driver, Events, Fragment, Outcome, Status, Steer, Stop};
+pub use driver::{
+    Compacted, Driver, Events, Fragment, Outcome, SoftCompacted, Status, Steer, Stop,
+};
 pub use error::{Error, Result};
 pub use host::ToolHost;
 pub use model::{Delta, Model, ModelReply, Sink};

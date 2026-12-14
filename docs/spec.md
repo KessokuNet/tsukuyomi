@@ -328,7 +328,11 @@ than quietly changing its text; embeddings are replaceable index material.
 The DDL does not enforce global append-only behaviour, and there is no retention
 implementation that makes that promise today. Summary compaction does not change it: it is
 a projection (`summary` rows, 0022) over a transcript that stays whole and in order, so
-nothing is renumbered and every folded span is explained by its row. An auditable
+nothing is renumbered and every folded span is explained by its row. The manual
+triggers that exist today — the HTTP `/v1/responses/compact`, Discord's admin-only
+`/compact` (summary by default; `soft` runs the ephemeral soft pass and records
+nothing), and the silent background sweep between turns — record or report those
+same projections and write no transcript either. An auditable
 archive/retention policy is still needed before a production transcript can be called
 append-only without qualification. Large `step.raw_*` payloads may eventually
 be pruned by an explicit retention job; a schema comment is not such a job.

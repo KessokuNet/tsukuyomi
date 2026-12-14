@@ -91,7 +91,20 @@
 //! source ([`FormSource`]), else the bot folder's `forms/<name>.json`. A stored form
 //! overrides the shipped file; the file is the fallback. A form whose source cannot be
 //! read, or whose data is not a modal's, wakes it with the reason, naming the source.
-//! Commands (`/name`) are not handled: tsukuyomi registers none.
+//!
+//! **`/compact`** is the one command this platform registers (see
+//! [`register_compact`]): one global application command, upserted by name when
+//! the shard first readies — created when absent, updated when its shape drifted,
+//! never bulk-deleted, so commands registered outside this codebase stand. An
+//! admin (`[agent].admins`) invoking it compacts the conversation of the channel
+//! it was invoked in — a thread is a channel of its own here, so a thread compacts
+//! as itself — without waking the bot: no arrival, no judge, no message in the
+//! channel. The reply is deferred ephemerally within Discord's three seconds and
+//! then edited with the outcome (tokens before and after, or why not). The
+//! optional `mode` choice picks the flavor: `summary` (the default) turns the
+//! page through a model call; `soft` trims the old tool results past the
+//! kept tail, no model call. Anyone else is refused ephemerally and nothing is
+//! compacted.
 //!
 //! The token comes from `[discord]`'s `env` or `file`, the rule every secret here follows.
 //! The bot needs the privileged Message Content intent enabled in the developer portal, or
@@ -109,20 +122,23 @@ use twilight_gateway::{
 };
 use twilight_http::Client;
 use twilight_http::request::{Method, RequestBuilder};
+use twilight_model::application::interaction::application_command::{
+    CommandDataOption, CommandOptionValue,
+};
 use twilight_model::application::interaction::{Interaction, InteractionData, InteractionType};
 use twilight_model::channel::Message as DiscordMessage;
 use twilight_model::channel::message::{AllowedMentions, Embed, MentionType};
 use twilight_model::http::attachment::Attachment;
 use twilight_model::id::Id;
 use twilight_model::id::marker::{
-    ChannelMarker, GuildMarker, MessageMarker, RoleMarker, UserMarker,
+    ApplicationMarker, ChannelMarker, GuildMarker, MessageMarker, RoleMarker, UserMarker,
 };
 
 use super::{Error, FormSource, Platform, Seen, Stop, incoming, incoming_text, stopped};
 use crate::agent::{WakeGuard, WakeHook};
 use crate::channels::{
-    ContextId, FileSource, MAX_INLINE_FILE_BYTES, Part, PartContent, extension_mime_type,
-    part_text, says_nothing,
+    CompactError, ContextId, FileSource, MAX_INLINE_FILE_BYTES, Part, PartContent,
+    extension_mime_type, part_text, says_nothing,
 };
 use crate::wire::Wire;
 
@@ -145,6 +161,14 @@ const BACKFILL_PAGE: usize = 100;
 /// channel warns and stops: the newest of what was missed stays missed rather
 /// than paging a long outage without bound.
 const BACKFILL_MAX_PAGES: usize = 10;
+
+/// The one application command this platform registers: its name, its
+/// description, and its one option's name. The shape itself is
+/// [`compact_command_body`]; these are the pieces the handler and the upsert
+/// comparison both read.
+const COMPACT_COMMAND: &str = "compact";
+const COMPACT_DESCRIPTION: &str = "Compact this conversation";
+const COMPACT_MODE_OPTION: &str = "mode";
 
 /// How long one image attachment fetch at ingestion may take. The signed CDN
 /// URL is freshest on arrival yet still bounds the wait: past this the image
@@ -233,16 +257,7 @@ impl Discord {
     /// One REST request with the bot's token: `path` without its leading `/`, `body` as JSON.
     /// Answers with Discord's JSON, or `null` for an empty answer (a 204).
     async fn rest(&self, verb: Method, path: String, body: Option<&Value>) -> Result<Value, Error> {
-        let mut request = RequestBuilder::raw(verb, path);
-        if let Some(body) = body {
-            request = request.json(body);
-        }
-        let response = self.http.request::<Value>(request.build()?).await?;
-        let answer = response.bytes().await?;
-        if answer.is_empty() {
-            return Ok(Value::Null);
-        }
-        Ok(serde_json::from_slice(&answer)?)
+        bot_json(&self.http, verb, path, body).await
     }
 
     /// The DM channel with `user`, opened the first time.
@@ -304,6 +319,10 @@ impl Platform for Discord {
         let typing = Arc::clone(&self.typing);
         let roles = Arc::new(Roles::default());
         let mut sends = JoinSet::new();
+        // `/compact` is registered on the first `Ready` only: `Ready` fires
+        // per reconnect, and re-listing the app's commands on each would be
+        // churn for a shape that cannot drift between them.
+        let mut registered = false;
         let mut filling: Option<tokio::task::JoinHandle<()>> = None;
         let mut me: Option<Id<UserMarker>> = None;
         loop {
@@ -327,6 +346,15 @@ impl Platform for Discord {
                 Event::Ready(ready) => {
                     tracing::info!(user = %ready.user.name, id = %ready.user.id, "Discord ready");
                     me = Some(ready.user.id);
+                    // The application id `Ready` carries names the command
+                    // registry; register `/compact` once, in its own task, so
+                    // a slow answer never stalls the shard's event loop.
+                    if !registered {
+                        registered = true;
+                        let app = ready.application.id;
+                        let http = Arc::clone(http);
+                        sends.spawn(async move { register_compact(&http, app).await });
+                    }
                     // (Re)connected, so what came while the gateway was down
                     // is filled in from the high-water marks — the stored
                     // ones at startup, advanced live since, which is also
@@ -692,8 +720,7 @@ async fn post_rendered(
     attachments: &[Attachment],
     allow_users: bool,
 ) -> Result<String, Error> {
-    let numeric = |part: &str|
-        -> Result<u64, Error> {
+    let numeric = |part: &str| -> Result<u64, Error> {
         part.parse()
             .map_err(|error| format!("`{part}` is not a Discord id: {error}").into())
     };
@@ -715,7 +742,9 @@ async fn post_rendered(
     }
     let mut posted = String::new();
     for (index, piece) in pieces.iter().enumerate() {
-        let mut post = http.create_message(channel_id).allowed_mentions(Some(&mentions));
+        let mut post = http
+            .create_message(channel_id)
+            .allowed_mentions(Some(&mentions));
         if !piece.is_empty() {
             post = post.content(piece);
         }
@@ -941,6 +970,192 @@ impl Drop for Working {
     }
 }
 
+/// One REST request with the bot's token over a bare `http` handle: `path`
+/// without its leading `/`, `body` as JSON. Answers with Discord's JSON, or
+/// `null` for an empty answer (a 204). [`Discord::rest`] is this over the
+/// struct's own client; the registration below runs in a spawned task that
+/// holds only the client.
+async fn bot_json(
+    http: &Client,
+    verb: Method,
+    path: String,
+    body: Option<&Value>,
+) -> Result<Value, Error> {
+    let mut request = RequestBuilder::raw(verb, path);
+    if let Some(body) = body {
+        request = request.json(body);
+    }
+    let response = http.request::<Value>(request.build()?).await?;
+    let answer = response.bytes().await?;
+    if answer.is_empty() {
+        return Ok(Value::Null);
+    }
+    Ok(serde_json::from_slice(&answer)?)
+}
+
+/// `/compact` as Discord should know it: one global chat-input command with
+/// an optional `mode` string choice — `summary` (the default when omitted)
+/// or `soft`. The upsert comparison ([`compact_upsert`]) reads this shape.
+fn compact_command_body() -> Value {
+    json!({
+        "name": COMPACT_COMMAND,
+        "description": COMPACT_DESCRIPTION,
+        "type": 1,
+        "options": [{
+            "name": COMPACT_MODE_OPTION,
+            "description": "summary (default): turn the page with a model call; soft: trim old tool results, no model call",
+            "type": 3,
+            "required": false,
+            "choices": [
+                { "name": "summary", "value": "summary" },
+                { "name": "soft", "value": "soft" },
+            ],
+        }],
+    })
+}
+
+/// What registering `/compact` should do, given the commands Discord already
+/// has for this application (the `GET` answer): create it when ours is
+/// absent, update the row when ours drifted from [`compact_command_body`]'s
+/// shape, and leave it — and every other command — alone when it matches.
+/// Other commands are never deleted: this app may carry commands registered
+/// outside this codebase.
+#[derive(Debug, PartialEq)]
+enum CompactUpsert {
+    /// No `/compact` row: create it.
+    Create,
+    /// Ours exists under this id but with a different shape: patch it.
+    Update(String),
+    /// Ours exists with this shape: nothing to do.
+    Current,
+}
+
+/// [`compact_upsert`]'s decision over the `GET` answer. A row matches when
+/// its name, description, type and options read as [`compact_command_body`]
+/// says — Discord's own extra fields (`version`, `application_id`, …) are
+/// not shape. A row with no id to patch is treated as absent: the create
+/// then fails loudly in Discord's answer rather than silently, which the
+/// caller logs.
+fn compact_upsert(existing: &Value) -> CompactUpsert {
+    let Some(commands) = existing.as_array() else {
+        return CompactUpsert::Create;
+    };
+    let Some(row) = commands
+        .iter()
+        .find(|command| command.get("name").and_then(Value::as_str) == Some(COMPACT_COMMAND))
+    else {
+        return CompactUpsert::Create;
+    };
+    let wanted = compact_command_body();
+    let same = row.get("description").and_then(Value::as_str)
+        == wanted.get("description").and_then(Value::as_str)
+        && row.get("type").and_then(Value::as_u64) == wanted.get("type").and_then(Value::as_u64)
+        && option_shapes(row.get("options")) == option_shapes(wanted.get("options"));
+    if same {
+        return CompactUpsert::Current;
+    }
+    match row.get("id").and_then(Value::as_str) {
+        Some(id) => CompactUpsert::Update(id.to_string()),
+        None => CompactUpsert::Create,
+    }
+}
+
+/// An options array as a comparable shape: each option's name, whether it is
+/// required (absent reads false, as Discord means it), and its choices'
+/// name/value pairs. Anything else about an option is not shape. A missing
+/// or non-array `options` reads as no options.
+fn option_shapes(options: Option<&Value>) -> Vec<(String, bool, Vec<(String, String)>)> {
+    let Some(options) = options.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    options
+        .iter()
+        .map(|option| {
+            let text = |field: &str| {
+                option
+                    .get(field)
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string()
+            };
+            let choices = option
+                .get("choices")
+                .and_then(Value::as_array)
+                .map(|choices| {
+                    choices
+                        .iter()
+                        .map(|choice| {
+                            (
+                                choice
+                                    .get("name")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default()
+                                    .to_string(),
+                                choice
+                                    .get("value")
+                                    .and_then(|value| match value {
+                                        Value::String(text) => Some(text.clone()),
+                                        Value::Number(number) => Some(number.to_string()),
+                                        _ => None,
+                                    })
+                                    .unwrap_or_default(),
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            (
+                text("name"),
+                option
+                    .get("required")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                choices,
+            )
+        })
+        .collect()
+}
+
+/// Register `/compact` for `app` if Discord does not already have this shape
+/// of it: list the app's global commands, then create or patch by
+/// [`compact_upsert`]. Upsert-by-name only — nothing else is touched. Every
+/// failure is a warning naming the step, never a startup failure: a bot that
+/// could not register a command still answers messages, it just cannot be
+/// slash-compacted until a later start manages it.
+async fn register_compact(http: &Client, app: Id<ApplicationMarker>) {
+    let commands = format!("applications/{app}/commands");
+    let existing = match bot_json(http, Method::Get, commands.clone(), None).await {
+        Ok(existing) => existing,
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                %app,
+                "listing Discord application commands failed; /compact is not registered this startup"
+            );
+            return;
+        }
+    };
+    let body = compact_command_body();
+    match compact_upsert(&existing) {
+        CompactUpsert::Current => {
+            tracing::debug!(%app, "/compact is already registered with this shape");
+        }
+        CompactUpsert::Create => match bot_json(http, Method::Post, commands, Some(&body)).await {
+            Ok(_) => tracing::info!(%app, "registered the /compact application command"),
+            Err(error) => {
+                tracing::warn!(%error, %app, "registering /compact failed")
+            }
+        },
+        CompactUpsert::Update(id) => {
+            let path = format!("{commands}/{id}");
+            match bot_json(http, Method::Patch, path, Some(&body)).await {
+                Ok(_) => tracing::info!(%app, %id, "updated the /compact application command"),
+                Err(error) => tracing::warn!(%error, %app, %id, "updating /compact failed"),
+            }
+        }
+    }
+}
+
 /// Answer an interaction within Discord's 3 seconds, then send what it says through the wire:
 /// a click or a choice, a form's submission, or a form that would not open.
 async fn interaction(
@@ -958,11 +1173,19 @@ async fn interaction(
     };
     let message = interaction.message.as_ref().map(|message| message.id);
     let text = match (&interaction.kind, &interaction.data) {
+        (InteractionType::ApplicationCommand, Some(InteractionData::ApplicationCommand(data)))
+            if data.name == COMPACT_COMMAND =>
+        {
+            // `/compact` never becomes an arrival: it compacts between turns
+            // and answers in its own ephemeral reply (see `compact_command`).
+            compact_command(&wire, &http, &admins, &interaction, channel, &data.options).await;
+            return;
+        }
         (InteractionType::MessageComponent, Some(InteractionData::MessageComponent(data))) => {
             let meant_for = interaction.message.as_ref().and_then(meant_for);
             let by = interaction.author_id();
             if !allowed(meant_for, by) && !admin(&admins, by) {
-                refuse(&http, &interaction).await;
+                refuse(&http, &interaction, "This one is not for you.").await;
                 return;
             }
             let components = interaction
@@ -1040,18 +1263,216 @@ fn admin(admins: &[String], user: Option<Id<UserMarker>>) -> bool {
     admins.iter().any(|admin| *admin == id || *admin == address)
 }
 
-/// Tell someone, and only them, that the components they used are another person's. The bot is
-/// not woken: it is a click nobody asked it to weigh.
-async fn refuse(http: &Client, interaction: &Interaction) {
+/// Tell someone, and only them, why their interaction gets no further: an
+/// ephemeral refusal (`content`), and the bot is not woken — a click on
+/// another person's components, a `/compact` by a non-admin, either way
+/// nothing was asked of the agent worth weighing.
+async fn refuse(http: &Client, interaction: &Interaction, content: &str) {
     tracing::info!(
         interaction = %interaction.id,
         by = ?interaction.author_id(),
-        "a click on components meant for someone else was refused"
+        content,
+        "an interaction was refused ephemerally"
     );
     // 4: CHANNEL_MESSAGE_WITH_SOURCE; flag 64: EPHEMERAL, seen only by the person who clicked.
-    let body = json!({ "type": 4, "data": { "content": "This one is not for you.", "flags": 64 } });
+    let body = json!({ "type": 4, "data": { "content": content, "flags": 64 } });
     if let Err(error) = respond(http, interaction, &body).await {
-        tracing::warn!(%error, interaction = %interaction.id, "a refused click was not answered");
+        tracing::warn!(%error, interaction = %interaction.id, "a refused interaction was not answered");
+    }
+}
+
+/// Which manual compaction `/compact` asks for: `summary` turns the page
+/// through a model call (the default when the choice is omitted); `soft`
+/// runs the ephemeral soft pass — old tool results trimmed to markers until
+/// the projection fits, no model call, nothing recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CompactMode {
+    /// Summarize the older history and record the summary.
+    Summary,
+    /// Trim the old tool results to markers; no summary, no model call.
+    Soft,
+}
+
+/// The mode `/compact`'s options ask for: the `mode` choice's value, with
+/// omission meaning `summary`. Anything else — a value Discord's choices
+/// would not normally let through, or a non-string riding that name — is an
+/// `Err` naming what was asked for, and the caller refuses it ephemerally
+/// rather than guessing a flavor the admin did not pick.
+fn compact_mode(options: &[CommandDataOption]) -> Result<CompactMode, String> {
+    let Some(option) = options
+        .iter()
+        .find(|option| option.name == COMPACT_MODE_OPTION)
+    else {
+        return Ok(CompactMode::Summary);
+    };
+    match &option.value {
+        CommandOptionValue::String(value) => match value.as_str() {
+            "summary" => Ok(CompactMode::Summary),
+            "soft" => Ok(CompactMode::Soft),
+            other => Err(other.to_string()),
+        },
+        _ => Err("a non-string value".to_string()),
+    }
+}
+
+/// The wire context `/compact` compacts when `author` may ask: an admin's
+/// channel (`[agent].admins`, by address or bare id), as the `#<channel>`
+/// this wire names its contexts — a thread's own id, exactly as a message in
+/// that thread arrives under it. `None` is a refusal, and the caller answers
+/// it without asking the wire anything.
+fn compact_target(
+    admins: &[String],
+    author: Option<Id<UserMarker>>,
+    channel: Id<ChannelMarker>,
+) -> Option<String> {
+    admin(admins, author).then(|| format!("#{channel}"))
+}
+
+/// `/compact`'s first answer, deferred and ephemeral: 5 is
+/// DEFERRED_CHANNEL_MESSAGE_WITH_SOURCE, flag 64 is EPHEMERAL — the admin
+/// sees Discord hold the reply, and only they see its outcome when
+/// [`edit_original`] lands it. Sent before any compaction starts, inside
+/// Discord's three seconds; the compaction itself may take far longer.
+fn compact_deferral() -> Value {
+    json!({ "type": 5, "data": { "flags": 64 } })
+}
+
+/// Run one `/compact`: gate by admin, defer ephemerally, compact the
+/// channel's conversation through the wire by `mode`, and edit the outcome
+/// into the deferred reply. No arrival reaches the hub through here: no
+/// wake, no judge, no channel message, no typing sign — the recorded
+/// summary or trims are the only store write, made by the driver.
+async fn compact_command(
+    wire: &Wire,
+    http: &Client,
+    admins: &[String],
+    interaction: &Interaction,
+    channel: Id<ChannelMarker>,
+    options: &[CommandDataOption],
+) {
+    let Some(target) = compact_target(admins, interaction.author_id(), channel) else {
+        refuse(http, interaction, "Only admins can compact conversations.").await;
+        return;
+    };
+    let mode = match compact_mode(options) {
+        Ok(mode) => mode,
+        Err(other) => {
+            let content = format!("Unknown compact mode `{other}`: use `summary` or `soft`.");
+            refuse(http, interaction, &content).await;
+            return;
+        }
+    };
+    if let Err(error) = respond(http, interaction, &compact_deferral()).await {
+        // Without the deferral there is no reply to edit the outcome into,
+        // and the token Discord handed us is likely already dead: compacting
+        // anyway would spend a summarization on an answer nobody can read.
+        tracing::warn!(
+            %error,
+            interaction = %interaction.id,
+            "a /compact could not be deferred, so nothing was compacted"
+        );
+        return;
+    }
+    let report = match mode {
+        CompactMode::Summary => compact_and_report(wire, &target).await,
+        CompactMode::Soft => soft_and_report(wire, &target).await,
+    };
+    edit_original(http, interaction, &report).await;
+}
+
+/// Summary-compact `target` through the wire and say how it went.
+async fn compact_and_report(wire: &Wire, target: &str) -> String {
+    compact_report(&wire.compact(target).await)
+}
+
+/// Soft-compact `target` through the wire and say how it went.
+async fn soft_and_report(wire: &Wire, target: &str) -> String {
+    soft_report(&wire.compact_soft(target).await)
+}
+
+/// A summary compaction's outcome as the admin reads it in the deferred
+/// reply: tokens before and after with the summary recorded, nothing yet to
+/// fold, or why not — busy and failed shared with [`soft_report`] through
+/// [`refusal_report`].
+fn compact_report(outcome: &Result<tsukuyomi_core::Compacted, CompactError>) -> String {
+    match outcome {
+        Ok(compacted) if compacted.summary.is_some() => format!(
+            "Compacted this conversation: ~{} \u{2192} ~{} tokens. A summary of the earlier \
+             conversation was recorded; the recent tail is unchanged.",
+            compacted.before, compacted.after
+        ),
+        Ok(compacted) => format!(
+            "Nothing to compact yet: everything here already fits in the kept tail \
+             (~{} tokens).",
+            compacted.before
+        ),
+        Err(error) => refusal_report(error),
+    }
+}
+
+/// A soft compaction's outcome as the admin reads it: how many tool results
+/// the pass trimmed and the projected tokens around them, or — honestly,
+/// when the conversation already fits — that nothing had to be trimmed.
+fn soft_report(outcome: &Result<tsukuyomi_core::SoftCompacted, CompactError>) -> String {
+    match outcome {
+        Ok(soft) if soft.results > 0 => format!(
+            "Trimmed {} old tool result{}: ~{} \u{2192} ~{} tokens. The next turn reads them \
+             as markers while this conversation is over its budget; nothing was recorded \
+             and no summary was made.",
+            soft.results,
+            if soft.results == 1 { "" } else { "s" },
+            soft.before,
+            soft.after
+        ),
+        Ok(soft) => format!(
+            "Nothing to trim: this conversation already fits (~{} tokens), so every tool \
+             result still reads whole.",
+            soft.before
+        ),
+        Err(error) => refusal_report(error),
+    }
+}
+
+/// The refusal both modes share, in the admin's words: busy is a turn in
+/// flight to retry after; failed folded nothing away.
+fn refusal_report(error: &CompactError) -> String {
+    match error {
+        CompactError::Busy(_) => {
+            "A turn is in flight in this conversation, so it cannot be compacted across \
+             it. Try again when it ends."
+                .to_string()
+        }
+        CompactError::Failed(reason) => {
+            format!("Compaction failed: {reason}. Nothing was folded away.")
+        }
+    }
+}
+
+/// Edit `content` into the interaction's deferred original response:
+/// `PATCH …/webhooks/{application}/{token}/messages/@original`, answered
+/// without the bot's token, which the interaction's own replaces. A failure
+/// is a warning: the compaction already happened and stands in the store,
+/// only its telling was lost.
+async fn edit_original(http: &Client, interaction: &Interaction, content: &str) {
+    let path = format!(
+        "webhooks/{}/{}/messages/@original",
+        interaction.application_id, interaction.token
+    );
+    let outcome = async {
+        let request = RequestBuilder::raw(Method::Patch, path)
+            .use_authorization_token(false)
+            .json(&json!({ "content": content }))
+            .build()?;
+        http.request::<Value>(request).await?;
+        Ok::<(), Error>(())
+    }
+    .await;
+    if let Err(error) = outcome {
+        tracing::warn!(
+            %error,
+            interaction = %interaction.id,
+            "a /compact outcome could not be edited into its deferred reply"
+        );
     }
 }
 
@@ -1114,7 +1535,9 @@ async fn resolve_form(
             Ok(Some(text)) => return Ok((text, format!("the stored form `{name}`"))),
             Ok(None) => {}
             Err(error) => {
-                return Err(format!("the stored form `{name}` could not be read: {error}"));
+                return Err(format!(
+                    "the stored form `{name}` could not be read: {error}"
+                ));
             }
         }
     }
@@ -1789,8 +2212,12 @@ fn updated_arrival(message: &DiscordMessage, seen: &mut Seen) -> Option<Updated>
         return None;
     }
     if let Some(edited) = message.edited_timestamp {
-        let message_id =
-            format!("#{}/{}@{}", message.channel_id, message.id, edited.as_micros());
+        let message_id = format!(
+            "#{}/{}@{}",
+            message.channel_id,
+            message.id,
+            edited.as_micros()
+        );
         if !seen.first(&message_id) {
             return None;
         }
@@ -1879,6 +2306,214 @@ mod tests {
         assert!(!admin(&admins, Some(Id::new(9))));
         assert!(!admin(&admins, None));
         assert!(!admin(&["discord:@".to_string()], Some(Id::new(7))));
+    }
+
+    /// `/compact`'s gate: an admin compacts the channel's own conversation
+    /// (`#<channel>` — a thread's id is its own channel's, as its messages
+    /// arrive under), and anyone else gets no target at all, which is the
+    /// refusal path: `compact_command` answers it ephemerally without ever
+    /// asking the wire.
+    #[test]
+    fn only_an_admin_gets_a_compact_target_in_their_channel() {
+        let admins = ["discord:@7".to_string(), "8".to_string()];
+        let channel = Id::new(123);
+        assert_eq!(
+            compact_target(&admins, Some(Id::new(7)), channel),
+            Some("#123".to_string())
+        );
+        assert_eq!(
+            compact_target(&admins, Some(Id::new(8)), channel),
+            Some("#123".to_string())
+        );
+        assert_eq!(compact_target(&admins, Some(Id::new(9)), channel), None);
+        assert_eq!(compact_target(&admins, None, channel), None);
+        assert_eq!(compact_target(&[], Some(Id::new(7)), channel), None);
+    }
+
+    /// The `mode` choice: omitted is `summary`, the two named flavors map,
+    /// and anything else is refused by name rather than guessed at.
+    #[test]
+    fn the_mode_choice_defaults_to_summary_and_names_the_unknown() {
+        let option = |value: &str| CommandDataOption {
+            name: COMPACT_MODE_OPTION.to_string(),
+            value: CommandOptionValue::String(value.to_string()),
+        };
+        assert_eq!(compact_mode(&[]), Ok(CompactMode::Summary));
+        assert_eq!(compact_mode(&[option("summary")]), Ok(CompactMode::Summary));
+        assert_eq!(compact_mode(&[option("soft")]), Ok(CompactMode::Soft));
+        assert_eq!(compact_mode(&[option("bogus")]), Err("bogus".to_string()));
+        let other = CommandDataOption {
+            name: "unrelated".to_string(),
+            value: CommandOptionValue::String("soft".to_string()),
+        };
+        assert_eq!(compact_mode(&[other]), Ok(CompactMode::Summary));
+    }
+
+    /// Every outcome a `/compact` can report, in the words the admin reads:
+    /// tokens before and after with the summary recorded, nothing to fold,
+    /// trimmed counts for soft, honest nothing-to-trim when it already fits,
+    /// and the shared busy/failed refusals.
+    #[test]
+    fn compact_reports_say_what_happened() {
+        use tsukuyomi_core::{Compacted, SoftCompacted, Summary};
+        let folded = |before: u64, after: u64| Compacted {
+            summary: Some(Summary {
+                text: "folded".to_string(),
+                from: 0,
+                through: 1,
+                before,
+                after,
+            }),
+            before,
+            after,
+            usage: Default::default(),
+        };
+        let nothing = |tokens: u64| Compacted {
+            summary: None,
+            before: tokens,
+            after: tokens,
+            usage: Default::default(),
+        };
+        let report = compact_report(&Ok(folded(150_000, 30_000)));
+        assert!(report.contains("150000"), "{report}");
+        assert!(report.contains("30000"), "{report}");
+        assert!(report.contains("summary"), "{report}");
+        let report = compact_report(&Ok(nothing(12_000)));
+        assert!(report.contains("Nothing to compact yet"), "{report}");
+        assert!(report.contains("12000"), "{report}");
+        let report = soft_report(&Ok(SoftCompacted {
+            results: 4,
+            before: 90_000,
+            after: 41_000,
+        }));
+        assert!(report.contains("Trimmed 4"), "{report}");
+        assert!(report.contains("90000"), "{report}");
+        assert!(report.contains("41000"), "{report}");
+        let report = soft_report(&Ok(SoftCompacted {
+            results: 0,
+            before: 9_000,
+            after: 9_000,
+        }));
+        assert!(report.contains("Nothing to trim"), "{report}");
+        assert!(report.contains("already fits"), "{report}");
+        let busy = compact_report(&Err(CompactError::Busy("in flight".to_string())));
+        assert!(busy.contains("in flight"), "{busy}");
+        assert!(busy.contains("when it ends"), "{busy}");
+        let failed = soft_report(&Err(CompactError::Failed("boom".to_string())));
+        assert!(failed.contains("boom"), "{failed}");
+        assert!(failed.contains("Nothing was folded away"), "{failed}");
+    }
+
+    /// The deferral is Discord's type 5 with the ephemeral flag — the shape
+    /// that buys the compaction its time and keeps the outcome private.
+    #[test]
+    fn the_compact_deferral_is_deferred_and_ephemeral() {
+        let deferral = compact_deferral();
+        assert_eq!(deferral["type"], 5);
+        assert_eq!(deferral["data"]["flags"], 64);
+    }
+
+    /// Summary-compacting through the wire asks for exactly the channel's
+    /// namespaced context — `discord:#123` for target `#123` — and reports
+    /// the outcome the wire answered.
+    #[tokio::test]
+    async fn a_summary_compact_asks_the_wire_for_the_channel_context() {
+        use tsukuyomi_core::{Compacted, Summary};
+
+        let mut inbox = crate::channels::MockInbox::new();
+        inbox
+            .expect_compact()
+            .with(mockall::predicate::eq(ContextId::new("discord:#123")))
+            .return_once(|_| {
+                Ok(Compacted {
+                    summary: Some(Summary {
+                        text: "folded".to_string(),
+                        from: 0,
+                        through: 3,
+                        before: 500,
+                        after: 120,
+                    }),
+                    before: 500,
+                    after: 120,
+                    usage: Default::default(),
+                })
+            });
+        let wire = Wire::open(Arc::new(inbox), "discord");
+        let report = compact_and_report(&wire, "#123").await;
+        assert!(report.contains("500"), "{report}");
+        assert!(report.contains("120"), "{report}");
+    }
+
+    /// Soft-compacting through the wire asks for the same channel context
+    /// and reports the trim the pass answered.
+    #[tokio::test]
+    async fn a_soft_compact_asks_the_wire_for_the_channel_context() {
+        use tsukuyomi_core::SoftCompacted;
+
+        let mut inbox = crate::channels::MockInbox::new();
+        inbox
+            .expect_compact_soft()
+            .with(mockall::predicate::eq(ContextId::new("discord:#123")))
+            .return_once(|_| {
+                Ok(SoftCompacted {
+                    results: 2,
+                    before: 800,
+                    after: 300,
+                })
+            });
+        let wire = Wire::open(Arc::new(inbox), "discord");
+        let report = soft_and_report(&wire, "#123").await;
+        assert!(report.contains("Trimmed 2"), "{report}");
+        assert!(report.contains("800"), "{report}");
+        assert!(report.contains("300"), "{report}");
+    }
+
+    /// Registration is upsert-by-name: absent (or an unshapeable answer)
+    /// creates, our row drifted in description or options updates under its
+    /// own id, our row matching the wanted shape is left alone — Discord's
+    /// extra fields neither here nor there — and other commands are never
+    /// the decision's business.
+    #[test]
+    fn compact_registration_creates_updates_or_leaves_commands_alone() {
+        assert_eq!(
+            compact_upsert(&json!([{ "name": "deploy", "id": "5", "type": 1 }])),
+            CompactUpsert::Create
+        );
+        assert_eq!(compact_upsert(&json!([])), CompactUpsert::Create);
+        assert_eq!(
+            compact_upsert(&json!({ "code": 0, "message": "nope" })),
+            CompactUpsert::Create
+        );
+        let wanted = compact_command_body();
+        assert!(
+            wanted["options"][0]["description"]
+                .as_str()
+                .is_some_and(|d| d.chars().count() <= 100),
+            "Discord caps an option's description at 100 characters"
+        );
+        // Identical, under Discord's own extra fields.
+        let mut current = wanted.clone();
+        current["id"] = json!("99");
+        current["application_id"] = json!("42");
+        current["version"] = json!("7");
+        assert_eq!(compact_upsert(&json!([current])), CompactUpsert::Current);
+        // Drifted description: patch ours, by our id.
+        let mut drifted = wanted.clone();
+        drifted["description"] = json!("Compact!");
+        drifted["id"] = json!("99");
+        assert_eq!(
+            compact_upsert(&json!([drifted])),
+            CompactUpsert::Update("99".to_string())
+        );
+        // Registered before the mode option existed: no options field is a
+        // different shape, and updates rather than leaving the old row.
+        let mut bare = wanted.clone();
+        bare.as_object_mut().expect("an object").remove("options");
+        bare["id"] = json!("7");
+        assert_eq!(
+            compact_upsert(&json!([bare])),
+            CompactUpsert::Update("7".to_string())
+        );
     }
 
     #[test]
@@ -2176,17 +2811,29 @@ mod tests {
     #[test]
     fn a_message_at_or_below_the_high_water_mark_is_not_processed_twice() {
         let marks = HighWater(Mutex::new(HashMap::from([(Id::new(1), 100)])));
-        assert!(!marks.admit(Id::new(1), 100), "a redelivery of the mark itself");
-        assert!(!marks.admit(Id::new(1), 99), "an out-of-order older message");
+        assert!(
+            !marks.admit(Id::new(1), 100),
+            "a redelivery of the mark itself"
+        );
+        assert!(
+            !marks.admit(Id::new(1), 99),
+            "an out-of-order older message"
+        );
         assert!(marks.admit(Id::new(1), 101), "the next message");
         assert!(!marks.admit(Id::new(1), 101), "its redelivery");
-        assert!(marks.admit(Id::new(2), 1), "another channel has its own mark");
+        assert!(
+            marks.admit(Id::new(2), 1),
+            "another channel has its own mark"
+        );
     }
 
     #[test]
     fn backfill_pages_until_a_short_page_or_the_cap() {
         assert!(backfill_more(BACKFILL_PAGE, 0));
-        assert!(!backfill_more(BACKFILL_PAGE - 1, 0), "a short page is the end");
+        assert!(
+            !backfill_more(BACKFILL_PAGE - 1, 0),
+            "a short page is the end"
+        );
         assert!(!backfill_more(0, 0));
         assert!(backfill_more(BACKFILL_PAGE, BACKFILL_MAX_PAGES - 2));
         assert!(
@@ -2214,11 +2861,7 @@ mod tests {
                 Some("image/png".into()),
             ),
             Part::data(json!({ "k": 1 })),
-            Part::file_bytes(
-                Some("big.bin".into()),
-                None,
-                vec![0u8; oversize],
-            ),
+            Part::file_bytes(Some("big.bin".into()), None, vec![0u8; oversize]),
         ];
         let rendered = render_parts(&parts);
         assert_eq!(rendered.attachments.len(), 1);
@@ -2291,8 +2934,9 @@ mod tests {
         }))
         .expect("the fixture decodes as a message");
         message.embeds = embeds;
-        message.edited_timestamp = edited_micros
-            .map(|micros| twilight_model::util::Timestamp::from_micros(micros).expect("the edit time"));
+        message.edited_timestamp = edited_micros.map(|micros| {
+            twilight_model::util::Timestamp::from_micros(micros).expect("the edit time")
+        });
         message
     }
 

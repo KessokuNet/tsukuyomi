@@ -38,12 +38,11 @@ use std::sync::Arc;
 use chrono::Utc;
 use tracing::Instrument;
 
+use base64::Engine as _;
 use rig_agent::run::RunSpec;
 use rig_core::completion::Document;
-use base64::Engine as _;
 use rig_core::completion::message::{
-    AssistantContent, DocumentSourceKind, Image, ImageMediaType, Message as RigMessage,
-    UserContent,
+    AssistantContent, DocumentSourceKind, Image, ImageMediaType, Message as RigMessage, UserContent,
 };
 use tsukuyomi_core::{
     Compacted, ContextBudget, Driver, Error as CoreError, Fragment, Model, RunConfig, RunStore,
@@ -517,6 +516,33 @@ impl Turns for Agent {
         }
     }
 
+    /// Soft-compact between turns with no model call: run the ephemeral
+    /// soft pass over the projection and report it (see
+    /// [`Turns::compact_soft`]). Same budget, same refusals as `compact`.
+    async fn compact_soft(
+        &self,
+        context: &ContextId,
+    ) -> Result<tsukuyomi_core::SoftCompacted, CompactError> {
+        let budget = self
+            .budget
+            .unwrap_or_else(|| tsukuyomi_core::ContextBudget::new(u64::MAX / 4).with_reserve(0));
+        let driver = Driver::new(&*self.model, &*self.host, &*self.store);
+        match driver.compact_soft(context.as_str(), &budget).await {
+            Ok(soft) => {
+                tracing::info!(
+                    %context,
+                    trimmed = soft.results,
+                    before = soft.before,
+                    after = soft.after,
+                    "conversation soft-compacted on request"
+                );
+                Ok(soft)
+            }
+            Err(CoreError::Unsupported { what }) => Err(CompactError::Busy(what.to_string())),
+            Err(error) => Err(CompactError::Failed(error.to_string())),
+        }
+    }
+
     /// Clear a run left checkpointed and waiting — a turn suspended on its
     /// sender's tools, or one a stopped process left behind — so whoever
     /// speaks next starts from the transcript, not from a turn nobody
@@ -978,7 +1004,7 @@ fn step_limit_answer(max_turns: usize) -> String {
 /// misread as a task; the cost of that mistake is a larger step backstop
 /// behind the same loop breaker, never correctness — which is why the
 /// shape is enough here and a lookup would be ceremony.
-fn is_task_context(context: &str) -> bool {
+pub(crate) fn is_task_context(context: &str) -> bool {
     let tail = context.rsplit('/').next().unwrap_or(context);
     let tail = tail.strip_prefix("task:").unwrap_or(tail);
     tail.parse::<ulid::Ulid>().is_ok()
@@ -1001,12 +1027,8 @@ fn flush_text(content: &mut Vec<UserContent>, lines: &mut Vec<String>) {
 fn image_content(file: &FilePart) -> Option<Image> {
     let media_type = image_media_type(file)?;
     let data = match &file.source {
-        FileSource::Uri(uri) if !uri.trim().is_empty() => {
-            DocumentSourceKind::url(uri.clone())
-        }
-        FileSource::Bytes(bytes)
-            if !bytes.is_empty() && bytes.len() <= MAX_IMAGE_BYTES =>
-        {
+        FileSource::Uri(uri) if !uri.trim().is_empty() => DocumentSourceKind::url(uri.clone()),
+        FileSource::Bytes(bytes) if !bytes.is_empty() && bytes.len() <= MAX_IMAGE_BYTES => {
             DocumentSourceKind::base64(base64::engine::general_purpose::STANDARD.encode(bytes))
         }
         _ => return None,
@@ -1026,15 +1048,18 @@ fn image_content(file: &FilePart) -> Option<Image> {
 /// ([`extension_mime_type`]). A stated non-image type wins over a name.
 fn image_media_type(file: &FilePart) -> Option<Option<ImageMediaType>> {
     let stated = file.mime_type.as_deref().and_then(|mime| {
-        let mime = mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+        let mime = mime
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
         (!mime.is_empty()).then_some(mime)
     });
     let mime = match stated {
         Some(mime) if mime.starts_with("image/") => mime,
         Some(_) => return None,
-        None => {
-            extension_mime_type(file.name.as_deref().unwrap_or_default())?.to_string()
-        }
+        None => extension_mime_type(file.name.as_deref().unwrap_or_default())?.to_string(),
     };
     Some(media_type_of(&mime))
 }
@@ -1155,21 +1180,14 @@ pub(crate) fn stored_line(
 /// new. An arrival whose id the stored lines already carry is not shown
 /// twice — it stands once, as stored. The stored tail is the last [`RECENT`]
 /// lines; the batch follows whole.
-fn assemble(
-    stored: Vec<Line>,
-    arrivals: &[Message],
-    at: chrono::DateTime<Utc>,
-) -> Vec<Line> {
+fn assemble(stored: Vec<Line>, arrivals: &[Message], at: chrono::DateTime<Utc>) -> Vec<Line> {
     let mut lines: Vec<Line> = stored
         .into_iter()
         .map(|line| Line { new: false, ..line })
         .collect();
     let stale = lines.len().saturating_sub(RECENT);
     lines.drain(..stale);
-    let known: HashSet<String> = lines
-        .iter()
-        .filter_map(|line| line.id.clone())
-        .collect();
+    let known: HashSet<String> = lines.iter().filter_map(|line| line.id.clone()).collect();
     for arrival in arrivals {
         if arrival
             .message_id
@@ -1435,7 +1453,9 @@ mod tests {
     /// image content in place, the words around them unchanged.
     #[test]
     fn an_image_file_part_reaches_the_turn_as_image_content() {
-        let mut arrival = Message::say("look at these").identified("m1").by("discord:@2");
+        let mut arrival = Message::say("look at these")
+            .identified("m1")
+            .by("discord:@2");
         arrival.parts.push(Part::file_uri(
             "https://example.invalid/x.png",
             Some("x.png".to_string()),
@@ -1538,9 +1558,16 @@ mod tests {
             })
             .collect();
         let told = text.concat();
-        assert!(told.contains("[file: deploy.log (text/plain) https://example.invalid/deploy.log]"));
-        assert!(told.contains(&format!("[file: big.png (image/png) {} bytes]", MAX_IMAGE_BYTES + 1)));
-        assert!(told.contains(&format!("[file: {MAX_IMAGES}.png (image/png) https://example.invalid/{MAX_IMAGES}.png]")));
+        assert!(
+            told.contains("[file: deploy.log (text/plain) https://example.invalid/deploy.log]")
+        );
+        assert!(told.contains(&format!(
+            "[file: big.png (image/png) {} bytes]",
+            MAX_IMAGE_BYTES + 1
+        )));
+        assert!(told.contains(&format!(
+            "[file: {MAX_IMAGES}.png (image/png) https://example.invalid/{MAX_IMAGES}.png]"
+        )));
         let last = text.last().expect("the degraded image closes the text");
         assert!(last.ends_with(']'));
     }
@@ -1586,7 +1613,9 @@ mod tests {
     #[test]
     fn a_task_context_is_one_ending_in_the_ulid_tasks_mint() {
         assert!(is_task_context("task:01ARZ3NDEKTSV4RRFFQ69G5FAV"));
-        assert!(is_task_context("discord:111/222/01ARZ3NDEKTSV4RRFFQ69G5FAV"));
+        assert!(is_task_context(
+            "discord:111/222/01ARZ3NDEKTSV4RRFFQ69G5FAV"
+        ));
         assert!(is_task_context(
             "discord:111/222/01ARZ3NDEKTSV4RRFFQ69G5FAV/01BX5ZZKBKACTAV9WEVGEMMVRZ"
         ));

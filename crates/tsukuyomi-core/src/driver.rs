@@ -147,6 +147,22 @@ pub struct Compacted {
     pub usage: Usage,
 }
 
+/// What a manual soft compaction ([`Driver::compact_soft`]) did: one
+/// ephemeral [`compact::soft`] pass over the projection, reported. Nothing
+/// was recorded — soft stays a derived projection, so the next turn derives
+/// the same trimming from the same transcript while the conversation is over
+/// its budget, and reads the payloads whole again once it fits.
+#[derive(Debug, Clone, Copy)]
+pub struct SoftCompacted {
+    /// How many tool results the pass replaced with a marker.
+    pub results: usize,
+    /// The estimate of the projected context before, in tokens.
+    pub before: u64,
+    /// The estimate after, in tokens: the same as `before` when the
+    /// conversation already fitted and nothing was trimmed.
+    pub after: u64,
+}
+
 /// One fragment of a turn: which model call of this drive produced it, and what it was.
 ///
 /// `call` counts from 1 in the drive that emitted it, so a consumer can tell the text a model
@@ -312,6 +328,35 @@ impl<'a> Driver<'a> {
         }
     }
 
+    /// Soft-compact `conversation` now: run the ephemeral soft pass
+    /// ([`compact::soft`]) over its projection and report what it did —
+    /// oldest tool results replaced with markers until the projected
+    /// context fits `budget`, newest `keep_recent` kept, failures never
+    /// trimmed. No model call, no summary, and nothing recorded: the
+    /// transcript is not written here at all (it is only read), so this is
+    /// the pass a turn applies before it starts, asked for on demand and
+    /// answered with its [`Trimmed`] numbers. A conversation with a run in
+    /// flight is refused exactly as in [`Driver::compact`].
+    pub async fn compact_soft(
+        &self,
+        conversation: &str,
+        budget: &compact::ContextBudget,
+    ) -> Result<SoftCompacted> {
+        let stored = self.store.load(conversation).await?;
+        if stored.run.is_some() {
+            return Err(Error::Unsupported {
+                what: "compacting a conversation while its turn is in flight",
+            });
+        }
+        let mut projected = compact::projected(&stored.messages, stored.summary.as_ref());
+        let trimmed = compact::soft(&mut projected, budget);
+        Ok(SoftCompacted {
+            results: trimmed.results,
+            before: trimmed.before,
+            after: trimmed.after,
+        })
+    }
+
     /// The summary the next span of `messages` needs, and what asking cost:
     /// `Ok(None)` when there is nothing to summarize, `Err` when the model
     /// was asked and failed — the distinction a caller reports differently.
@@ -335,8 +380,7 @@ impl<'a> Driver<'a> {
             before,
             after: 0,
         };
-        summary.after =
-            compact::estimate(&compact::projected(messages, Some(&summary)));
+        summary.after = compact::estimate(&compact::projected(messages, Some(&summary)));
         Ok(Some((summary, usage)))
     }
 
@@ -380,8 +424,8 @@ impl<'a> Driver<'a> {
             lines.remove(0);
             dropped += 1;
         }
-        let request = CompletionRequest::new(asked(&lines, dropped))
-            .preamble(compact::SUMMARY_SYSTEM);
+        let request =
+            CompletionRequest::new(asked(&lines, dropped)).preamble(compact::SUMMARY_SYSTEM);
         let reply = self.model.complete(request).await?;
         let text: String = reply
             .content
@@ -485,7 +529,10 @@ impl<'a> Driver<'a> {
                 );
                 let (recorded, failed) = if needs_summary {
                     let budget = budget.expect("checked by needs_summary");
-                    match self.summarize_new(&history, summary.as_ref(), &budget).await {
+                    match self
+                        .summarize_new(&history, summary.as_ref(), &budget)
+                        .await
+                    {
                         Ok(Some((new, _usage))) => {
                             match self.store.record_summary(conversation, &new).await {
                                 Ok(()) => {
@@ -709,10 +756,7 @@ impl<'a> Driver<'a> {
                         self.store
                             .save(conversation, TurnState::in_flight(&checkpoint, &history))
                             .await?;
-                        if stop == Stop::AfterFirstToolCall
-                            && tool_batches == 1
-                            && position == 0
-                        {
+                        if stop == Stop::AfterFirstToolCall && tool_batches == 1 && position == 0 {
                             return Ok(Outcome {
                                 resumed,
                                 status: Status::Suspended,
@@ -733,8 +777,7 @@ impl<'a> Driver<'a> {
                     self.store
                         .save(conversation, TurnState::in_flight(&checkpoint, &history))
                         .await?;
-                    if tool_batches == 1
-                        && answers.iter().any(|(id, _)| !answered_ids.contains(id))
+                    if tool_batches == 1 && answers.iter().any(|(id, _)| !answered_ids.contains(id))
                     {
                         let waiting: Vec<&str> = answers
                             .iter()
@@ -765,8 +808,7 @@ impl<'a> Driver<'a> {
                 Step::Done(response) => {
                     if answers.iter().any(|(id, _)| !answered_ids.contains(id)) {
                         return Err(Error::Tool(
-                            "tool results arrived for calls this run did not ask about"
-                                .to_string(),
+                            "tool results arrived for calls this run did not ask about".to_string(),
                         ));
                     }
                     // The end of a turn, in one save: the run in flight is cleared and the
@@ -904,6 +946,9 @@ mod leakage_tests {
         let mention = "the tag </rfl:parameter> appears in logs\nnext line";
         assert_eq!(strip_leaked_tool_markup(mention), mention);
         // Nothing leaked: the text is returned byte-for-byte.
-        assert_eq!(strip_leaked_tool_markup("plain answer\n\n"), "plain answer\n\n");
+        assert_eq!(
+            strip_leaked_tool_markup("plain answer\n\n"),
+            "plain answer\n\n"
+        );
     }
 }

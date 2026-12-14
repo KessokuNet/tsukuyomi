@@ -70,10 +70,7 @@ const MEMORY_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 /// installed in [`run`]. [`reload_config`] swaps the filter through it;
 /// `None` until then (offline/tests never install the subscriber).
 static TRACING_FILTER: std::sync::OnceLock<
-    tracing_subscriber::reload::Handle<
-        tracing_subscriber::EnvFilter,
-        tracing_subscriber::Registry,
-    >,
+    tracing_subscriber::reload::Handle<tracing_subscriber::EnvFilter, tracing_subscriber::Registry>,
 > = std::sync::OnceLock::new();
 
 /// Run the bot until it is interrupted, or until every platform has ended.
@@ -481,6 +478,15 @@ async fn run_bot(
         config.dreaming()?,
     )
     .map(|dreaming| tokio::spawn(crate::dreaming::sweep(dreaming, stopping.clone())));
+    // The silent compaction sweep: summary-compacts stale conversations between
+    // turns on its own clock (see `crate::compaction`). Spawned unconditionally
+    // — the candidate listing is the store's cheap floor query, and a pass that
+    // finds nothing costs that listing and no model call.
+    let compacting = tokio::spawn(crate::compaction::sweep(
+        Arc::clone(&hub),
+        runs.clone(),
+        stopping.clone(),
+    ));
     let mut running = JoinSet::new();
     for platform in platforms {
         let inbox: Arc<dyn Inbox> = Arc::clone(&hub) as Arc<dyn Inbox>;
@@ -544,6 +550,9 @@ async fn run_bot(
     if let Some(dreaming) = dreaming {
         let _ = dreaming.await;
     }
+    // The compaction sweep settles before the hub shuts: a pass in flight is
+    // compaction through it, and the hub must outlive it.
+    let _ = compacting.await;
     while let Some(ended) = running.join_next().await {
         report(ended);
     }
@@ -980,7 +989,10 @@ fn reload_config(current: &Config) {
         .and_then(|_| Config::load().map_err(|error| eyre!("{error:#}")));
     match reload_outcome(current, fresh) {
         Reload::Rejected(why) => {
-            tracing::warn!(why, "configuration reload refused; keeping the running configuration");
+            tracing::warn!(
+                why,
+                "configuration reload refused; keeping the running configuration"
+            );
         }
         Reload::Applied(restart) => {
             if let Some(handle) = TRACING_FILTER.get() {
@@ -1030,9 +1042,8 @@ mod tests {
     #[test]
     fn a_broken_reload_keeps_the_running_config() {
         let running = Config::default();
-        let broken: Result<Config> =
-            toml::from_str("[store\nurl = \"ws://127.0.0.1:8000\"\n")
-                .map_err(|error| eyre!("{error}"));
+        let broken: Result<Config> = toml::from_str("[store\nurl = \"ws://127.0.0.1:8000\"\n")
+            .map_err(|error| eyre!("{error}"));
         match reload_outcome(&running, broken) {
             Reload::Rejected(why) => assert!(!why.is_empty()),
             Reload::Applied(groups) => panic!("a broken file was applied: {groups:?}"),

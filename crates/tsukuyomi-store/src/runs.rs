@@ -24,7 +24,7 @@
 //! quietly overwriting each other once there are two.
 
 use rig_core::completion::Message;
-use surrealdb::types::RecordId;
+use surrealdb::types::{RecordId, SurrealValue};
 use surrealdb::{Connection, Surreal};
 use tsukuyomi_core::compact::Summary;
 use tsukuyomi_core::{Checkpoint, Error, Result, RunStore, Stored, TurnState};
@@ -32,6 +32,21 @@ use tsukuyomi_core::{Checkpoint, Error, Result, RunStore, Stored, TurnState};
 use crate::model::{Entry, Summary as SummaryRow};
 use crate::transaction::transaction;
 use crate::transcript::{entry_of, message_of};
+
+/// How many conversations one [`TypedRunStore::compaction_candidates`] scan
+/// may look at: the floor-passing, stalest first. Bounds the per-tick work
+/// independently of how many conversations the store holds; the exact
+/// unsummarized filter then takes at most the caller's limit from these.
+const CANDIDATE_SCAN: usize = 64;
+
+/// One scanned conversation row: its key, its record, and the entry count
+/// the write path maintains — no transcript is read for candidates.
+#[derive(Debug, surrealdb::types::SurrealValue)]
+struct CandidateRow {
+    key: String,
+    id: RecordId,
+    entry_count: i64,
+}
 
 /// A [`RunStore`] over `conversation`, `run` and `entry`.
 #[derive(Debug, Clone)]
@@ -86,6 +101,62 @@ impl<C: Connection> TypedRunStore<C> {
             .and_then(|mut response| response.take::<Option<RecordId>>(0))
             .map_err(|error| store("finding the conversation", error))
     }
+
+    /// The keys of conversations a background compaction sweep should try:
+    /// at most `limit` whose unsummarized tail — `entry_count` past the
+    /// latest summary's `through_seq` — is at least `min_unsummarized`
+    /// entries, stalest first (`last_entry_at` ascending, so a backlog
+    /// drains instead of the newest conversations starving the rest).
+    ///
+    /// The bound is the point: enumerating and loading every transcript
+    /// every tick would re-read whole conversations to usually fold
+    /// nothing. So the scan is two cheap steps — SQL keeps only
+    /// conversations whose `entry_count` clears the floor (a necessary
+    /// condition for the unsummarized count to clear it) and takes at most
+    /// [`CANDIDATE_SCAN`] of them, then each scanned row's latest summary
+    /// is one indexed lookup and the exact arithmetic happens here. What
+    /// the floor cannot see — few entries, each enormous — is still
+    /// compacted in turn (the estimate lives inside compaction, not this
+    /// listing); this only decides where a silent sweep looks first.
+    pub async fn compaction_candidates(
+        &self,
+        min_unsummarized: i64,
+        limit: usize,
+    ) -> Result<Vec<String>> {
+        let mut response = self
+            .db
+            .query(
+                "SELECT key, id, entry_count FROM conversation \
+                 WHERE entry_count >= $floor ORDER BY last_entry_at ASC LIMIT $scan",
+            )
+            .bind(("floor", min_unsummarized))
+            .bind(("scan", CANDIDATE_SCAN as i64))
+            .await
+            .map_err(|error| store("listing compaction candidates", error))?;
+        let rows: Vec<CandidateRow> = response
+            .take(0)
+            .map_err(|error| store("reading compaction candidates", error))?;
+        let mut keys = Vec::new();
+        for row in rows {
+            if keys.len() >= limit {
+                break;
+            }
+            let through: Option<i64> = self
+                .db
+                .query(
+                    "SELECT VALUE through_seq FROM summary WHERE conversation = $c \
+                     ORDER BY through_seq DESC LIMIT 1",
+                )
+                .bind(("c", row.id.clone()))
+                .await
+                .and_then(|mut response| response.take::<Option<i64>>(0))
+                .map_err(|error| store("reading the latest summary", error))?;
+            if row.entry_count - through.unwrap_or(0) >= min_unsummarized {
+                keys.push(row.key);
+            }
+        }
+        Ok(keys)
+    }
 }
 
 #[async_trait::async_trait]
@@ -102,7 +173,7 @@ impl<C: Connection> RunStore for TypedRunStore<C> {
                 tx.run("SELECT * FROM entry WHERE conversation = $c ORDER BY seq"),
                 tx.run(
                     "SELECT * FROM summary WHERE conversation = $c ORDER BY through_seq DESC LIMIT 1",
-                ),
+                )
             ))
         })
         .await?;
@@ -163,7 +234,10 @@ impl<C: Connection> RunStore for TypedRunStore<C> {
             .map(|(seq, message)| entry_of(message, seq as i64, conversation.clone(), run.clone()))
             .collect::<Result<Vec<Entry>>>()?;
         let finished = state.run.is_none();
-        let checkpoint = state.run.map(|checkpoint| checkpoint.to_json()).transpose()?;
+        let checkpoint = state
+            .run
+            .map(|checkpoint| checkpoint.to_json())
+            .transpose()?;
 
         transaction(&self.db, |tx| {
             tx.bind("c", conversation)
@@ -175,8 +249,14 @@ impl<C: Connection> RunStore for TypedRunStore<C> {
                 "conversation `{key}` changed while it was being saved, so this save would \
                  rewrite what another wrote; refused"
             );
-            tx.ensure("(SELECT VALUE entry_count FROM ONLY $c) = $stored", &changed)
-                .ensure("(SELECT VALUE id FROM run WHERE open = $c LIMIT 1)[0] = $open", &changed);
+            tx.ensure(
+                "(SELECT VALUE entry_count FROM ONLY $c) = $stored",
+                &changed,
+            )
+            .ensure(
+                "(SELECT VALUE id FROM run WHERE open = $c LIMIT 1)[0] = $open",
+                &changed,
+            );
 
             // Then append.
             match (checkpoint, open.is_some()) {
@@ -321,7 +401,12 @@ fn summary_of(row: SummaryRow) -> Summary {
 }
 
 /// Refuse a save that would rewrite the transcript rather than append to it.
-fn check_prefix(key: &str, stored: usize, last: Option<&Entry>, messages: &[Message]) -> Result<()> {
+fn check_prefix(
+    key: &str,
+    stored: usize,
+    last: Option<&Entry>,
+    messages: &[Message],
+) -> Result<()> {
     if messages.len() < stored {
         return Err(Error::Store(format!(
             "conversation `{key}` has {stored} entries and the save holds {}: the transcript \
@@ -331,9 +416,10 @@ fn check_prefix(key: &str, stored: usize, last: Option<&Entry>, messages: &[Mess
     }
     if let Some(last) = last {
         let at = usize::try_from(last.seq).unwrap_or(usize::MAX);
-        let same = at + 1 == stored && messages.get(at).is_some_and(|message| {
-            message_of(last).is_ok_and(|kept| &kept == message)
-        });
+        let same = at + 1 == stored
+            && messages
+                .get(at)
+                .is_some_and(|message| message_of(last).is_ok_and(|kept| &kept == message));
         if !same {
             return Err(Error::Store(format!(
                 "conversation `{key}`: the save's message {at} is not the stored entry {at}, so \
