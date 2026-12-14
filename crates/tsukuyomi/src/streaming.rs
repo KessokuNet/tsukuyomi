@@ -224,26 +224,26 @@ impl Framer {
 ///   ignored (it is internal, and a follower's artifact, not chat) and
 ///   tool-argument text is never carried, and neither are tool names:
 ///   a tool call contributes nothing to a chat message;
-/// * the first answer chunk of the next step (`append: false`, which the
-///   [`Framer`] emits exactly when a new model call's text begins) proves
-///   the step just ended — in tool calls, or it would have been the
-///   turn's last — and flushes it as one message: the step's own text
-///   only. Tool calls are never posted to chat: a step that said nothing
-///   posts nothing, however many tools it called;
+/// * a step's text flushes as one message at the earliest proof its
+///   writing is done: the step's first tool-call chunk (the model has
+///   turned from writing words to writing a call — text, reasoning and
+///   calls stream interleaved in content order, and reasoning never
+///   posts), or the first answer chunk of the next step (`append:
+///   false`) for text written after its tools within the same call.
+///   Flushing at the tool chunk is what puts the text in chat *before*
+///   the tool runs, interleaved with the turn as it happens instead of
+///   arriving bunched against the answer at the turn's end. Tool calls
+///   are never posted to chat: a step that said nothing posts nothing,
+///   however many tools it called;
 /// * [`Progress::finish`], at the end of the fragment stream, flushes
 ///   only a step that ended in tool calls — a turn that then failed or
 ///   stopped waiting on its caller. Text with no tool calls pending at
 ///   the end is the finishing step: it is the answer, which the surface
 ///   posts itself exactly once, so it is dropped here, never duplicated.
 ///
-/// The flush therefore lands when the next step begins, not while its
-/// predecessor's tools run: the event stream carries no tool-batch-end
-/// signal to flush on sooner, and inventing one (a timer, a step event
-/// the driver does not emit) would be a second interpretation of the
-/// fragments. One consequence is accepted: a step that writes its tools
-/// before its text posts that text as its own message when the next step
-/// begins, rather than delaying it to guess which parts a reply will
-/// still write.
+/// A step that writes its tools before its text posts that text at the
+/// next step's first chunk (or at [`Progress::finish`]), rather than
+/// delaying it to guess which parts a reply will still write.
 #[derive(Debug, Default)]
 pub struct Progress {
     /// The current step's accumulated answer text.
@@ -289,7 +289,13 @@ impl Progress {
                 if !name.is_empty() && !self.tools.iter().any(|seen| seen == name) {
                     self.tools.push(name.clone());
                 }
-                None
+                // The model has turned from writing words to writing
+                // toward a call: say the words it already wrote, whole,
+                // before the tool runs — interleaved with the turn
+                // instead of bunched against its answer. Only the text
+                // goes; `tools` stays, so `finish` can still tell a
+                // tool-ended step from the finishing answer.
+                self.take_text()
             }
             // Reasoning is a follower's artifact, not chat; arguments are
             // the model's writing toward a call, not progress; and the
@@ -308,6 +314,13 @@ impl Progress {
             return None;
         }
         self.take()
+    }
+
+    /// The pending step's text as one message, cleared; the step's tool
+    /// record is left standing for [`Progress::finish`] to read.
+    fn take_text(&mut self) -> Option<String> {
+        let text = std::mem::take(&mut self.text).trim().to_string();
+        (!text.is_empty()).then_some(text)
     }
 
     /// The pending step as one message, cleared: its own text, when it
@@ -382,5 +395,75 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    /// One fragment through the framer and the progress coalescer: the
+    /// chat message it completes, if any.
+    fn say(
+        framer: &mut Framer,
+        progress: &mut Progress,
+        fragment: Fragment,
+    ) -> Option<String> {
+        framer
+            .frame(fragment)
+            .and_then(|event| progress.event(&event))
+    }
+
+    /// Regression (prod, 2026-12-14): a step's pre-tool text reached chat
+    /// only when the *next* step began — after its tool had run — so it
+    /// landed bunched against the final answer instead of interleaved
+    /// with the turn. The first tool chunk is the proof the step's
+    /// writing is done: the text is said then, before the tool runs.
+    #[test]
+    fn step_text_is_said_at_its_tool_chunk_before_the_tool_runs() {
+        let mut framer = Framer::new();
+        let mut progress = Progress::new();
+        assert_eq!(say(&mut framer, &mut progress, frag(1, Delta::Text("looking ".into()))), None);
+        // Reasoning streams past chat without ever being said there.
+        assert_eq!(
+            say(&mut framer, &mut progress, frag(1, Delta::Reasoning("checking first".into()))),
+            None
+        );
+        assert_eq!(say(&mut framer, &mut progress, frag(1, Delta::Text("up".into()))), None);
+        assert_eq!(
+            say(&mut framer, &mut progress, frag(1, Delta::ToolCall { part: 0, name: "lookup".into() })),
+            None
+        );
+        assert_eq!(
+            say(&mut framer, &mut progress, frag(1, Delta::Arguments { part: 0, json: "{".into() })),
+            Some("looking up".to_string()),
+            "the step's words are said as soon as it turns to its call"
+        );
+        assert_eq!(
+            say(&mut framer, &mut progress, frag(1, Delta::ToolCalled { part: 0, id: "c1".into(), name: "lookup".into(), arguments: "{}".into() })),
+            None,
+            "said once, not again at the call's close"
+        );
+        // The finishing step is the answer, said by the surface — the
+        // coalescer drops it rather than saying it twice.
+        assert_eq!(say(&mut framer, &mut progress, frag(2, Delta::Text("the answer".into()))), None);
+        assert_eq!(progress.finish(), None);
+    }
+
+    #[test]
+    fn text_written_after_tools_is_said_at_the_next_step() {
+        let mut framer = Framer::new();
+        let mut progress = Progress::new();
+        assert_eq!(
+            say(&mut framer, &mut progress, frag(1, Delta::ToolCall { part: 0, name: "lookup".into() })),
+            None
+        );
+        assert_eq!(
+            say(&mut framer, &mut progress, frag(1, Delta::Arguments { part: 0, json: "{}".into() })),
+            None,
+            "a step that said nothing yet says nothing at its tool chunk"
+        );
+        assert_eq!(say(&mut framer, &mut progress, frag(1, Delta::Text("middle ".into()))), None);
+        assert_eq!(say(&mut framer, &mut progress, frag(1, Delta::Text("words".into()))), None);
+        assert_eq!(
+            say(&mut framer, &mut progress, frag(2, Delta::Text("final".into()))),
+            Some("middle words".to_string())
+        );
+        assert_eq!(progress.finish(), None);
     }
 }
