@@ -689,6 +689,48 @@ impl Config {
         }
     }
 
+    /// The sections of `fresh` that differ from this config in ways a running
+    /// bot cannot adopt, by their file names (`store`, `agent`, …).
+    ///
+    /// The classification a reload signal (`bot::reload_config`) acts on, and
+    /// the honest line is short: everything in the file is captured at
+    /// startup — the store's identity, the platforms and their credentials
+    /// and listen addresses, the prompt's name/folder/admins, the model
+    /// profiles, the embedder, the judge, the dreaming policy — because the
+    /// bot is assembled from it once (`bot::run_bot`) and its pieces hold
+    /// what they were built with. What a reload applies live is not in the
+    /// file at all: the `RUST_LOG` tracing filter (see `bot.rs`). A changed
+    /// section here is therefore reported as *restart required*, never
+    /// half-applied. Compared section by section as written (the file's own
+    /// fields, before environment overrides): an override in the environment
+    /// can make a file change moot, and reporting it is the safe direction.
+    pub fn restart_required(&self, fresh: &Config) -> Vec<&'static str> {
+        // Every section type derives `Debug` (Config itself does), and a
+        // section is a plain value: its Debug text is its equality here.
+        let changed = |a: &dyn std::fmt::Debug, b: &dyn std::fmt::Debug| {
+            format!("{a:?}") == format!("{b:?}")
+        };
+        let mut groups = Vec::new();
+        let mut group = |name: &'static str, same: bool| {
+            if !same {
+                groups.push(name);
+            }
+        };
+        group("store", changed(&self.store, &fresh.store));
+        group("bus", changed(&self.bus, &fresh.bus));
+        group("agent", changed(&self.agent, &fresh.agent));
+        group("provider", changed(&self.provider, &fresh.provider));
+        group("profiles", changed(&self.profiles, &fresh.profiles));
+        group("a2a", changed(&self.a2a, &fresh.a2a));
+        group("discord", changed(&self.discord, &fresh.discord));
+        group("tools", changed(&self.tools, &fresh.tools));
+        group("embedding", changed(&self.embedding, &fresh.embedding));
+        group("judge", changed(&self.judge, &fresh.judge));
+        group("memory", changed(&self.memory, &fresh.memory));
+        group("dreaming", changed(&self.dreaming, &fresh.dreaming));
+        groups
+    }
+
     /// Read one file, whatever its name.
     pub fn from_file(path: &Path) -> Result<Self> {
         let text =

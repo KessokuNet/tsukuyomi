@@ -66,6 +66,16 @@ use crate::wire::Wire;
 /// The longest one memory tool waits on the database: a slow query must not hold a turn.
 const MEMORY_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// The live tracing filter's reload handle, set when the subscriber is
+/// installed in [`run`]. [`reload_config`] swaps the filter through it;
+/// `None` until then (offline/tests never install the subscriber).
+static TRACING_FILTER: std::sync::OnceLock<
+    tracing_subscriber::reload::Handle<
+        tracing_subscriber::EnvFilter,
+        tracing_subscriber::Registry,
+    >,
+> = std::sync::OnceLock::new();
+
 /// Run the bot until it is interrupted, or until every platform has ended.
 ///
 /// A platform that ends — the terminal when stdin closes, one that failed — leaves the others
@@ -99,13 +109,20 @@ pub async fn run(config: &Config) -> Result<()> {
     // `tracing::subscriber::with_default` (see `crate::tracing`).
     {
         use tracing_subscriber::prelude::*;
+        // The filter sits behind a reload handle: it is the one setting a
+        // reload signal applies live (see `reload_config`), because the
+        // subscriber is already composed around it and `RUST_LOG` is read
+        // again at reload time. Everything from the config file keeps the
+        // startup values the bot was assembled with.
+        let (filter, handle) = tracing_subscriber::reload::Layer::new(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        );
+        let _ = TRACING_FILTER.set(handle);
         let fmt_layer = tracing_subscriber::fmt::layer()
             .with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE)
             .with_writer(std::io::stderr)
-            .with_filter(
-                tracing_subscriber::EnvFilter::try_from_default_env()
-                    .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-            );
+            .with_filter(filter);
         let _ = tracing_subscriber::registry()
             .with(fmt_layer)
             .with(crate::tracing::TraceLayer::new(
@@ -462,11 +479,30 @@ async fn run_bot(
         });
     }
 
+    // Reload signals, beside Ctrl-C: SIGWINCH is what a container reload
+    // sends (`podman kill --signal=WINCH` from a Quadlet unit's
+    // `ExecReload`, forwarded by tini to this process), SIGHUP is the
+    // bare-metal/systemd equivalent. Neither stops anything; each asks
+    // for the configuration to be re-read (`reload_config`).
+    // Tokio spells SIGWINCH `window_change`.
+    let mut reload_winch =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change()).ok();
+    let mut reload_hup =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
+
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
                 tracing::info!("interrupted: stopping every platform");
                 break;
+            }
+            _ = wait_signal(&mut reload_winch) => {
+                tracing::info!("WINCH: reloading the configuration");
+                reload_config(config);
+            }
+            _ = wait_signal(&mut reload_hup) => {
+                tracing::info!("HUP: reloading the configuration");
+                reload_config(config);
             }
             ended = running.join_next() => match ended {
                 None => break,
@@ -814,6 +850,78 @@ impl crate::platforms::webhook::WakeSink for tsukuyomi_store::Schedule {
     }
 }
 
+/// Wait for one delivery of `signal`; pending forever when the handler
+/// could not be installed, so the `select!` arm simply never fires.
+async fn wait_signal(signal: &mut Option<tokio::signal::unix::Signal>) {
+    match signal {
+        Some(signal) => {
+            signal.recv().await;
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
+/// What a reload attempt came to, against the running configuration.
+enum Reload {
+    /// The file re-read and parsed; these sections differ in ways that
+    /// need a restart (possibly none — then only the tracing filter,
+    /// applied by the caller, was refreshed).
+    Applied(Vec<&'static str>),
+    /// The re-read failed; the running configuration stands untouched.
+    Rejected(String),
+}
+
+/// Classify a reload attempt: a load error is rejected whole (never a
+/// partial apply), a good load is compared section by section against
+/// the running config ([`Config::restart_required`]).
+fn reload_outcome(current: &Config, fresh: Result<Config>) -> Reload {
+    match fresh {
+        Err(error) => Reload::Rejected(format!("{error:#}")),
+        Ok(fresh) => Reload::Applied(current.restart_required(&fresh)),
+    }
+}
+
+/// Re-read `.env` and the configuration file, as startup does, and act on
+/// what changed (SIGWINCH/SIGHUP; see the loop in `run_bot`).
+///
+/// On any failure to load, the running configuration is kept exactly as
+/// it is — a typo in the file must not wedge a running bot. On success,
+/// the one live-applied setting is the tracing filter, re-read from
+/// `RUST_LOG` (a variable already in the process environment, or since
+/// added to `.env` beside the checkout, which `env::load` picks up for
+/// names not already set). Every section of the file itself is captured
+/// at startup (prompt, platforms, store identity, embedder, dreaming,
+/// …), so a changed section is logged as *restart required* and left
+/// for the next start — never half-applied to a bot assembled from the
+/// old values.
+fn reload_config(current: &Config) {
+    let fresh = crate::env::load()
+        .map_err(|error| eyre!("the .env beside the checkout cannot be read: {error}"))
+        .and_then(|_| Config::load().map_err(|error| eyre!("{error:#}")));
+    match reload_outcome(current, fresh) {
+        Reload::Rejected(why) => {
+            tracing::warn!(why, "configuration reload refused; keeping the running configuration");
+        }
+        Reload::Applied(restart) => {
+            if let Some(handle) = TRACING_FILTER.get() {
+                let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+                    .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+                if handle.modify(|live| *live = filter).is_ok() {
+                    tracing::info!("tracing filter reloaded from RUST_LOG");
+                }
+            }
+            if restart.is_empty() {
+                tracing::info!("configuration reloaded; no file section changed");
+            } else {
+                tracing::warn!(
+                    changed = restart.join(", "),
+                    "configuration changed in restart-required sections; restart the bot to apply"
+                );
+            }
+        }
+    }
+}
+
 /// No tools of a server's: what runs under the channel actions when there is no tool server.
 struct NoTools;
 
@@ -827,5 +935,40 @@ impl ToolHost for NoTools {
         Err(Error::Tool(format!(
             "no tool server is connected, so there is no `{name}`"
         )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The reload seam: a file that does not parse is rejected whole and
+    /// the running config stands; a file that parses is compared section
+    /// by section, and only the changed sections are restart-required.
+    /// A partial apply here would run half the bot on one configuration
+    /// and half on another.
+    #[test]
+    fn a_broken_reload_keeps_the_running_config() {
+        let running = Config::default();
+        let broken: Result<Config> =
+            toml::from_str("[store\nurl = \"ws://127.0.0.1:8000\"\n")
+                .map_err(|error| eyre!("{error}"));
+        match reload_outcome(&running, broken) {
+            Reload::Rejected(why) => assert!(!why.is_empty()),
+            Reload::Applied(groups) => panic!("a broken file was applied: {groups:?}"),
+        }
+
+        let unchanged: Config = toml::from_str("").expect("the empty file parses");
+        match reload_outcome(&running, Ok(unchanged)) {
+            Reload::Applied(groups) => assert!(groups.is_empty(), "{groups:?}"),
+            Reload::Rejected(why) => panic!("an unchanged file was rejected: {why}"),
+        }
+
+        let moved: Config = toml::from_str("[store]\nurl = \"ws://127.0.0.1:9000\"\n")
+            .expect("the moved file parses");
+        match reload_outcome(&running, Ok(moved)) {
+            Reload::Applied(groups) => assert_eq!(groups, ["store"]),
+            Reload::Rejected(why) => panic!("a good file was rejected: {why}"),
+        }
     }
 }

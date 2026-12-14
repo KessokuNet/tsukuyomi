@@ -685,6 +685,20 @@ scheduler settings still need a runtime configuration contract. Nothing in the p
 starts that bot: `migrate` applies schema, the hidden offline commands prove a run boundary,
 and `run` says it is not wired.
 
+Reloading: `SIGWINCH` and `SIGHUP` re-read `.env` and `tsukuyomi.toml` (`bot::reload_config`).
+A file that does not parse is refused whole — the running configuration stands untouched,
+never half-applied. A file that parses applies one thing live, the `RUST_LOG` tracing filter
+(re-read through the reload handle the subscriber was installed with), and reports every
+changed section as restart-required (`Config::restart_required`: the store's identity, the
+platforms and their credentials and listen addresses, the prompt's name/folder/admins, the
+model profiles, embedding, judge, memory, dreaming) — the bot was assembled from the old
+values once at startup and its pieces hold them, so those take effect at the next start.
+Deployment wiring: a Quadlet unit's `[Service]` section takes
+`ExecReload=/usr/bin/podman kill --signal=WINCH systemd-tsukuyomi` (the generated container
+is named `systemd-<unit>` unless `ContainerName=` says otherwise; tini is PID 1 and forwards
+the signal to the bot), and bare metal takes `ExecReload=/bin/kill -WINCH $MAINPID`
+(`-HUP` likewise).
+
 ## What deliberately waits
 
 The earlier draft's next implementation order is retained: cut the loop onto the typed
