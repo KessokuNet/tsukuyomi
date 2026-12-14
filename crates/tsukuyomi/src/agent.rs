@@ -71,8 +71,9 @@ const UNREAD: usize = 50;
 /// cannot put unbounded image content in one request.
 pub(crate) const MAX_IMAGES: usize = 4;
 /// The largest inline image turned into image content, in bytes: past this
-/// the part degrades to its `[file: …]` line. A URI image is not measured —
-/// its bytes are never fetched, and the provider reads them at its own limit.
+/// the part degrades to its `[file: …]` line. A URI image carries no bytes
+/// here to measure; fetching it — Discord does, at ingestion, within this
+/// same bound — is the surface's, never this conversion's.
 pub(crate) const MAX_IMAGE_BYTES: usize = crate::channels::MAX_INLINE_FILE_BYTES;
 
 /// What a woken overheard turn holds while it works: dropping it ends the
@@ -989,10 +990,11 @@ fn flush_text(content: &mut Vec<UserContent>, lines: &mut Vec<String>) {
 }
 
 /// A file part as image content, when it is an image this message may carry:
-/// a URI rides as a URL source (never fetched — a Discord CDN URL is valid
-/// at turn time), inline bytes as a base64 source within
-/// [`MAX_IMAGE_BYTES`]. Anything else — a non-image, an empty source, bytes
-/// past the cap — is `None`, and the caller tells it as its `[file: …]` line.
+/// inline bytes as a base64 source within [`MAX_IMAGE_BYTES`] — the shape a
+/// Discord image attachment arrives in, fetched at ingestion while its
+/// signed URL was fresh — or a URI as a URL source for the provider to read.
+/// Anything else — a non-image, an empty source, bytes past the cap — is
+/// `None`, and the caller tells it as its `[file: …]` line.
 fn image_content(file: &FilePart) -> Option<Image> {
     let media_type = image_media_type(file)?;
     let data = match &file.source {

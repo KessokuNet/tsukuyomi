@@ -38,6 +38,16 @@
 //! bot's guilds is not done. A burst of backfilled addressed messages shows the bot typing
 //! while it answers them, exactly as live ones do.
 //!
+//! # Attachments
+//!
+//! An image attachment is fetched here, while Discord's signed CDN URL is still fresh, and rides
+//! the arrival as inline bytes ([`Part::file_bytes`]) within the one inline bound — bounded per
+//! fetch, concurrent across one message's attachments (see [`heard`]). A fetch that fails, times
+//! out, answers empty, or passes the bound degrades to the URL part it always was, with a warning
+//! naming the attachment; the provider is never handed an expiring Discord URL for an image the
+//! bot could fetch, and a later turn replays the bytes from the transcript instead. Non-image
+//! attachments are never fetched: they ride as their URL part, told to the turn by name.
+//!
 //! # What an answer looks like
 //!
 //! A plain message in the channel the turn was woken in, split at Discord's 2000-character
@@ -111,7 +121,8 @@ use twilight_model::id::marker::{
 use super::{Error, FormSource, Platform, Seen, Stop, incoming, incoming_text, stopped};
 use crate::agent::{WakeGuard, WakeHook};
 use crate::channels::{
-    ContextId, FileSource, Part, PartContent, extension_mime_type, part_text, says_nothing,
+    ContextId, FileSource, MAX_INLINE_FILE_BYTES, Part, PartContent, extension_mime_type,
+    part_text, says_nothing,
 };
 use crate::wire::Wire;
 
@@ -135,6 +146,11 @@ const BACKFILL_PAGE: usize = 100;
 /// than paging a long outage without bound.
 const BACKFILL_MAX_PAGES: usize = 10;
 
+/// How long one image attachment fetch at ingestion may take. The signed CDN
+/// URL is freshest on arrival yet still bounds the wait: past this the image
+/// degrades to its URL part rather than stalling the arrival behind it.
+const IMAGE_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// A Discord bot connection. Holds the token, so it has no `Debug`.
 pub struct Discord {
     token: String,
@@ -149,6 +165,8 @@ pub struct Discord {
     stored_forms: Option<Arc<dyn FormSource>>,
     /// `[agent].admins`: people whose clicks go through on anyone's components.
     admins: Arc<[String]>,
+    /// Where image attachments are fetched at ingestion (see [`ImageFetcher`]).
+    images: Arc<dyn ImageFetcher>,
     /// The channels a turn is working in, for the typing sign. On the struct
     /// (not a local of `run`) so a judge-woken turn can show the sign through
     /// the agent's wake hook as well as an addressed arrival can.
@@ -169,6 +187,7 @@ impl Discord {
             forms: None,
             stored_forms: None,
             admins: Arc::from([]),
+            images: Arc::new(HttpImages::new()),
             typing: Arc::new(Typing::default()),
         }
     }
@@ -320,6 +339,7 @@ impl Platform for Discord {
                             Arc::clone(&seen),
                             Arc::clone(&typing),
                             Arc::clone(&roles),
+                            Arc::clone(&self.images),
                             Arc::clone(&high_water),
                             ready.user.id,
                             high_water.places(),
@@ -337,12 +357,13 @@ impl Platform for Discord {
                     if !high_water.admit(created.message.channel_id, created.message.id.get()) {
                         continue;
                     }
-                    let Some((parts, addressed)) = heard(&created.message, me) else {
-                        continue;
-                    };
                     // Embeds already heard with the message itself are not heard again when
-                    // a preview update repeats them.
-                    if !embed_text(&created.message.embeds).is_empty() {
+                    // a preview update repeats them. A bot's message is never heard at all
+                    // (`heard` returns `None` for it in the spawned task below), embed
+                    // words included, so it marks nothing here.
+                    if !created.message.author.bot
+                        && !embed_text(&created.message.embeds).is_empty()
+                    {
                         let _ = updates
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -350,15 +371,23 @@ impl Platform for Discord {
                     }
                     let message_id =
                         format!("#{}/{}", created.message.channel_id, created.message.id);
-                    let (wire, http, seen, typing, roles) = (
+                    let (wire, http, seen, typing, roles, images) = (
                         Arc::clone(&wire),
                         Arc::clone(http),
                         Arc::clone(&seen),
                         Arc::clone(&typing),
                         Arc::clone(&roles),
+                        Arc::clone(&self.images),
                     );
                     let message = created.message;
                     sends.spawn(async move {
+                        // Hearing an image attachment fetches its bytes (see `heard`):
+                        // in this spawned task, not the gateway loop, so a slow fetch
+                        // never stalls the shard's other events.
+                        let Some((parts, addressed)) = heard(&message, me, images.as_ref()).await
+                        else {
+                            return;
+                        };
                         // A mention of a role the bot has is a mention of the bot.
                         let addressed = addressed || roles.mentioned(&http, &message, me).await;
                         answer(
@@ -374,25 +403,29 @@ impl Platform for Discord {
                         let mut updates = updates
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        updated_arrival(&message, me, &mut updates)
+                        updated_arrival(&message, &mut updates)
                     };
                     let Some(arrival) = arrival else { continue };
-                    let (wire, http, seen, typing, roles) = (
+                    let (wire, http, seen, typing, roles, images) = (
                         Arc::clone(&wire),
                         Arc::clone(http),
                         Arc::clone(&seen),
                         Arc::clone(&typing),
                         Arc::clone(&roles),
+                        Arc::clone(&self.images),
                     );
                     match arrival {
-                        // An edit is the person speaking again: the same role-mention check
-                        // a create gets, in the spawned task.
-                        Updated::Edit {
-                            parts,
-                            addressed,
-                            message_id,
-                        } => {
+                        // An edit is the person speaking again: heard in the spawned task
+                        // exactly as a create is — its image attachments fetched there
+                        // too, from the edit payload's fresh URLs — with the same
+                        // role-mention check a create gets.
+                        Updated::Edit { message_id } => {
                             sends.spawn(async move {
+                                let Some((parts, addressed)) =
+                                    heard(&message, me, images.as_ref()).await
+                                else {
+                                    return;
+                                };
                                 let addressed =
                                     addressed || roles.mentioned(&http, &message, me).await;
                                 answer(
@@ -1360,6 +1393,7 @@ async fn backfill(
     seen: Arc<Mutex<Seen>>,
     typing: Arc<Typing>,
     roles: Arc<Roles>,
+    images: Arc<dyn ImageFetcher>,
     high_water: Arc<HighWater>,
     me: Id<UserMarker>,
     places: Vec<(Id<ChannelMarker>, u64)>,
@@ -1367,7 +1401,16 @@ async fn backfill(
     let mut delivered = 0;
     for (channel, cursor) in places {
         match backfill_channel(
-            &http, &wire, &seen, &typing, &roles, &high_water, me, channel, cursor,
+            &http,
+            &wire,
+            &seen,
+            &typing,
+            &roles,
+            Arc::clone(&images),
+            &high_water,
+            me,
+            channel,
+            cursor,
         )
         .await
         {
@@ -1391,6 +1434,7 @@ async fn backfill_channel(
     seen: &Arc<Mutex<Seen>>,
     typing: &Arc<Typing>,
     roles: &Arc<Roles>,
+    images: Arc<dyn ImageFetcher>,
     high_water: &Arc<HighWater>,
     me: Id<UserMarker>,
     channel: Id<ChannelMarker>,
@@ -1436,7 +1480,7 @@ async fn backfill_channel(
             if !high_water.admit(channel, message.id.get()) {
                 continue;
             }
-            let Some((parts, addressed)) = heard(message, me) else {
+            let Some((parts, addressed)) = heard(message, me, images.as_ref()).await else {
                 continue;
             };
             // A mention of a role the bot has is a mention of the bot, as live.
@@ -1471,17 +1515,113 @@ async fn backfill_channel(
     Ok(delivered)
 }
 
+/// Where an image attachment's bytes are got at ingestion: its signed Discord
+/// CDN URL is fetched here, on the bot host, while it is still fresh, instead
+/// of being handed to the provider to read at turn time — by when it may
+/// already have expired (the 2026-12-14 prod shape: the model got the picture
+/// once, then wasted tool steps on the dead URL herself). Only an image is
+/// ever fetched (see [`heard`]); every other attachment rides as its URL.
+/// The production impl is [`HttpImages`]; tests pin the fallback with a fake,
+/// so no test touches the network.
+#[async_trait]
+trait ImageFetcher: Send + Sync + 'static {
+    /// The bytes at `url`, bounded by the impl; `Err` says why inline bytes
+    /// were not got, and the caller degrades to the URL part.
+    async fn fetch_image(&self, url: &str) -> Result<Vec<u8>, String>;
+}
+
+/// [`ImageFetcher`] over reqwest: redirects followed, a download stopped the
+/// moment it passes the inline bound ([`MAX_INLINE_FILE_BYTES`]) — a lying
+/// `Content-Length` included — and a non-success answer or an empty body
+/// refused rather than handed to the turn as a mislabelled picture.
+struct HttpImages {
+    client: reqwest::Client,
+}
+
+impl HttpImages {
+    fn new() -> Self {
+        Self {
+            client: reqwest::Client::builder()
+                .timeout(IMAGE_FETCH_TIMEOUT)
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new()),
+        }
+    }
+}
+
+#[async_trait]
+impl ImageFetcher for HttpImages {
+    async fn fetch_image(&self, url: &str) -> Result<Vec<u8>, String> {
+        let mut response = self
+            .client
+            .get(url)
+            .send()
+            .await
+            .map_err(|error| format!("fetching {url} failed: {error}"))?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(format!("{url} answered HTTP {status}"));
+        }
+        if let Some(declared) = response.content_length()
+            && declared > MAX_INLINE_FILE_BYTES as u64
+        {
+            return Err(format!(
+                "{url} is {declared} bytes, over the {MAX_INLINE_FILE_BYTES} byte inline limit"
+            ));
+        }
+        let mut bytes: Vec<u8> = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|error| format!("fetching {url} failed: {error}"))?
+        {
+            if bytes.len() + chunk.len() > MAX_INLINE_FILE_BYTES {
+                return Err(format!(
+                    "{url} passed the {MAX_INLINE_FILE_BYTES} byte inline limit while downloading"
+                ));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        if bytes.is_empty() {
+            return Err(format!("{url} answered with no bytes"));
+        }
+        Ok(bytes)
+    }
+}
+
+/// Whether a resolved media type is an image's: `image/*`, parameters aside,
+/// case aside — the same reading `crate::agent` gives a file part's type.
+fn is_image(mime_type: Option<&str>) -> bool {
+    mime_type.is_some_and(|mime| {
+        mime.split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase()
+            .starts_with("image/")
+    })
+}
+
 /// What a person's message says, and whether it was meant for the bot; `None` for a bot's
 /// message, or one that says nothing (no words, no embed words and no attachment).
 ///
-/// The words are the text `addressed` keeps with the words of the message's rich embeds
+/// The words are the text `addressed` keeps with the words of its rich embeds
 /// after it ([`embed_text`]), so a message that is only an embed is heard too; whether it
-/// was meant for the bot is still only DM or mention, never the embed. Each attachment is a
-/// file part at its URL — never fetched or dumped. An image attachment reaches the
-/// turn as image content at its URL (see `crate::agent`); its media type is
-/// Discord's `content_type`, or its filename's extension when Discord gives
-/// none. Every other file is told to the turn by name, as before.
-fn heard(message: &DiscordMessage, me: Id<UserMarker>) -> Option<(Vec<Part>, bool)> {
+/// was meant for the bot is still only DM or mention, never the embed. Each
+/// attachment carries its resolved media type — Discord's `content_type`, or
+/// its filename's extension when Discord gives none — and becomes a file part:
+/// an image's bytes are fetched now, through `images`, while its signed URL is
+/// fresh, and ride inline within [`MAX_INLINE_FILE_BYTES`] (concurrent across
+/// the one message's attachments, each fetch bounded by
+/// [`IMAGE_FETCH_TIMEOUT`]); a fetch that fails, times out, answers empty, or
+/// passes the bound degrades to the URL part with a warning naming the
+/// attachment — the arrival itself never fails for a fetch. Every other file
+/// is never fetched and is told to the turn by name at its URL, as before.
+async fn heard(
+    message: &DiscordMessage,
+    me: Id<UserMarker>,
+    images: &dyn ImageFetcher,
+) -> Option<(Vec<Part>, bool)> {
     if message.author.bot {
         return None;
     }
@@ -1510,15 +1650,77 @@ fn heard(message: &DiscordMessage, me: Id<UserMarker>) -> Option<(Vec<Part>, boo
     if let Some(text) = text {
         parts.push(Part::text(text));
     }
-    for attachment in &message.attachments {
-        let mut part = Part::file_uri(
-            attachment.url.clone(),
-            Some(attachment.filename.clone()),
+    // Each attachment's resolved type, in order: Discord's `content_type`
+    // when it gives one (a stated non-image wins over an image name, exactly
+    // as the turn reads the part), else its filename's extension.
+    let media_types: Vec<Option<String>> = message
+        .attachments
+        .iter()
+        .map(|attachment| {
             attachment
                 .content_type
                 .clone()
-                .or_else(|| extension_mime_type(&attachment.filename).map(str::to_string)),
-        );
+                .or_else(|| extension_mime_type(&attachment.filename).map(str::to_string))
+        })
+        .collect();
+    // The images among them, fetched concurrently: one slow attachment must
+    // not serialize the rest, and every fetch is bounded by the timeout even
+    // if the fetcher itself is slow to answer.
+    let mut jobs: Vec<(usize, &str)> = Vec::new();
+    for (index, attachment) in message.attachments.iter().enumerate() {
+        if is_image(media_types[index].as_deref()) {
+            jobs.push((index, attachment.url.as_str()));
+        }
+    }
+    let mut fetched: Vec<Option<Result<Vec<u8>, String>>> = vec![None; message.attachments.len()];
+    for (index, result) in futures::future::join_all(jobs.iter().map(|(index, url)| async move {
+        let result = match tokio::time::timeout(IMAGE_FETCH_TIMEOUT, images.fetch_image(url)).await
+        {
+            Ok(result) => result,
+            Err(_) => Err(format!(
+                "fetching {url} timed out after {}s",
+                IMAGE_FETCH_TIMEOUT.as_secs()
+            )),
+        };
+        (*index, result)
+    }))
+    .await
+    {
+        fetched[index] = Some(result);
+    }
+    for ((attachment, mime_type), fetched) in
+        message.attachments.iter().zip(&media_types).zip(fetched)
+    {
+        let uri_part = || {
+            Part::file_uri(
+                attachment.url.clone(),
+                Some(attachment.filename.clone()),
+                mime_type.clone(),
+            )
+        };
+        let mut part = match fetched {
+            Some(Ok(bytes)) if !bytes.is_empty() && bytes.len() <= MAX_INLINE_FILE_BYTES => {
+                Part::file_bytes(Some(attachment.filename.clone()), mime_type.clone(), bytes)
+            }
+            Some(Ok(bytes)) => {
+                tracing::warn!(
+                    attachment = %attachment.filename,
+                    bytes = bytes.len(),
+                    limit = MAX_INLINE_FILE_BYTES,
+                    "a Discord image attachment did not fit inline; its URL rides instead"
+                );
+                uri_part()
+            }
+            Some(Err(error)) => {
+                tracing::warn!(
+                    attachment = %attachment.filename,
+                    error = %error,
+                    "a Discord image attachment could not be fetched at ingestion; its URL rides instead"
+                );
+                uri_part()
+            }
+            None => uri_part(),
+        };
         part.metadata.insert(
             "discord_attachment_id".to_string(),
             attachment.id.to_string().into(),
@@ -1557,12 +1759,11 @@ fn preview_id(message: &DiscordMessage) -> String {
 
 /// What a `MESSAGE_UPDATE` is, as an arrival; the updates that are neither never get here.
 enum Updated {
-    /// A person edited their message: heard exactly as a create is, under the edit's own id.
-    Edit {
-        parts: Vec<Part>,
-        addressed: bool,
-        message_id: String,
-    },
+    /// A person edited their message: to be heard exactly as a create is, under the edit's
+    /// own id. The hearing itself (image attachments fetched included) happens in the
+    /// spawned task that runs it, as a create's does — this classification only decides
+    /// that the edit is let through, once, under its id.
+    Edit { message_id: String },
     /// Nobody edited anything — a link preview arrived (or a pin): only the embed text,
     /// overheard whatever the original message's addressed state was.
     Preview {
@@ -1576,13 +1777,14 @@ enum Updated {
 /// keyed by its edit time in microseconds, a preview's by its message), so Discord resending
 /// an update — or a preview update keeping an earlier edit's time — is not a second arrival.
 ///
-/// `None` for a bot's update (the same rule as a bot's create), for an update that is neither
-/// an edit nor carries embed words (a pin, a flag flip), and for an edit that says nothing
-/// once heard. A preview never reads the content, so whatever an update did not carry cannot
+/// `None` for a bot's update (the same rule as a bot's create), and for an update that is
+/// neither an edit nor carries embed words (a pin, a flag flip). An edit that says nothing
+/// once heard is let through here and dropped by that hearing, as a create that says
+/// nothing is. A preview never reads the content, so whatever an update did not carry cannot
 /// be repeated; an edit is heard for whatever fields it did carry (embeds alone, if that is
 /// all it carried). A payload too partial for twilight's `Message` (a pin update's id and
 /// channel only) never reaches here at all, which is the same ignoring by another road.
-fn updated_arrival(message: &DiscordMessage, me: Id<UserMarker>, seen: &mut Seen) -> Option<Updated> {
+fn updated_arrival(message: &DiscordMessage, seen: &mut Seen) -> Option<Updated> {
     if message.author.bot {
         return None;
     }
@@ -1597,12 +1799,7 @@ fn updated_arrival(message: &DiscordMessage, me: Id<UserMarker>, seen: &mut Seen
         if !embed_text(&message.embeds).is_empty() {
             let _ = seen.first(&preview_id(message));
         }
-        let (parts, addressed) = heard(message, me)?;
-        return Some(Updated::Edit {
-            parts,
-            addressed,
-            message_id,
-        });
+        return Some(Updated::Edit { message_id });
     }
     let embeds = embed_text(&message.embeds);
     if embeds.is_empty() {
@@ -2106,74 +2303,310 @@ mod tests {
         }
     }
 
-    #[test]
-    fn rich_embeds_ride_after_the_content_and_an_embed_only_message_is_heard() {
+    /// Image answers by URL, and every call it is handed, with no network
+    /// behind it: the fake the ingestion fetch is pinned against. A URL with
+    /// no arranged answer fails the way a dead CDN link does.
+    struct FakeImages {
+        answers: HashMap<String, Result<Vec<u8>, String>>,
+        calls: Mutex<Vec<String>>,
+    }
+
+    impl FakeImages {
+        fn answering(answers: HashMap<String, Result<Vec<u8>, String>>) -> Self {
+            Self {
+                answers,
+                calls: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn nothing() -> Self {
+            Self::answering(HashMap::new())
+        }
+
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl ImageFetcher for FakeImages {
+        async fn fetch_image(&self, url: &str) -> Result<Vec<u8>, String> {
+            self.calls.lock().unwrap().push(url.to_string());
+            self.answers
+                .get(url)
+                .cloned()
+                .unwrap_or_else(|| Err(format!("no fake answer for {url}")))
+        }
+    }
+
+    /// One attachment on `message`, as gateway JSON decodes it: id 11, with
+    /// the filename, URL and (when Discord gives one) content type a test names.
+    fn with_attachment(
+        message: &mut DiscordMessage,
+        filename: &str,
+        content_type: Option<&str>,
+        url: &str,
+    ) {
+        let attachment = serde_json::from_value(json!({
+            "id": "11",
+            "filename": filename,
+            "url": url,
+            "proxy_url": url,
+            "size": 3,
+            "content_type": content_type,
+        }))
+        .expect("the fixture decodes as an attachment");
+        message.attachments.push(attachment);
+    }
+
+    /// A message's file part, or the test's mistake named.
+    fn file_of(part: &Part) -> &crate::channels::FilePart {
+        match &part.content {
+            PartContent::File(file) => file,
+            other => panic!("the part is a file, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn rich_embeds_ride_after_the_content_and_an_embed_only_message_is_heard() {
         let me: Id<UserMarker> = Id::new(1);
+        let images = FakeImages::nothing();
         let rich = embed("rich", Some("Title"), Some("Desc"), &[("k", "v")]);
         let image = embed("image", Some("nope"), None, &[]);
         let message = discord_message(false, "look", vec![rich.clone(), image], None);
-        let (parts, addressed) = heard(&message, me).expect("heard");
+        let (parts, addressed) = heard(&message, me, &images).await.expect("heard");
         assert_eq!(text_of(&parts), "look\n\nTitle\n\nDesc\n\nk: v");
         assert!(!addressed, "embed words do not address the bot");
 
         let only = discord_message(false, "", vec![rich], None);
-        let (parts, addressed) = heard(&only, me).expect("an embed alone is heard");
+        let (parts, addressed) = heard(&only, me, &images)
+            .await
+            .expect("an embed alone is heard");
         assert_eq!(text_of(&parts), "Title\n\nDesc\n\nk: v");
         assert!(!addressed);
 
-        let silent = discord_message(false, "", vec![embed("image", Some("nope"), None, &[])], None);
-        assert!(heard(&silent, me).is_none(), "a non-rich embed says nothing");
+        let silent = discord_message(
+            false,
+            "",
+            vec![embed("image", Some("nope"), None, &[])],
+            None,
+        );
+        assert!(
+            heard(&silent, me, &images).await.is_none(),
+            "a non-rich embed says nothing"
+        );
+        assert!(images.calls().is_empty(), "no attachment, no fetch");
     }
 
-    #[test]
-    fn a_bots_message_is_never_heard_even_for_its_embeds() {
+    #[tokio::test]
+    async fn a_bots_message_is_never_heard_even_for_its_embeds() {
         let me: Id<UserMarker> = Id::new(1);
         let rich = embed("rich", Some("Title"), None, &[]);
         let message = discord_message(true, "", vec![rich], None);
-        assert!(heard(&message, me).is_none());
+        assert!(heard(&message, me, &FakeImages::nothing()).await.is_none());
     }
 
-    #[test]
-    fn an_edit_arrives_once_per_edit_time_under_its_own_id() {
+    /// Regression (prod 2026-12-14): a Discord image reached the model as its
+    /// expiring CDN URL; the provider read it once, and the model then wasted
+    /// tool steps fetching the dead URL herself (`bash` curl saved the 404 as
+    /// the .jpg, `read` answered "no longer available"). The bytes are fetched
+    /// at ingestion, while the signed URL is fresh, and ride inline — with
+    /// Discord's name and type, its extension standing in when Discord gives
+    /// no `content_type`.
+    #[tokio::test]
+    async fn an_image_attachment_is_fetched_at_ingestion_and_rides_inline() {
+        let me: Id<UserMarker> = Id::new(1);
+        let mut message = discord_message(false, "look", vec![], None);
+        with_attachment(
+            &mut message,
+            "cat.png",
+            Some("image/png"),
+            "https://cdn.invalid/cat.png",
+        );
+        let images = FakeImages::answering(HashMap::from([(
+            "https://cdn.invalid/cat.png".to_string(),
+            Ok(b"png-bytes".to_vec()),
+        )]));
+        let (parts, _) = heard(&message, me, &images).await.expect("heard");
+        assert_eq!(text_of(&parts), "look", "the arrival's words ride intact");
+        let file = file_of(&parts[1]);
+        assert_eq!(file.name.as_deref(), Some("cat.png"));
+        assert_eq!(file.mime_type.as_deref(), Some("image/png"));
+        assert_eq!(file.source, FileSource::Bytes(b"png-bytes".to_vec()));
+        assert_eq!(
+            parts[1].metadata["discord_attachment_id"].as_str(),
+            Some("11"),
+            "the attachment id rides the inline part as it rode the URL part"
+        );
+        assert_eq!(images.calls(), vec!["https://cdn.invalid/cat.png"]);
+
+        // No content_type from Discord: the filename's extension types it,
+        // and that resolved type is what rides the inline part.
+        let mut message = discord_message(false, "", vec![], None);
+        with_attachment(&mut message, "dog.jpg", None, "https://cdn.invalid/dog.jpg");
+        let images = FakeImages::answering(HashMap::from([(
+            "https://cdn.invalid/dog.jpg".to_string(),
+            Ok(vec![1, 2, 3]),
+        )]));
+        let (parts, _) = heard(&message, me, &images).await.expect("heard");
+        let file = file_of(&parts[0]);
+        assert_eq!(file.name.as_deref(), Some("dog.jpg"));
+        assert_eq!(file.mime_type.as_deref(), Some("image/jpeg"));
+        assert_eq!(file.source, FileSource::Bytes(vec![1, 2, 3]));
+    }
+
+    /// Past the inline bound the bytes stay at the URL, as they always were:
+    /// fetched, measured, and refused inline — never truncated into the turn.
+    #[tokio::test]
+    async fn an_image_past_the_inline_bound_rides_as_its_url() {
+        let me: Id<UserMarker> = Id::new(1);
+        let mut message = discord_message(false, "look", vec![], None);
+        with_attachment(
+            &mut message,
+            "huge.png",
+            Some("image/png"),
+            "https://cdn.invalid/huge.png",
+        );
+        let images = FakeImages::answering(HashMap::from([(
+            "https://cdn.invalid/huge.png".to_string(),
+            Ok(vec![0u8; MAX_INLINE_FILE_BYTES + 1]),
+        )]));
+        let (parts, _) = heard(&message, me, &images).await.expect("heard");
+        assert_eq!(text_of(&parts), "look");
+        let file = file_of(&parts[1]);
+        assert_eq!(file.name.as_deref(), Some("huge.png"));
+        assert_eq!(file.mime_type.as_deref(), Some("image/png"));
+        assert_eq!(
+            file.source,
+            FileSource::Uri("https://cdn.invalid/huge.png".to_string())
+        );
+    }
+
+    /// A fetch that fails degrades to the URL part and nothing worse: the
+    /// words, the name and the type ride exactly as before the fetch existed.
+    #[tokio::test]
+    async fn a_failed_image_fetch_rides_as_its_url_and_the_arrival_intact() {
+        let me: Id<UserMarker> = Id::new(1);
+        let mut message = discord_message(false, "look", vec![], None);
+        with_attachment(
+            &mut message,
+            "gone.png",
+            Some("image/png"),
+            "https://cdn.invalid/gone.png",
+        );
+        let images = FakeImages::answering(HashMap::from([(
+            "https://cdn.invalid/gone.png".to_string(),
+            Err("https://cdn.invalid/gone.png answered HTTP 404".to_string()),
+        )]));
+        let (parts, _) = heard(&message, me, &images).await.expect("heard");
+        assert_eq!(text_of(&parts), "look");
+        let file = file_of(&parts[1]);
+        assert_eq!(file.name.as_deref(), Some("gone.png"));
+        assert_eq!(file.mime_type.as_deref(), Some("image/png"));
+        assert_eq!(
+            file.source,
+            FileSource::Uri("https://cdn.invalid/gone.png".to_string())
+        );
+        assert_eq!(
+            parts[1].metadata["discord_attachment_id"].as_str(),
+            Some("11")
+        );
+    }
+
+    /// Only images are fetched: a non-image rides at its URL by name without
+    /// its URL ever being asked for, and a stated non-image type wins over an
+    /// image filename, as the turn has always read the part.
+    #[tokio::test]
+    async fn a_non_image_attachment_is_never_fetched() {
+        let me: Id<UserMarker> = Id::new(1);
+        let mut message = discord_message(false, "look", vec![], None);
+        with_attachment(
+            &mut message,
+            "notes.txt",
+            Some("text/plain"),
+            "https://cdn.invalid/notes.txt",
+        );
+        with_attachment(
+            &mut message,
+            "pretending.png",
+            Some("text/plain"),
+            "https://cdn.invalid/pretending.png",
+        );
+        // Answers arranged for both, so a fetch would visibly succeed —
+        // and visibly happen in `calls`.
+        let images = FakeImages::answering(HashMap::from([
+            (
+                "https://cdn.invalid/notes.txt".to_string(),
+                Ok(b"hi".to_vec()),
+            ),
+            (
+                "https://cdn.invalid/pretending.png".to_string(),
+                Ok(b"hi".to_vec()),
+            ),
+        ]));
+        let (parts, _) = heard(&message, me, &images).await.expect("heard");
+        assert!(images.calls().is_empty(), "neither attachment was fetched");
+        assert_eq!(text_of(&parts), "look");
+        let notes = file_of(&parts[1]);
+        assert_eq!(notes.name.as_deref(), Some("notes.txt"));
+        assert_eq!(notes.mime_type.as_deref(), Some("text/plain"));
+        assert_eq!(
+            notes.source,
+            FileSource::Uri("https://cdn.invalid/notes.txt".to_string())
+        );
+        let pretending = file_of(&parts[2]);
+        assert_eq!(pretending.name.as_deref(), Some("pretending.png"));
+        assert_eq!(pretending.mime_type.as_deref(), Some("text/plain"));
+        assert_eq!(
+            pretending.source,
+            FileSource::Uri("https://cdn.invalid/pretending.png".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn an_edit_arrives_once_per_edit_time_under_its_own_id() {
         let me: Id<UserMarker> = Id::new(1);
         let edited = 1_700_000_000_000_000i64;
         let mut seen = Seen::default();
         let message = discord_message(false, "fixed", vec![], Some(edited));
-        match updated_arrival(&message, me, &mut seen) {
-            Some(Updated::Edit {
-                parts,
-                addressed,
-                message_id,
-            }) => {
+        match updated_arrival(&message, &mut seen) {
+            Some(Updated::Edit { message_id }) => {
                 assert_eq!(message_id, format!("#7/42@{edited}"));
-                assert_eq!(text_of(&parts), "fixed");
-                assert!(!addressed);
             }
             Some(Updated::Preview { .. }) | None => panic!("an edit is a person arrival"),
         }
+        // Heard in its spawned task exactly as a create is — classification
+        // above only let it through, once, under its own id.
+        let (parts, addressed) = heard(&message, me, &FakeImages::nothing())
+            .await
+            .expect("heard");
+        assert_eq!(text_of(&parts), "fixed");
+        assert!(!addressed);
         assert!(
-            updated_arrival(&message, me, &mut seen).is_none(),
+            updated_arrival(&message, &mut seen).is_none(),
             "the same edit resent is not a second arrival"
         );
         let again = discord_message(false, "fixed again", vec![], Some(edited + 1));
         assert!(
-            matches!(updated_arrival(&again, me, &mut seen), Some(Updated::Edit { .. })),
+            matches!(
+                updated_arrival(&again, &mut seen),
+                Some(Updated::Edit { .. })
+            ),
             "a later edit is a new arrival"
         );
         let bots = discord_message(true, "fixed", vec![], Some(edited + 2));
         assert!(
-            updated_arrival(&bots, me, &mut seen).is_none(),
+            updated_arrival(&bots, &mut seen).is_none(),
             "a bot's edit is dropped"
         );
     }
 
     #[test]
     fn a_preview_arrives_once_with_only_the_embed_text_and_a_pin_is_nothing() {
-        let me: Id<UserMarker> = Id::new(1);
         let mut seen = Seen::default();
         let rich = embed("rich", Some("Title"), Some("Desc"), &[("k", "v")]);
         let message = discord_message(false, "https://example.invalid", vec![rich], None);
-        match updated_arrival(&message, me, &mut seen) {
+        match updated_arrival(&message, &mut seen) {
             Some(Updated::Preview { parts, message_id }) => {
                 assert_eq!(message_id, "#7/42:preview");
                 assert_eq!(
@@ -2185,17 +2618,17 @@ mod tests {
             Some(Updated::Edit { .. }) | None => panic!("a preview is an overheard arrival"),
         }
         assert!(
-            updated_arrival(&message, me, &mut seen).is_none(),
+            updated_arrival(&message, &mut seen).is_none(),
             "one preview per message"
         );
         let pin = discord_message(false, "hi", vec![], None);
         assert!(
-            updated_arrival(&pin, me, &mut seen).is_none(),
+            updated_arrival(&pin, &mut seen).is_none(),
             "no edit, no embeds: nothing"
         );
         let bots = discord_message(true, "", vec![embed("rich", Some("T"), None, &[])], None);
         assert!(
-            updated_arrival(&bots, me, &mut seen).is_none(),
+            updated_arrival(&bots, &mut seen).is_none(),
             "a bot's preview is dropped"
         );
     }
