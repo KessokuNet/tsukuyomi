@@ -297,14 +297,19 @@ impl Artifacts {
         if !linked.is_empty() {
             return Ok(());
         }
-        self.store
+        // The bare edge, through the SDK's relation insert with only the
+        // endpoints in the payload: `at` is the schema's readonly default,
+        // filled by the server as the bare `RELATE` filled it, never by a
+        // client clock here.
+        let mut link = surrealdb::types::Object::new();
+        link.insert("in", entry);
+        link.insert("out", artifact);
+        let _: Vec<surrealdb::types::Value> = self
+            .store
             .client()
-            .query("RELATE $entry->carried->$artifact;")
-            .bind(("entry", entry))
-            .bind(("artifact", artifact))
+            .insert(crate::model::Carried::TABLE)
+            .relation(link)
             .await
-            .map_err(store_err("linking the artifact to its message"))?
-            .check()
             .map_err(store_err("linking the artifact to its message"))?;
         Ok(())
     }

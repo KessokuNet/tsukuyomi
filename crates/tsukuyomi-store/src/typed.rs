@@ -26,7 +26,7 @@
 //! there.) The older pair store needs none of this: it sends its Basic header fresh on
 //! every `/sql` request.
 
-use surrealdb::types::{RecordId, SurrealValue};
+use surrealdb::types::{RecordId, SurrealValue, Value};
 use surrealdb::{Connection, Surreal};
 use tsukuyomi_core::{Error, Result};
 
@@ -62,6 +62,97 @@ impl<C: Connection> TypedStore<C> {
         created.ok_or_else(|| Error::Store(format!("creating a {table} returned no row")))
     }
 
+    /// Insert a row into `table` and return it as stored. The SDK spells a
+    /// single-row insert as a create with content; a row whose `id` is
+    /// `None` gets one from the server, as in [`create`](Self::create).
+    pub async fn insert<T: SurrealValue>(&self, table: &str, row: T) -> Result<T> {
+        // The SDK answers a table insert with the rows as a vec (a
+        // single-row content is a one-element vec), where `create` answers
+        // an option; the written row is the vec's first, as `create`'s was.
+        let made: Vec<T> = self
+            .db
+            .insert(table)
+            .content(row)
+            .await
+            .map_err(|error| Error::Store(format!("inserting into {table}: {error}")))?;
+        made.into_iter()
+            .next()
+            .ok_or_else(|| Error::Store(format!("inserting into {table} returned no row")))
+    }
+
+    /// Replace the row at `id` with `row`, creating it when there is no such
+    /// row, and return it as stored. Content replaces the whole document:
+    /// a field `row` leaves `None` is cleared, so a partial write belongs
+    /// in [`merge`](Self::merge) or [`upsert_merge`](Self::upsert_merge).
+    pub async fn upsert<T: SurrealValue>(&self, id: RecordId, row: T) -> Result<T> {
+        let table = id.table.to_string();
+        let made: Option<T> = self
+            .db
+            .upsert(id)
+            .content(row)
+            .await
+            .map_err(|error| Error::Store(format!("upserting into {table}: {error}")))?;
+        made.ok_or_else(|| Error::Store(format!("upserting into {table} returned no row")))
+    }
+
+    /// Replace the row at `id` with `row` and return it as stored. Unlike
+    /// [`upsert`](Self::upsert) a missing row is not created.
+    pub async fn update<T: SurrealValue>(&self, id: RecordId, row: T) -> Result<T> {
+        let table = id.table.to_string();
+        let made: Option<T> = self
+            .db
+            .update(id)
+            .content(row)
+            .await
+            .map_err(|error| Error::Store(format!("updating {table}: {error}")))?;
+        made.ok_or_else(|| Error::Store(format!("updating {table} returned no row")))
+    }
+
+    /// Merge `patch`'s fields into the row at `id`, leaving its other
+    /// fields alone, and return the row as stored.
+    pub async fn merge<T: SurrealValue, D: SurrealValue>(
+        &self,
+        id: RecordId,
+        patch: D,
+    ) -> Result<T> {
+        let table = id.table.to_string();
+        let made: Option<T> = self
+            .db
+            .update(id)
+            .merge(patch)
+            .await
+            .map_err(|error| Error::Store(format!("merging into {table}: {error}")))?;
+        made.ok_or_else(|| Error::Store(format!("merging into {table} returned no row")))
+    }
+
+    /// Merge `patch`'s fields into the row at `id`, creating the row from
+    /// the patch alone when there is no such row, and return it as stored.
+    pub async fn upsert_merge<T: SurrealValue, D: SurrealValue>(
+        &self,
+        id: RecordId,
+        patch: D,
+    ) -> Result<T> {
+        let table = id.table.to_string();
+        let made: Option<T> = self
+            .db
+            .upsert(id)
+            .merge(patch)
+            .await
+            .map_err(|error| Error::Store(format!("upserting into {table}: {error}")))?;
+        made.ok_or_else(|| Error::Store(format!("upserting into {table} returned no row")))
+    }
+
+    /// Delete the row at `id`, returning it as it was (`RETURN BEFORE`,
+    /// which the SDK's delete has built in), or `None` when there was no
+    /// such row.
+    pub async fn delete<T: SurrealValue>(&self, id: RecordId) -> Result<Option<T>> {
+        let table = id.table.to_string();
+        self.db
+            .delete(id)
+            .await
+            .map_err(|error| Error::Store(format!("deleting from {table}: {error}")))
+    }
+
     /// Read one row by record id: `None` when there is no such row.
     pub async fn select<T: SurrealValue>(&self, id: RecordId) -> Result<Option<T>> {
         self.db
@@ -78,10 +169,16 @@ impl<C: Connection> TypedStore<C> {
             .map_err(|error| Error::Store(format!("reading {table}: {error}")))
     }
 
-    /// Create an edge row: `from -> edge -> to`, with `row` as the edge's own fields.
+    /// Create an edge row: `from -> edge -> to`, with `row` as the edge's own fields,
+    /// and return the edge as stored.
     ///
-    /// `edge` is a type's own `TABLE`, never anything a message supplied, so it is written
-    /// into the statement; the two record ids and the payload are bound.
+    /// Through the SDK's relation insert (`INSERT RELATION`) rather than a hand-written
+    /// `RELATE … RETURN AFTER`: for a table resource the SDK omits the `RETURN AFTER`
+    /// clause, but an insert's default return is the rows after the write, so the answer
+    /// is the created edge either way (the gated roundtrip exercises exactly this).
+    /// The endpoints are the call's `from`/`to`, written over whatever `row` carried in
+    /// its `in`/`out` fields — the same precedence the `RELATE` statement had, where the
+    /// endpoints in the statement win over the content's.
     pub async fn relate<T: SurrealValue>(
         &self,
         edge: &str,
@@ -89,17 +186,23 @@ impl<C: Connection> TypedStore<C> {
         to: RecordId,
         row: T,
     ) -> Result<T> {
-        let statement = format!("RELATE $from->{edge}->$to CONTENT $row RETURN AFTER");
-        let mut response = self
+        let mut data = row.into_value();
+        match &mut data {
+            Value::Object(object) => {
+                object.insert("in", from);
+                object.insert("out", to);
+            }
+            _ => {
+                return Err(Error::Store(format!(
+                    "relating through {edge}: the edge row is not an object"
+                )))
+            }
+        }
+        let made: Vec<T> = self
             .db
-            .query(statement)
-            .bind(("from", from))
-            .bind(("to", to))
-            .bind(("row", row))
+            .insert(edge)
+            .relation(data)
             .await
-            .map_err(|error| Error::Store(format!("relating through {edge}: {error}")))?;
-        let made: Vec<T> = response
-            .take(0)
             .map_err(|error| Error::Store(format!("relating through {edge}: {error}")))?;
         made.into_iter()
             .next()

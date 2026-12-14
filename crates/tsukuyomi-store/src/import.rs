@@ -363,11 +363,10 @@ where
                 report.parent_lost += 1;
                 continue;
             };
+            let mut patch = surrealdb::types::Object::new();
+            patch.insert("parent", parent);
             store
-                .client()
-                .query("UPDATE $child SET parent = $parent;")
-                .bind(("child", child))
-                .bind(("parent", parent))
+                .merge::<Conversation, _>(child, patch)
                 .await
                 .map_err(|error| Error::Store(format!("linking `pots:{}` to its parent: {error}", row.rid)))?;
         }
@@ -856,11 +855,10 @@ async fn write_mark<C>(store: &TypedStore<C>, key: &str) -> Result<()>
 where
     C: surrealdb::Connection,
 {
+    let mut patch = surrealdb::types::Object::new();
+    patch.insert("mark", key.to_string());
     store
-        .client()
-        .query("UPSERT $sweep SET mark = $mark;")
-        .bind(("sweep", RecordId::new("sweep", PASS)))
-        .bind(("mark", key.to_string()))
+        .upsert_merge::<surrealdb::types::Value, _>(RecordId::new("sweep", PASS), patch)
         .await
         .map_err(|error| Error::Store(format!("writing the import mark: {error}")))?;
     Ok(())

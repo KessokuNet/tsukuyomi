@@ -153,15 +153,12 @@ impl Traces {
                 root_span_id,
             )
             .await?;
+        let mut patch = Object::new();
+        patch.insert("root", root.0.clone());
         self.store
-            .client()
-            .query("UPDATE $t SET root = $r;")
-            .bind(("t", trace_record.clone()))
-            .bind(("r", root.0.clone()))
+            .merge::<Trace, _>(trace_record.clone(), patch)
             .await
-            .map_err(store_err("setting the trace root"))?
-            .check()
-            .map_err(store_err("setting the trace root"))?;
+            .map_err(|error| Error::Store(format!("setting the trace root: {error}")))?;
         // The third element is the trace's tracer id (32 hex), not the root
         // span's (16 hex): callers name episodes by it in logs and streams.
         Ok((trace_record, root.0, trace_id))

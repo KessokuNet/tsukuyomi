@@ -102,20 +102,12 @@ impl Forms {
     /// file of the same name. `None` when there was no stored form.
     pub async fn delete(&self, name: &str) -> Result<Option<Form>> {
         let name = name_of(name)?;
-        let record = RecordId::new(Form::TABLE, name);
-        if self.store.select::<Form>(record.clone()).await?.is_none() {
-            return Ok(None);
-        }
-        let mut response = self
-            .store
-            .client()
-            .query("DELETE $rec RETURN BEFORE;")
-            .bind(("rec", record))
+        // The SDK's delete is `DELETE … RETURN BEFORE` built in, so the
+        // removed row (or its absence) comes back in one call — no
+        // select-then-delete pair for another writer to race.
+        self.store
+            .delete(RecordId::new(Form::TABLE, name))
             .await
-            .map_err(store_err("removing the form"))?;
-        response = response.check().map_err(store_err("removing the form"))?;
-        let rows: Vec<Form> = response.take(0).map_err(store_err("removing the form"))?;
-        Ok(rows.into_iter().next())
     }
 }
 
