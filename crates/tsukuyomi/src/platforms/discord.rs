@@ -11,7 +11,18 @@
 //! message**, a **mention** (of the bot, or of a role it has) and a click on the bot's own
 //! component are addressed to it, and wake it. Every other person's message in a channel the
 //! bot can see is sent too, marked overheard, and the agent's gate decides it
-//! ([`crate::judge`]). A bot's own messages, and every other bot's, are never read.
+//! ([`crate::judge`]). A bot's own messages, and every other bot's, are never read — an
+//! embed-only message from a bot is as unread as its words, embed text included.
+//!
+//! What is heard of a person's message is its content (the bot's own mention dropped) and the
+//! words of its rich embeds after it — title, description and each field as `name: value` —
+//! so a link preview or a card posted with no words of its own is still heard. An **edit** is
+//! a new arrival of the same person, keyed by its edit time (`#<channel>/<message>@<edited>`),
+//! so the judge does not reuse the original's verdict and a redelivered update is not a second
+//! turn. An update that is no edit — a link preview arriving is the usual one — is nobody
+//! speaking: it arrives overheard with only the embed text, once per message
+//! (`#<channel>/<message>:preview`), and the judge decides it. Pins and flag flips say
+//! nothing and are ignored.
 //!
 //! # What an answer looks like
 //!
@@ -76,7 +87,7 @@ use twilight_http::Client;
 use twilight_http::request::{Method, RequestBuilder};
 use twilight_model::application::interaction::{Interaction, InteractionData, InteractionType};
 use twilight_model::channel::Message as DiscordMessage;
-use twilight_model::channel::message::{AllowedMentions, MentionType};
+use twilight_model::channel::message::{AllowedMentions, Embed, MentionType};
 use twilight_model::http::attachment::Attachment;
 use twilight_model::id::Id;
 use twilight_model::id::marker::{
@@ -203,9 +214,15 @@ impl Platform for Discord {
         let mut shard = Shard::new(ShardId::ONE, self.token.clone(), intents);
         let wanted = EventTypeFlags::READY
             | EventTypeFlags::MESSAGE_CREATE
+            | EventTypeFlags::MESSAGE_UPDATE
             | EventTypeFlags::INTERACTION_CREATE;
 
         let seen = Arc::new(Mutex::new(Seen::default()));
+        // Updates already turned into arrivals, by the id they arrive under: Discord resends
+        // an edit (and a later preview keeps the same edit time), so each edit and each
+        // message's one preview is let through once. Its own set, not `seen` above: those ids
+        // are the arrivals' own, and `deliver` counts them to post an answer once.
+        let updates = Arc::new(Mutex::new(Seen::default()));
         let typing = Arc::new(Typing::default());
         let roles = Arc::new(Roles::default());
         let mut sends = JoinSet::new();
@@ -239,6 +256,16 @@ impl Platform for Discord {
                     let Some((parts, addressed)) = heard(&created.message, me) else {
                         continue;
                     };
+                    // Embeds already heard with the message itself are not heard again when
+                    // a preview update repeats them.
+                    if !embed_text(&created.message.embeds).is_empty() {
+                        let _ = updates
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .first(&preview_id(&created.message));
+                    }
+                    let message_id =
+                        format!("#{}/{}", created.message.channel_id, created.message.id);
                     let (wire, http, seen, typing, roles) = (
                         Arc::clone(&wire),
                         Arc::clone(http),
@@ -250,8 +277,58 @@ impl Platform for Discord {
                     sends.spawn(async move {
                         // A mention of a role the bot has is a mention of the bot.
                         let addressed = addressed || roles.mentioned(&http, &message, me).await;
-                        answer(wire, http, seen, typing, &message, parts, addressed).await;
+                        answer(
+                            wire, http, seen, typing, &message, parts, message_id, addressed,
+                        )
+                        .await;
                     });
+                }
+                Event::MessageUpdate(updated) => {
+                    let Some(me) = me else { continue };
+                    let message = updated.0;
+                    let arrival = {
+                        let mut updates = updates
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        updated_arrival(&message, me, &mut updates)
+                    };
+                    let Some(arrival) = arrival else { continue };
+                    let (wire, http, seen, typing, roles) = (
+                        Arc::clone(&wire),
+                        Arc::clone(http),
+                        Arc::clone(&seen),
+                        Arc::clone(&typing),
+                        Arc::clone(&roles),
+                    );
+                    match arrival {
+                        // An edit is the person speaking again: the same role-mention check
+                        // a create gets, in the spawned task.
+                        Updated::Edit {
+                            parts,
+                            addressed,
+                            message_id,
+                        } => {
+                            sends.spawn(async move {
+                                let addressed =
+                                    addressed || roles.mentioned(&http, &message, me).await;
+                                answer(
+                                    wire, http, seen, typing, &message, parts, message_id,
+                                    addressed,
+                                )
+                                .await;
+                            });
+                        }
+                        // A preview is nobody speaking: overheard whatever the original's
+                        // addressed state was, and no role check to run.
+                        Updated::Preview { parts, message_id } => {
+                            sends.spawn(async move {
+                                answer(
+                                    wire, http, seen, typing, &message, parts, message_id, false,
+                                )
+                                .await;
+                            });
+                        }
+                    }
                 }
                 Event::InteractionCreate(created) => {
                     sends.spawn(interaction(
@@ -584,6 +661,9 @@ fn route(method: &str, params: &Value) -> Result<(Method, String), Error> {
 }
 
 /// Send one message through the wire, and post the answer the first time it is seen.
+/// `message_id` is the arrival's own: a create's plain `#<channel>/<message>`, an edit's with
+/// its edit time, a preview's with `:preview` — creates, edits and previews of one message are
+/// three arrivals the judge must not confuse.
 fn answer(
     wire: Arc<Wire>,
     http: Arc<Client>,
@@ -591,12 +671,12 @@ fn answer(
     typing: Arc<Typing>,
     message: &DiscordMessage,
     parts: Vec<Part>,
+    message_id: String,
     addressed: bool,
 ) -> impl Future<Output = ()> + Send + 'static {
     let channel: Id<ChannelMarker> = message.channel_id;
-    let woke: Id<MessageMarker> = message.id;
     let mut sent = incoming(&format!("discord:@{}", message.author.id), parts);
-    sent.message_id = Some(format!("#{channel}/{woke}"));
+    sent.message_id = Some(message_id);
     if !addressed {
         sent = sent.overheard();
     }
@@ -1068,10 +1148,12 @@ impl Roles {
 }
 
 /// What a person's message says, and whether it was meant for the bot; `None` for a bot's
-/// message, or one that says nothing (no words and no attachment).
+/// message, or one that says nothing (no words, no embed words and no attachment).
 ///
-/// The words are the text `addressed` keeps; each attachment is a file part
-/// at its URL — never fetched or dumped. An image attachment reaches the
+/// The words are the text `addressed` keeps with the words of the message's rich embeds
+/// after it ([`embed_text`]), so a message that is only an embed is heard too; whether it
+/// was meant for the bot is still only DM or mention, never the embed. Each attachment is a
+/// file part at its URL — never fetched or dumped. An image attachment reaches the
 /// turn as image content at its URL (see `crate::agent`); its media type is
 /// Discord's `content_type`, or its filename's extension when Discord gives
 /// none. Every other file is told to the turn by name, as before.
@@ -1083,14 +1165,25 @@ fn heard(message: &DiscordMessage, me: Id<UserMarker>) -> Option<(Vec<Part>, boo
     let mentioned = message.mentions.iter().any(|mention| mention.id == me);
     let mut parts = Vec::new();
     let mut is_addressed = direct || mentioned;
-    if let Some((text, addressed)) = addressed(
+    let mut text = addressed(
         &message.content,
         message.author.bot,
         direct,
         mentioned,
         &me.to_string(),
-    ) {
-        is_addressed = addressed;
+    )
+    .map(|(text, was_addressed)| {
+        is_addressed = was_addressed;
+        text
+    });
+    let embeds = embed_text(&message.embeds);
+    if !embeds.is_empty() {
+        text = Some(match text {
+            Some(text) => format!("{text}\n\n{embeds}"),
+            None => embeds,
+        });
+    }
+    if let Some(text) = text {
         parts.push(Part::text(text));
     }
     for attachment in &message.attachments {
@@ -1109,6 +1202,96 @@ fn heard(message: &DiscordMessage, me: Id<UserMarker>) -> Option<(Vec<Part>, boo
         parts.push(part);
     }
     (!parts.is_empty()).then_some((parts, is_addressed))
+}
+
+/// The words of a message's rich embeds, said as pots' adapter says them: each rich embed's
+/// title, its description and each field as `name: value`, every piece separated by a blank
+/// line, empty pieces dropped. Embeds of other kinds (image, video, link…) carry no words of
+/// their own here, and no cap beyond Discord's own embed limits is imposed.
+fn embed_text(embeds: &[Embed]) -> String {
+    let mut pieces: Vec<String> = Vec::new();
+    for embed in embeds.iter().filter(|embed| embed.kind == "rich") {
+        if let Some(title) = &embed.title {
+            pieces.push(title.clone());
+        }
+        if let Some(description) = &embed.description {
+            pieces.push(description.clone());
+        }
+        for field in &embed.fields {
+            pieces.push(format!("{}: {}", field.name, field.value));
+        }
+    }
+    pieces.retain(|piece| !piece.is_empty());
+    pieces.join("\n\n")
+}
+
+/// The arrival id of a message's preview: its own, so its verdict is never the create's or an
+/// edit's.
+fn preview_id(message: &DiscordMessage) -> String {
+    format!("#{}/{}", message.channel_id, message.id) + ":preview"
+}
+
+/// What a `MESSAGE_UPDATE` is, as an arrival; the updates that are neither never get here.
+enum Updated {
+    /// A person edited their message: heard exactly as a create is, under the edit's own id.
+    Edit {
+        parts: Vec<Part>,
+        addressed: bool,
+        message_id: String,
+    },
+    /// Nobody edited anything — a link preview arrived (or a pin): only the embed text,
+    /// overheard whatever the original message's addressed state was.
+    Preview {
+        parts: Vec<Part>,
+        message_id: String,
+    },
+}
+
+/// Classify one message update, letting each edit and each message's one preview through
+/// once: `seen` is the bounded set of update arrival ids already let through (an edit's id
+/// keyed by its edit time in microseconds, a preview's by its message), so Discord resending
+/// an update — or a preview update keeping an earlier edit's time — is not a second arrival.
+///
+/// `None` for a bot's update (the same rule as a bot's create), for an update that is neither
+/// an edit nor carries embed words (a pin, a flag flip), and for an edit that says nothing
+/// once heard. A preview never reads the content, so whatever an update did not carry cannot
+/// be repeated; an edit is heard for whatever fields it did carry (embeds alone, if that is
+/// all it carried). A payload too partial for twilight's `Message` (a pin update's id and
+/// channel only) never reaches here at all, which is the same ignoring by another road.
+fn updated_arrival(message: &DiscordMessage, me: Id<UserMarker>, seen: &mut Seen) -> Option<Updated> {
+    if message.author.bot {
+        return None;
+    }
+    if let Some(edited) = message.edited_timestamp {
+        let message_id =
+            format!("#{}/{}@{}", message.channel_id, message.id, edited.as_micros());
+        if !seen.first(&message_id) {
+            return None;
+        }
+        // The edit already carries the embed words heard with it; a preview repeating them
+        // afterwards would say them twice.
+        if !embed_text(&message.embeds).is_empty() {
+            let _ = seen.first(&preview_id(message));
+        }
+        let (parts, addressed) = heard(message, me)?;
+        return Some(Updated::Edit {
+            parts,
+            addressed,
+            message_id,
+        });
+    }
+    let embeds = embed_text(&message.embeds);
+    if embeds.is_empty() {
+        return None;
+    }
+    let message_id = preview_id(message);
+    if !seen.first(&message_id) {
+        return None;
+    }
+    Some(Updated::Preview {
+        parts: vec![Part::text(embeds)],
+        message_id,
+    })
 }
 
 /// The cheap rules, on plain values: a bot is never heard; a DM and a mention of `me` are
@@ -1433,6 +1616,171 @@ mod tests {
             format!(
                 "look\n[file: x.png (image/png) https://example.invalid/x.png]\n{{\"k\":1}}\n[file: big.bin is {oversize} bytes, over the 25 MiB Discord attachment limit; not attached]"
             )
+        );
+    }
+
+    /// One embed, rich or not, with the words a test cares about.
+    fn embed(
+        kind: &str,
+        title: Option<&str>,
+        description: Option<&str>,
+        fields: &[(&str, &str)],
+    ) -> Embed {
+        use twilight_model::channel::message::embed::EmbedField;
+        Embed {
+            author: None,
+            color: None,
+            description: description.map(Into::into),
+            fields: fields
+                .iter()
+                .map(|(name, value)| EmbedField {
+                    inline: false,
+                    name: (*name).into(),
+                    value: (*value).into(),
+                })
+                .collect(),
+            flags: None,
+            footer: None,
+            image: None,
+            kind: kind.into(),
+            provider: None,
+            thumbnail: None,
+            timestamp: None,
+            title: title.map(Into::into),
+            url: None,
+            video: None,
+        }
+    }
+
+    /// A guild message from author 9 in channel 7, as gateway JSON decodes it.
+    fn discord_message(
+        bot: bool,
+        content: &str,
+        embeds: Vec<Embed>,
+        edited_micros: Option<i64>,
+    ) -> DiscordMessage {
+        let mut message: DiscordMessage = serde_json::from_value(json!({
+            "id": "42",
+            "channel_id": "7",
+            "guild_id": "5",
+            "content": content,
+            "timestamp": "2024-01-01T00:00:00.000000+00:00",
+            "edited_timestamp": null,
+            "author": { "id": "9", "username": "ada", "discriminator": "0", "bot": bot },
+            "attachments": [],
+            "embeds": [],
+            "mentions": [],
+            "mention_roles": [],
+            "mention_everyone": false,
+            "pinned": false,
+            "tts": false,
+            "type": 0,
+        }))
+        .expect("the fixture decodes as a message");
+        message.embeds = embeds;
+        message.edited_timestamp = edited_micros
+            .map(|micros| twilight_model::util::Timestamp::from_micros(micros).expect("the edit time"));
+        message
+    }
+
+    fn text_of(parts: &[Part]) -> String {
+        match &parts[0].content {
+            PartContent::Text(text) => text.clone(),
+            other => panic!("the first part is words, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rich_embeds_ride_after_the_content_and_an_embed_only_message_is_heard() {
+        let me: Id<UserMarker> = Id::new(1);
+        let rich = embed("rich", Some("Title"), Some("Desc"), &[("k", "v")]);
+        let image = embed("image", Some("nope"), None, &[]);
+        let message = discord_message(false, "look", vec![rich.clone(), image], None);
+        let (parts, addressed) = heard(&message, me).expect("heard");
+        assert_eq!(text_of(&parts), "look\n\nTitle\n\nDesc\n\nk: v");
+        assert!(!addressed, "embed words do not address the bot");
+
+        let only = discord_message(false, "", vec![rich], None);
+        let (parts, addressed) = heard(&only, me).expect("an embed alone is heard");
+        assert_eq!(text_of(&parts), "Title\n\nDesc\n\nk: v");
+        assert!(!addressed);
+
+        let silent = discord_message(false, "", vec![embed("image", Some("nope"), None, &[])], None);
+        assert!(heard(&silent, me).is_none(), "a non-rich embed says nothing");
+    }
+
+    #[test]
+    fn a_bots_message_is_never_heard_even_for_its_embeds() {
+        let me: Id<UserMarker> = Id::new(1);
+        let rich = embed("rich", Some("Title"), None, &[]);
+        let message = discord_message(true, "", vec![rich], None);
+        assert!(heard(&message, me).is_none());
+    }
+
+    #[test]
+    fn an_edit_arrives_once_per_edit_time_under_its_own_id() {
+        let me: Id<UserMarker> = Id::new(1);
+        let edited = 1_700_000_000_000_000i64;
+        let mut seen = Seen::default();
+        let message = discord_message(false, "fixed", vec![], Some(edited));
+        match updated_arrival(&message, me, &mut seen) {
+            Some(Updated::Edit {
+                parts,
+                addressed,
+                message_id,
+            }) => {
+                assert_eq!(message_id, format!("#7/42@{edited}"));
+                assert_eq!(text_of(&parts), "fixed");
+                assert!(!addressed);
+            }
+            Some(Updated::Preview { .. }) | None => panic!("an edit is a person arrival"),
+        }
+        assert!(
+            updated_arrival(&message, me, &mut seen).is_none(),
+            "the same edit resent is not a second arrival"
+        );
+        let again = discord_message(false, "fixed again", vec![], Some(edited + 1));
+        assert!(
+            matches!(updated_arrival(&again, me, &mut seen), Some(Updated::Edit { .. })),
+            "a later edit is a new arrival"
+        );
+        let bots = discord_message(true, "fixed", vec![], Some(edited + 2));
+        assert!(
+            updated_arrival(&bots, me, &mut seen).is_none(),
+            "a bot's edit is dropped"
+        );
+    }
+
+    #[test]
+    fn a_preview_arrives_once_with_only_the_embed_text_and_a_pin_is_nothing() {
+        let me: Id<UserMarker> = Id::new(1);
+        let mut seen = Seen::default();
+        let rich = embed("rich", Some("Title"), Some("Desc"), &[("k", "v")]);
+        let message = discord_message(false, "https://example.invalid", vec![rich], None);
+        match updated_arrival(&message, me, &mut seen) {
+            Some(Updated::Preview { parts, message_id }) => {
+                assert_eq!(message_id, "#7/42:preview");
+                assert_eq!(
+                    text_of(&parts),
+                    "Title\n\nDesc\n\nk: v",
+                    "the heard content is not repeated"
+                );
+            }
+            Some(Updated::Edit { .. }) | None => panic!("a preview is an overheard arrival"),
+        }
+        assert!(
+            updated_arrival(&message, me, &mut seen).is_none(),
+            "one preview per message"
+        );
+        let pin = discord_message(false, "hi", vec![], None);
+        assert!(
+            updated_arrival(&pin, me, &mut seen).is_none(),
+            "no edit, no embeds: nothing"
+        );
+        let bots = discord_message(true, "", vec![embed("rich", Some("T"), None, &[])], None);
+        assert!(
+            updated_arrival(&bots, me, &mut seen).is_none(),
+            "a bot's preview is dropped"
         );
     }
 }
