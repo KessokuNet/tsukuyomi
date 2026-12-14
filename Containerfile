@@ -24,8 +24,9 @@
 # toolserver resolves tools' paths against that directory on its own filesystem — so a tools
 # container without the mount runs every tool in the image's empty /workspace.
 #
-# Three binaries, one image: `tsukuyomi` is the bot (ENTRYPOINT under tini; `run` by default,
-# `migrate` for the schema), `tsukuyomi-toolserver` is the machine's tools, JSON over a unix
+# Three binaries, one image: `tsukuyomi` is the bot (the entrypoint applies the baked-in
+# schema migrations, then execs it under tini; `run` by default, `migrate` still runs
+# standalone), `tsukuyomi-toolserver` is the machine's tools, JSON over a unix
 # socket, and `tsukuyomi-acp` bridges an ACP client to a bot web place. The toolserver and
 # acp containers override the entrypoint, as below. A
 # deployment runs both from this image with a shared /run/tsukuyomi, which is where each looks
@@ -36,8 +37,6 @@
 #   -v $PWD/bot:/workspace:z \
 #   --entrypoint /usr/local/bin/tsukuyomi-toolserver tsukuyomi \
 #   --socket /run/tsukuyomi/tsukuyomi-tools.sock
-# podman run --rm -v $PWD/tsukuyomi.toml:/etc/tsukuyomi/tsukuyomi.toml:Z,ro \
-#   --env-file .env tsukuyomi migrate
 # podman run -d --name tsukuyomi -v tsukuyomi-run:/run/tsukuyomi \
 #   -v $PWD/tsukuyomi.toml:/etc/tsukuyomi/tsukuyomi.toml:Z,ro -v $PWD/bot:/workspace:z \
 #   --env-file .env tsukuyomi
@@ -46,9 +45,11 @@
 # A sketch, not a run of one: the store, the bot folder and a `.env` naming the credential are
 # the caller's. Two things here were settled by building and running the image, not by reading
 # it. The toolserver is a second binary rather than a subcommand, so it takes `--entrypoint` —
-# `tsukuyomi tsukuyomi-toolserver` answers "unrecognized subcommand". And the schema gets a
-# container of its own, because a container keeps the command it was created with, so
-# `podman start` on the one that migrated would migrate again instead of running the bot. The
+# `tsukuyomi tsukuyomi-toolserver` answers "unrecognized subcommand". And the entrypoint
+# migrates before `run`: the ledger makes re-applying an unchanged schema a no-op, and a
+# failed migration stops the start rather than serving against a mismatched schema — so
+# no separate migrate container is needed (one keeps the command it was created with, so
+# `podman start` on it would migrate again instead of running the bot). The
 # bind mounts carry `:Z` for the reason above — except the bot folder, which takes the shared
 # `:z` because both containers read it: a container mounting it with the private `:Z` after the
 # other had already done so left the first unable to read it (`Permission denied`), checked
@@ -218,6 +219,8 @@ RUN useradd --system --uid 10001 --create-home --home-dir /home/tsukuyomi --shel
 COPY --from=build /out/tsukuyomi /usr/local/bin/tsukuyomi
 COPY --from=build /out/tsukuyomi-toolserver /usr/local/bin/tsukuyomi-toolserver
 COPY --from=build /out/tsukuyomi-acp /usr/local/bin/tsukuyomi-acp
+COPY entrypoint.sh /usr/local/bin/tsukuyomi-entrypoint
+RUN chmod 0755 /usr/local/bin/tsukuyomi-entrypoint
 
 ENV TSUKUYOMI_CONFIG=/etc/tsukuyomi/tsukuyomi.toml \
     XDG_RUNTIME_DIR=/run/tsukuyomi \
@@ -240,9 +243,10 @@ LABEL org.opencontainers.image.title="tsukuyomi" \
       org.opencontainers.image.revision="${GIT_SHA}" \
       org.opencontainers.image.version="${VERSION}"
 
-# tini as PID 1 reaps zombies from the tools the toolserver spawns; `run` unless the caller
-# says otherwise, so the common case needs no arguments. `migrate` is the other one worth
-# knowing: it applies the schema the binary carries. The toolserver and acp containers
+# The entrypoint script applies the baked-in schema migrations, then execs tini as PID 1
+# (reaping zombies from the tools the toolserver spawns) running `run` unless the caller
+# says otherwise, so the common case needs no arguments. `migrate` passes through the
+# script untouched and applies the schema on its own. The toolserver and acp containers
 # override the entrypoint with their own binary (see the header).
-ENTRYPOINT ["tini", "--", "tsukuyomi"]
+ENTRYPOINT ["/usr/local/bin/tsukuyomi-entrypoint"]
 CMD ["run"]
