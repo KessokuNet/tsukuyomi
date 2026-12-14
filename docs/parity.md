@@ -248,7 +248,7 @@ And one working rule, in `AGENTS.md`: one cargo job at a time, through pueue.
 | `init`, `login`, bot creation | provider tokens named by `env` or `file` | Absent — not needed: one agent runs on this deployment by design
 | `service install/restart/logs`, systemd units | none | Absent |
 | Hot reload on signal (SIGWINCH/SIGHUP) | `bot::run_bot` signal arms + `reload_config`: re-reads `.env` and the config file as startup does, refuses a broken file whole (running config untouched), applies the `RUST_LOG` tracing filter live, and logs changed file sections as restart-required (`Config::restart_required`); Quadlet/bare-metal `ExecReload` wiring in `docs/spec.md` | Runs at the seam — unit-tested (`bot::tests`); no live signal smoke against a running bot |
-| Pull deploy with rollback | none | Absent — not applicable: CI builds and pushes OCI images (`.forgejo/workflows/oci.yml`); deploy/rollback remain host scripts, not bot code
+| Pull deploy with rollback | `scripts/deploy-toolserver.sh` installs the toolserver from the single-file OCI artifact `kessokunet/tsukuyomi-toolserver` (pull, extract, atomic install, restart `tsukuyomi-tools.service`, `.bak` rollback); the bot container still deploys by host steps (pull-on-start) | Partial — the toolserver arm is scripted as above; the bot container still deploys by host steps, not bot code |
 | Traces and spans | `trace`/`span` rows (0004) written per episode by a filtering
 `tracing-subscriber` layer (`tracing.rs`: `TraceLayer` admits only
 `tsukuyomi::trace*` targets and sites emit spans/events under it — a `turn`

@@ -1,0 +1,36 @@
+# syntax=docker/dockerfile:1
+#
+# Single-file OCI artifact carrying only the tsukuyomi-toolserver binary.
+#
+# Who builds it: .forgejo/workflows/oci.yml, in the same `image` job that
+# builds and pushes the full tsukuyomi image, FROM that just-pushed image
+# (TOOLSERVER_IMAGE=.../tsukuyomi:sha-<7> — never :latest, so the artifact
+# always matches its own run's build). No recompilation: the binary is
+# copied out of the image built seconds earlier. The artifact is published
+# as registry.chi1.cappuchino.xyz/kessokunet/tsukuyomi-toolserver with the
+# same tags as the main image (sha-<7> always, X.Y.Z on a v* tag, latest
+# only on main).
+#
+# How it is installed on a host: scripts/deploy-toolserver.sh pulls this
+# artifact, extracts /tsukuyomi-toolserver with `podman create`/`podman cp`,
+# installs it atomically, and restarts the host service. The binary is meant
+# to run on the host, not in this image.
+#
+# Why scratch + ENTRYPOINT: scratch keeps the artifact to the one file (no
+# loader, no rootfs to maintain), and the ENTRYPOINT is required or
+# `podman create` refuses the image — create/cp extraction is the whole
+# point, and the binary cannot run from scratch.
+ARG TOOLSERVER_IMAGE=registry.chi1.cappuchino.xyz/kessokunet/tsukuyomi:latest
+FROM ${TOOLSERVER_IMAGE} AS src
+FROM scratch
+COPY --from=src /usr/local/bin/tsukuyomi-toolserver /tsukuyomi-toolserver
+# Provenance, from build args (CI passes both; a plain local build leaves them empty):
+#   podman build -f Containerfile.toolserver --build-arg GIT_SHA=$(git rev-parse HEAD) --build-arg VERSION=0.1.0 .
+ARG GIT_SHA=""
+ARG VERSION=""
+LABEL org.opencontainers.image.title="tsukuyomi-toolserver" \
+      org.opencontainers.image.description="Single-file OCI artifact carrying the tsukuyomi-toolserver binary at /tsukuyomi-toolserver; extract it on the host (scripts/deploy-toolserver.sh), do not run it from scratch." \
+      org.opencontainers.image.source="https://git.cappuchino.xyz/KessokuNet/tsukuyomi" \
+      org.opencontainers.image.revision="${GIT_SHA}" \
+      org.opencontainers.image.version="${VERSION}"
+ENTRYPOINT ["/tsukuyomi-toolserver"]

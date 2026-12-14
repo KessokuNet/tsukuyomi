@@ -1,6 +1,10 @@
 # CI for the image: check the tree, then build the OCI image and publish it
-# to Zot (registry.chi1.cappuchino.xyz/kessokunet/tsukuyomi). Deploying and
-# rolling back remain host scripts (docs/parity.md, Operations).
+# to Zot (registry.chi1.cappuchino.xyz/kessokunet/tsukuyomi), plus the
+# single-file toolserver artifact
+# (registry.chi1.cappuchino.xyz/kessokunet/tsukuyomi-toolserver, from
+# Containerfile.toolserver built off the just-pushed image) whose tags
+# mirror the main image's. Deploying and rolling back remain host scripts
+# (docs/parity.md, Operations).
 #
 # Runners: the cluster's self-hosted kit/pup (labels self-hosted/linux/
 # fedora, default job image forgejo-ci:fedora45). There is no ubuntu-latest
@@ -264,6 +268,60 @@ jobs:
               -H 'Accept: application/vnd.oci.image.manifest.v1+json' \
               "https://$registry/v2/$repo/manifests/$tag"
             echo "verified $IMAGE:$tag in $registry"
+          done
+
+      # The single-file toolserver artifact: derived from the image just
+      # pushed above (TOOLSERVER_IMAGE=$IMAGE:sha-$short, never :latest, so
+      # the artifact always matches this run's build) — no recompilation.
+      # Tags mirror the main image's; installed on hosts by
+      # scripts/deploy-toolserver.sh (see Containerfile.toolserver).
+      - name: Build and push the toolserver artifact
+        env:
+          PUSH_LATEST: ${{ github.ref == 'refs/heads/main' }}
+        run: |
+          set -euo pipefail
+          short=$(git rev-parse --short=7 HEAD)
+          long=$(git rev-parse HEAD)
+          version=""
+          artifact="${IMAGE}-toolserver"
+          tags="$artifact:sha-$short"
+          if [ "${GITHUB_REF_TYPE:-}" = tag ]; then
+            version=${GITHUB_REF_NAME#v}
+            tags="$tags $artifact:$version"
+          fi
+          if [ "$PUSH_LATEST" = "true" ]; then
+            tags="$tags $artifact:latest"
+            echo "Publishing $artifact:sha-$short and :latest"
+          else
+            echo "Publishing $artifact:sha-$short only: not main, so :latest stays where it is"
+          fi
+          set -- $tags
+          primary=$1; shift
+          podman build -f Containerfile.toolserver \
+            --build-arg TOOLSERVER_IMAGE="$IMAGE:sha-$short" \
+            --build-arg GIT_SHA="$long" \
+            --build-arg VERSION="$version" \
+            --tag "$primary" \
+            .
+          for tag in "$@"; do
+            podman tag "$primary" "$tag"
+          done
+          for tag in "$primary" "$@"; do
+            podman push "$tag"
+          done
+          # Verify against the registry API exactly as for the main image
+          # above (podman manifest inspect rejects single-image manifests).
+          registry=${artifact%%/*}
+          repo=${artifact#*/}
+          verify_tags="sha-$short"
+          if [ "$PUSH_LATEST" = "true" ]; then
+            verify_tags="$verify_tags latest"
+          fi
+          for tag in $verify_tags; do
+            curl -fsS -o /dev/null \
+              -H 'Accept: application/vnd.oci.image.manifest.v1+json' \
+              "https://$registry/v2/$repo/manifests/$tag"
+            echo "verified $artifact:$tag in $registry"
           done
 
       - name: forget the credentials

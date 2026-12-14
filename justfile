@@ -28,6 +28,13 @@ oci:
     env -u TMPDIR pueue add -- 'scripts/build-image.sh tsukuyomi:local > ~/.cache/oci.log 2>&1; echo "exit=$?" >> ~/.cache/oci.log'
     @echo "queued — follow with: pueue status && tail -f ~/.cache/oci.log"
 
+# Install the toolserver on kaguya from its single-file OCI artifact: copy the deploy
+# script to the host's libexec dir and run it there for the given tag (default latest),
+# e.g. `just deploy-toolserver sha-790f068`. Foreground ssh — a host install, not a build.
+deploy-toolserver tag="latest":
+    scp -p scripts/deploy-toolserver.sh kaguya@kaguya.chi1.cappuchino.xyz:~/.local/libexec/tsukuyomi/deploy-toolserver.sh
+    ssh kaguya@kaguya.chi1.cappuchino.xyz "~/.local/libexec/tsukuyomi/deploy-toolserver.sh {{tag}}"
+
 build:
     cargo build --workspace
 
