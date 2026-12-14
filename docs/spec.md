@@ -43,7 +43,10 @@ and migration runner, an ACP bridge into the bot, and a running A2A harness: `ts
 plugs every platform (`crates/tsukuyomi/src/platforms/`) into a wire of its own
 (`crates/tsukuyomi/src/wire.rs`), every `contextId` is a channel with its own task in the
 hub, and channels run their turns concurrently. The terminal and Discord (twilight; DMs and
-mentions) are in-process wires; `[a2a]` adds the HTTP wire on the SDK's JSON-RPC and REST
+mentions) are in-process wires; on (re)connect Discord backfills each known place — a
+context with stored arrivals — from its newest stored arrival id, oldest first, under a
+per-channel high-water mark the live path shares; a place never heard in has no watermark
+and is not enumerated. `[a2a]` adds the HTTP wire on the SDK's JSON-RPC and REST
 bindings, with OpenAI's `/v1` (models, Chat Completions, Responses) on the same listener.
 A turn that someone watches streams from the model: rig's provider stream, its fragments
 out on A2A `message/stream` and `/v1` SSE as they are produced. The agent has the channel
