@@ -164,7 +164,7 @@ pub enum Role {
 pub enum FileSource {
     /// The bytes themselves.
     Bytes(Vec<u8>),
-    /// A URI (a Discord attachment's CDN URL, say) naming the bytes.
+    /// A URI (a non-image attachment's URL, say) naming the bytes.
     Uri(String),
 }
 

@@ -1,0 +1,14 @@
+when:
+  path: /v1/decisions
+  method: POST
+  query_param: []
+  header:
+  - name: content-type
+    value: application/json
+  body: '{"model":"gpt-decisions","input":"{\"situation\":\"a team chat message just arrived\",\"urgent\":true}","questions":[{"type":"predicate","name":"is_urgent","instructions":"Is this urgent?\n\nTrue means: it needs action today\nFalse means: it can wait"},{"type":"choice","name":"route","instructions":"What should happen?","choices":[{"value":"reply","description":"answer now"},{"value":"schedule","description":"send it later today"},{"value":"ignore"}]},{"type":"score","name":"importance","instructions":"How important is it?","levels":[{"label":"low","description":"can wait"},{"label":"medium","description":"later today"},{"label":"high"}]}]}'
+then:
+  status: 200
+  header:
+  - name: content-type
+    value: application/json
+  body: '{"model":"gpt-decisions","answers":[{"name":"is_urgent","type":"predicate","probability":0.87},{"name":"route","type":"choice","choice":"schedule","confidence":0.7,"probabilities":[{"value":"reply","probability":0.2},{"value":"schedule","probability":0.7},{"value":"ignore","probability":0.1}]},{"name":"importance","type":"score","score":1.6,"confidence":0.7,"probabilities":[{"label":"low","value":0,"probability":0.1},{"label":"medium","value":1,"probability":0.2},{"label":"high","value":2,"probability":0.7}]}],"usage":{"input_tokens":312,"output_tokens":4}}'

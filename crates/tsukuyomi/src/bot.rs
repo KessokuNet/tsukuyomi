@@ -44,7 +44,7 @@ use crate::channels::{Debounce, Hub, Inbox};
 use crate::clock::{Backend, Poster, Scheduler};
 use crate::config::{ApiType, Config, ExtractSetting, JudgeSetting, SchedulerBackend};
 use crate::context_tools::ContextTools;
-use crate::decision::DecisionTools;
+use crate::decision::{ClassifierDecider, Decider, DecisionTools};
 use crate::embed::{Embed, Embedder, sweep};
 use crate::extract::Extractor;
 use crate::form_tools::FormTools;
@@ -295,8 +295,15 @@ async fn run_bot(
     let tools: Arc<dyn tsukuyomi_core::ToolHost> = Arc::new(
         crate::platforms::a2a_client::A2aTools::new(config.a2a_peers()?, tools),
     );
-    // The toy `decision` profile beside them: deterministic heuristics, no model.
-    let tools: Arc<dyn tsukuyomi_core::ToolHost> = Arc::new(DecisionTools::new(tools));
+    // The `decision` tool beside them, when the judge's classifier can
+    // answer it — the real decider, over the same profile, token and
+    // endpoint the judge is built from below. With no classifier
+    // configured ([`decider`]) it is not advertised at all, rather than
+    // served by the toy as if it were a model verdict.
+    let tools: Arc<dyn tsukuyomi_core::ToolHost> = match decider(config)? {
+        Some(decider) => Arc::new(DecisionTools::new(tools).with_decider(decider)),
+        None => tools,
+    };
     // A kept artifact posted in chat as a file beside them: `attach` over
     // the bucket store and the shared poster above, so a file the model kept
     // with `artifact_put` can ride a message of its own at a place.
@@ -743,6 +750,62 @@ fn judge(config: &Config, main: &Arc<dyn tsukuyomi_core::Model>) -> Result<Optio
     Ok(Some(judge))
 }
 
+/// Who answers the `decision` tool's questions, from the same configuration
+/// the judge is built from ([`judge`]): `[judge]` naming a classifier
+/// profile (`typesafe_system_one` or `openai_decisions`) gives a
+/// [`ClassifierDecider`] over that profile's provider token (via
+/// [`Config::provider_token`], the judge's own resolution — no second
+/// credential surface), model and endpoint, named `<profile>/<model>`
+/// exactly as the judge is. Anything else — judge `off`, judge `main`, or a
+/// language profile judging as a chat model — has no classifier route, and
+/// gives `None`: [`run_bot`] then does not advertise the tool at all. A
+/// chat judge could be prompted into numbers, but that bespoke
+/// related/respond shape is not a typed decider, and inventing one there
+/// would serve probability-shaped text as a classifier's verdict; the toy
+/// decider stays only where explicitly constructed (tests), never here.
+fn decider(config: &Config) -> Result<Option<Arc<dyn Decider>>> {
+    let setting = config.judge()?;
+    let decider = decider_for(&setting, &|provider| config.provider_token(provider))?;
+    match &decider {
+        Some(decider) => tracing::info!(
+            model = decider.source(),
+            "the decision tool answers through the judge's classifier"
+        ),
+        None => {
+            tracing::info!("no classifier judge configured: the decision tool is not advertised")
+        }
+    }
+    Ok(decider)
+}
+
+/// [`decider`]'s choice, with the token lookup supplied so the assembly
+/// seam can be tested without the process environment (as
+/// `Config::provider_token_with` does for the resolution itself).
+fn decider_for(
+    setting: &JudgeSetting,
+    token: &dyn Fn(&str) -> Result<String>,
+) -> Result<Option<Arc<dyn Decider>>> {
+    let JudgeSetting::Profile { profile, .. } = setting else {
+        return Ok(None);
+    };
+    let name = format!("{}/{}", profile.profile, profile.model);
+    Ok(match profile.api_type {
+        ApiType::TypesafeSystemOne => Some(Arc::new(ClassifierDecider::system_one(
+            token(profile.provider)?,
+            profile.model,
+            profile.endpoint,
+            name,
+        ))),
+        ApiType::OpenaiDecisions => Some(Arc::new(ClassifierDecider::decisions(
+            token(profile.provider)?,
+            profile.model,
+            profile.endpoint,
+            name,
+        ))),
+        _ => None,
+    })
+}
+
 /// The pass that reads each answered turn back, when `[memory].extract` names a model.
 ///
 /// `main` is the bot's own; a profile may be a cheaper one, which is what the pass is for.
@@ -987,5 +1050,65 @@ mod tests {
             Reload::Applied(groups) => assert_eq!(groups, ["store"]),
             Reload::Rejected(why) => panic!("a good file was rejected: {why}"),
         }
+    }
+
+    /// The assembly seam for the `decision` tool: the judge's classifier
+    /// profile (either classifier wire) gives the real decider, named as
+    /// the judge is (`<profile>/<model>`); judge off, judge `main`, and a
+    /// language-profile (chat) judge give none, so `run_bot` advertises no
+    /// `decision` tool rather than the toy wearing a model's clothes. The
+    /// token lookup is faked, as in `Config::provider_token_with`'s tests:
+    /// which provider it is asked for is part of what is pinned.
+    #[test]
+    fn the_decider_is_the_judge_classifier_or_none() {
+        let config = |text: &str| -> Config { toml::from_str(text).expect("the file parses") };
+        let asked: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        let token = |provider: &str| -> Result<String> {
+            asked.lock().unwrap().push(provider.to_string());
+            Ok("token".to_string())
+        };
+        let source_of = |text: &str| -> Option<String> {
+            let resolved = config(text);
+            let setting = resolved.judge().expect("the judge resolves");
+            decider_for(&setting, &token)
+                .expect("the decider resolves")
+                .map(|decider| decider.source().to_string())
+        };
+        let classifier = |api_type: &str, model: &str| {
+            format!(
+                "[provider.p]\napi_type = \"{api_type}\"\nenv = \"T\"\n\
+                 [profiles.j]\nprovider = \"p\"\nmodel = \"{model}\"\n\
+                 [judge]\nmodel = \"j\"\n"
+            )
+        };
+        // Prod's shape: a System One profile behind an OpenRouter-style
+        // route — the decider is that classifier, under the judge's name.
+        assert_eq!(
+            source_of(&classifier("typesafe_system_one", "jev-1.14")).as_deref(),
+            Some("j/jev-1.14")
+        );
+        assert_eq!(
+            source_of(&classifier("openai_decisions", "gpt-decisions")).as_deref(),
+            Some("j/gpt-decisions")
+        );
+        assert_eq!(
+            asked.lock().unwrap().as_slice(),
+            ["p".to_string(), "p".to_string()]
+        );
+        // No classifier route: nothing is asked for, and nothing answers.
+        assert_eq!(
+            source_of(&classifier("openai_chat", "some-chat-model")),
+            None
+        );
+        let main_judge = "[provider.p]\napi_type = \"openai_chat\"\nenv = \"T\"\n\
+                        [profiles.main]\nprovider = \"p\"\nmodel = \"m\"\n\
+                        [judge]\nmodel = \"main\"\n";
+        assert_eq!(source_of(main_judge), None);
+        assert_eq!(source_of(""), None);
+        assert_eq!(
+            asked.lock().unwrap().len(),
+            2,
+            "no token asked where no classifier"
+        );
     }
 }

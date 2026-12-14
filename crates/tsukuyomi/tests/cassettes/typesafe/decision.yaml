@@ -1,0 +1,14 @@
+when:
+  path: /v1/systemone
+  method: POST
+  query_param: []
+  header:
+  - name: content-type
+    value: application/json
+  body: '{"model":"jev-latest","state":{"situation":"a team chat message just arrived","urgent":true},"questions":{"is_urgent":{"type":"noul","instructions":"Is this urgent?","criteria":{"true":"it needs action today","false":"it can wait"}},"route":{"type":"choice","instructions":"What should happen?","criteria":{"reply":"answer now","schedule":"send it later today","ignore":null}},"importance":{"type":"score","instructions":"How important is it?","criteria":[{"label":"low","description":"can wait"},{"label":"medium","description":"later today"},{"label":"high"}]}}}'
+then:
+  status: 200
+  header:
+  - name: content-type
+    value: application/json
+  body: '{"model":"jev-latest","answers":{"is_urgent":{"type":"noul","noul":0.87},"route":{"type":"choice","choice":"schedule","confidence":0.7,"probabilities":{"reply":0.2,"schedule":0.7,"ignore":0.1}},"importance":{"type":"score","score":1.6,"confidence":0.7,"legend":{"0":{"label":"low","description":"can wait"},"1":{"label":"medium","description":"later today"},"2":{"label":"high"}},"probabilities":{"0":0.1,"1":0.2,"2":0.7}}},"usage":{"input_tokens":312,"output_tokens":20}}'

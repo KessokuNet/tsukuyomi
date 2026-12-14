@@ -4,19 +4,33 @@
 //! (`predicate`, `choice`, `score`), a response of typed answers — minus the
 //! low-level wire stuff: token, model, endpoint, HTTP. The `type` field stays:
 //! it is part of the output-type contract, not plumbing. Any question may also
-//! come back as a `refusal` from the real API; the toy below never refuses.
+//! come back as a `refusal` on the OpenAI Decisions route; that surfaces as a
+//! tool error naming the question, never as a fabricated probability.
 //!
-//! For now the decider behind the tool is [`ToyDecider`]: deterministic
-//! probabilities from an inline FNV hash, a stand-in that makes the tool a
-//! stable test fixture. [`DecisionTools::with_decider`] is the seam where the
-//! real Decisions client gets wired later, without changing the model-facing
-//! schema. The output carries `"source": "toy"` until then.
+//! The decider behind the tool in production is [`ClassifierDecider`]: the
+//! same classifier the judge is built from (`[judge]`'s profile — TypeSafe
+//! System One through `rig-typesafeai`, or OpenAI's Decisions API through
+//! [`crate::decisions`]), constructed in `bot.rs` from that profile's
+//! provider token, model and endpoint, and named in the output's `source`.
+//! Both wires answer all three question types natively, in one evaluation.
+//! [`ToyDecider`] — deterministic probabilities from an inline FNV hash —
+//! remains only where it is explicitly constructed (`DecisionTools::new`,
+//! tests and fixtures): the bot assembly never installs it, and where no
+//! classifier is configured the tool is not advertised at all (see
+//! `bot::decider`).
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use rig_typesafeai::types::{Answer as JevAnswer, Question as JevQuestion};
+use rig_typesafeai::{DynamicQuery, Evaluate, JevConfig};
 use serde_json::{Map, Value, json};
 use tsukuyomi_core::{Error, Result, ToolDef, ToolHost};
+
+use crate::decisions::{
+    DecisionsConfig, Predicate as DecisionsPredicate, Question as DecisionsQuestion,
+};
 
 /// One typed question about the input, normalized from the tool's arguments.
 #[derive(Debug, Clone)]
@@ -48,24 +62,29 @@ pub enum Answered {
 
 /// What answers the questions: one typed answer per question, in order.
 ///
-/// The seam for the real thing: a decider over `crate::decisions`' client (see
-/// the follow-up noted on [`DecisionTools::with_decider`]), swapped in behind
-/// the same model-facing schema.
+/// Implementations answer through a real classifier ([`ClassifierDecider`])
+/// or, where explicitly constructed for a test fixture, deterministically
+/// ([`ToyDecider`]); either way a failure is an `Err` the model reads, never
+/// a number invented to fill the shape.
 #[async_trait]
 pub trait Decider: Send + Sync {
     /// The answer to each question, aligned with `questions` by position.
     async fn answers(&self, input: &Value, questions: &[Question]) -> Result<Vec<Answered>>;
 
-    /// What honestly produced these numbers, named in the output.
+    /// What honestly produced these numbers, named in the output and the
+    /// tool's description.
     fn source(&self) -> &str {
         "toy"
     }
 }
 
-/// The stand-in decider: probabilities hashed deterministically from the input
-/// and the question (and, for choice/score, each option), so the same call
-/// always yields the same answers. Predicates land in 0.05..=0.95; discrete
-/// distributions are normalized weights and sum to 1 in the output.
+/// The explicit-fixture decider: probabilities hashed deterministically from
+/// the input and the question (and, for choice/score, each option), so the
+/// same call always yields the same answers. Predicates land in 0.05..=0.95;
+/// discrete distributions are normalized weights and sum to 1 in the output.
+/// Only where explicitly constructed (`DecisionTools::new`, tests): the bot
+/// assembly never installs it, so its `source: "toy"` is never served as a
+/// real verdict.
 pub struct ToyDecider;
 
 #[async_trait]
@@ -74,12 +93,10 @@ impl Decider for ToyDecider {
         Ok(questions
             .iter()
             .map(|question| match &question.kind {
-                Kind::Predicate { yes, no } => Answered::Predicate(toy_probability(
-                    &format!(
-                        "{input}\n{}\n{}\n{yes}\n{no}",
-                        question.name, question.instructions
-                    ),
-                )),
+                Kind::Predicate { yes, no } => Answered::Predicate(toy_probability(&format!(
+                    "{input}\n{}\n{}\n{yes}\n{no}",
+                    question.name, question.instructions
+                ))),
                 Kind::Choice { values } => Answered::Choice(
                     values
                         .iter()
@@ -109,6 +126,278 @@ impl Decider for ToyDecider {
     }
 }
 
+/// The real decider: the judge's classifier, answering through whichever
+/// wire the judge's profile names. One evaluation carries every question —
+/// both wires are native in all three shapes, so nothing is decomposed into
+/// per-option predicates:
+///
+/// * System One (Jev, through `rig-typesafeai`) speaks `noul` (yes/no with
+///   `true`/`false` criteria), `choice` (criteria keyed by value) and
+///   `score` (positional criteria) — [`DynamicQuery`] sends a runtime mix
+///   of the three in one call and validates each answer against its
+///   question (`rig-typesafeai`'s types: a choice's distribution over its
+///   labels, a score's over its level indices with a legend echoing the
+///   criteria sent).
+/// * OpenAI's Decisions API speaks the tool's own three types against
+///   [`crate::decisions`]' wire, refusals included.
+///
+/// `source` is the name the judge is known by (`<profile>/<model>`), the
+/// same string its log line carries, so a tool answer and a judge verdict
+/// from one model read alike.
+pub struct ClassifierDecider {
+    backend: Backend,
+    source: String,
+}
+
+/// Which classifier wire a [`ClassifierDecider`] sends through.
+enum Backend {
+    /// TypeSafe System One (Jev, or Kev/OpenRouter on the same wire).
+    SystemOne(Box<rig_core::driver::Model<JevConfig>>),
+    /// OpenAI's Decisions API.
+    Decisions(Box<rig_core::driver::Model<DecisionsConfig>>),
+}
+
+impl ClassifierDecider {
+    /// System One as decider: `model` at `base` (TypeSafe's API when `None`),
+    /// named `source` in answers. The same construction `Judge::system_one`
+    /// makes for the judge, from the same resolved profile.
+    pub fn system_one(
+        token: String,
+        model: &str,
+        base: Option<&str>,
+        source: impl Into<String>,
+    ) -> Self {
+        let mut config = JevConfig::new(token).model(model);
+        if let Some(base) = base {
+            config = config.with_endpoint(format!("{}/systemone", base.trim_end_matches('/')));
+        }
+        Self {
+            backend: Backend::SystemOne(Box::new(config.client().evaluation())),
+            source: source.into(),
+        }
+    }
+
+    /// OpenAI's Decisions API as decider: `model` at `base` (OpenAI's API
+    /// when `None`), named `source` in answers. The same construction
+    /// `Judge::decisions` makes for the judge, from the same resolved profile.
+    pub fn decisions(
+        token: String,
+        model: &str,
+        base: Option<&str>,
+        source: impl Into<String>,
+    ) -> Self {
+        Self {
+            backend: Backend::Decisions(Box::new(
+                DecisionsConfig::new(token, model, base).client(),
+            )),
+            source: source.into(),
+        }
+    }
+}
+
+#[async_trait]
+impl Decider for ClassifierDecider {
+    async fn answers(&self, input: &Value, questions: &[Question]) -> Result<Vec<Answered>> {
+        match &self.backend {
+            Backend::SystemOne(model) => {
+                let definitions = systemone_questions(questions);
+                if definitions.len() != questions.len() {
+                    // A name repeated would collapse in the map and answer
+                    // both questions with one evaluation's answer.
+                    return Err(Error::Tool("question names must be unique".to_string()));
+                }
+                let query = DynamicQuery::new(definitions).map_err(classifier_failed)?;
+                let answers = model
+                    .evaluate(input, query)
+                    .await
+                    .map_err(classifier_failed)?
+                    .answers;
+                answered_from_systemone(questions, &answers)
+            }
+            Backend::Decisions(model) => {
+                let request = crate::decisions::Request {
+                    state: input.clone(),
+                    questions: questions.iter().map(decisions_question).collect(),
+                };
+                let response = model.call(request).await.map_err(classifier_failed)?;
+                questions
+                    .iter()
+                    .map(|question| answered_from_decisions(question, &response))
+                    .collect()
+            }
+        }
+    }
+
+    fn source(&self) -> &str {
+        &self.source
+    }
+}
+
+/// A classifier's failure, as a tool error the model can read and act on:
+/// the reason, never a fabricated probability.
+fn classifier_failed(error: impl std::fmt::Display) -> Error {
+    Error::Tool(format!("the decider's classifier failed: {error}"))
+}
+
+/// The questions as System One takes them, keyed by name for one
+/// [`DynamicQuery`] evaluation: a predicate is a `noul` whose `true`/`false`
+/// criteria say what yes and no mean (as the judge sends it); a choice's
+/// criteria are keyed by value, each carrying its description (`null` when
+/// it has none, as `rig-typesafeai`'s own `Choice` sends); a score's criteria
+/// are positional, each level as a `{label, description}` object (the
+/// description omitted when the level has none) — the reply's legend echoes
+/// exactly this, which is how the level comes back identified.
+fn systemone_questions(questions: &[Question]) -> BTreeMap<String, JevQuestion> {
+    questions
+        .iter()
+        .map(|question| {
+            let instructions = Value::String(question.instructions.clone());
+            let definition = match &question.kind {
+                Kind::Predicate { yes, no } => JevQuestion::Noul {
+                    instructions,
+                    criteria: Some(BTreeMap::from([
+                        ("true".to_string(), Value::String(yes.clone())),
+                        ("false".to_string(), Value::String(no.clone())),
+                    ])),
+                },
+                Kind::Choice { values } => JevQuestion::Choice {
+                    instructions,
+                    criteria: values
+                        .iter()
+                        .map(|(value, description)| {
+                            (
+                                value.clone(),
+                                (!description.is_empty())
+                                    .then(|| Value::String(description.clone())),
+                            )
+                        })
+                        .collect(),
+                },
+                Kind::Score { levels } => JevQuestion::Score {
+                    instructions,
+                    criteria: levels
+                        .iter()
+                        .map(|(label, description)| {
+                            let mut level = json!({ "label": label });
+                            if !description.is_empty() {
+                                level["description"] = json!(description);
+                            }
+                            level
+                        })
+                        .collect(),
+                },
+            };
+            (question.name.clone(), definition)
+        })
+        .collect()
+}
+
+/// System One's answers, in the questions' order and each distribution in
+/// its question's option order: the maps `rig-typesafeai` validates come
+/// back keyed by value (choice) and by zero-based level index (score), and
+/// the tool's rendering speaks in the order the model supplied.
+fn answered_from_systemone(
+    questions: &[Question],
+    answers: &BTreeMap<String, JevAnswer>,
+) -> Result<Vec<Answered>> {
+    questions
+        .iter()
+        .map(|question| {
+            let name = &question.name;
+            let answer = answers.get(name).ok_or_else(|| {
+                Error::Tool(format!("the decider's classifier did not answer `{name}`"))
+            })?;
+            let wrong_shape = || {
+                Error::Tool(format!(
+                    "the decider's classifier answered question `{name}` in the wrong shape"
+                ))
+            };
+            match (&question.kind, answer) {
+                (Kind::Predicate { .. }, JevAnswer::Noul { noul }) => {
+                    Ok(Answered::Predicate(*noul))
+                }
+                (Kind::Choice { values }, JevAnswer::Choice { probabilities, .. }) => values
+                    .iter()
+                    .map(|(value, _)| {
+                        probabilities.get(value).copied().ok_or_else(|| {
+                            Error::Tool(format!(
+                                "the decider's classifier gave question `{name}` no probability for `{value}`"
+                            ))
+                        })
+                    })
+                    .collect::<Result<Vec<f64>>>()
+                    .map(Answered::Choice),
+                (Kind::Score { levels }, JevAnswer::Score { probabilities, .. }) => (0..levels.len())
+                    .map(|index| {
+                        probabilities.get(&index.to_string()).copied().ok_or_else(|| {
+                            Error::Tool(format!(
+                                "the decider's classifier gave question `{name}` no probability for level {index}"
+                            ))
+                        })
+                    })
+                    .collect::<Result<Vec<f64>>>()
+                    .map(Answered::Score),
+                _ => Err(wrong_shape()),
+            }
+        })
+        .collect()
+}
+
+/// One question as OpenAI's Decisions API takes it, 1:1: a predicate keeps
+/// the judge's shape (what yes/no mean appended to its instructions, there
+/// being no criteria field), a choice and a score carry their options as
+/// supplied.
+fn decisions_question(question: &Question) -> DecisionsQuestion {
+    match &question.kind {
+        Kind::Predicate { yes, no } => DecisionsQuestion::Predicate(DecisionsPredicate::new(
+            &question.name,
+            &question.instructions,
+            yes,
+            no,
+        )),
+        Kind::Choice { values } => DecisionsQuestion::Choice(crate::decisions::Choice::new(
+            &question.name,
+            &question.instructions,
+            values.clone(),
+        )),
+        Kind::Score { levels } => DecisionsQuestion::Score(crate::decisions::Score::new(
+            &question.name,
+            &question.instructions,
+            levels.clone(),
+        )),
+    }
+}
+
+/// Decisions' answer to one question, in Answered shape: a refusal (or any
+/// other failure to answer in kind) is the reply's own reason, as a tool
+/// error.
+fn answered_from_decisions(
+    question: &Question,
+    response: &crate::decisions::Response,
+) -> Result<Answered> {
+    let name = &question.name;
+    match &question.kind {
+        Kind::Predicate { .. } => response
+            .probability(name)
+            .map(Answered::Predicate)
+            .map_err(Error::Tool),
+        Kind::Choice { values } => {
+            let values: Vec<String> = values.iter().map(|(value, _)| value.clone()).collect();
+            response
+                .choice_probabilities(name, &values)
+                .map(Answered::Choice)
+                .map_err(Error::Tool)
+        }
+        Kind::Score { levels } => {
+            let labels: Vec<String> = levels.iter().map(|(label, _)| label.clone()).collect();
+            response
+                .score_probabilities(name, &labels)
+                .map(Answered::Score)
+                .map_err(Error::Tool)
+        }
+    }
+}
+
 /// A predicate's probability of yes: hashed, bucketed to hundredths in
 /// 0.05..=0.95, so the toy reads like a probability and never claims certainty.
 fn toy_probability(text: &str) -> f64 {
@@ -127,7 +416,10 @@ pub struct DecisionTools {
 }
 
 impl DecisionTools {
-    /// The decision tool over `tools`, with the toy decider standing in.
+    /// The decision tool over `tools`, with the toy decider: deterministic
+    /// hash probabilities, `source: "toy"`. Explicitly a test fixture — the
+    /// bot assembly constructs the real decider with [`Self::with_decider`]
+    /// (or does not advertise the tool at all), never this.
     pub fn new(tools: Arc<dyn ToolHost>) -> Self {
         Self {
             tools,
@@ -135,10 +427,10 @@ impl DecisionTools {
         }
     }
 
-    /// The same tool, answering through `decider` instead of the toy. Where the
-    /// real Decisions-backed decider lands later (which first needs
-    /// `crate::decisions` extended past predicates — see its `Request`/`Answer`);
-    /// nothing about the tool's arguments or output changes when it does.
+    /// The same tool, answering through `decider` instead of the toy: the
+    /// production shape, with [`ClassifierDecider`] over the judge's
+    /// classifier. Nothing about the tool's arguments or output changes;
+    /// only `source` — and the honesty of the numbers — does.
     pub fn with_decider(mut self, decider: Arc<dyn Decider>) -> Self {
         self.decider = decider;
         self
@@ -147,28 +439,36 @@ impl DecisionTools {
     /// The name this host answers itself.
     const NAMES: [&'static str; 1] = ["decision"];
 
-    /// The `decision` tool, as the model sees it.
+    /// The `decision` tool, as the model sees it. The description names the
+    /// decider behind it (`source`), so what is advertised is what answers:
+    /// a classifier's probabilities in production, the toy's only where the
+    /// toy was explicitly constructed.
     fn definitions(&self) -> Vec<ToolDef> {
         vec![ToolDef::new(
             "decision",
-            "Ask typed questions about an input and get probability-shaped answers back: \
-             the Decisions API as a tool, minus its wire details (token, model, endpoint). \
-             input is any JSON the questions are about — text or arbitrary JSON evidence \
-             (state is accepted as an alias). questions is a non-empty array; each question \
-             has a unique name, instructions (prompt works too), and a type: predicate \
-             (default) for a yes/no probability — probability is the chance the condition \
-             is true, and yes/no strings may say what true/false mean; choice for one of \
-             supplied values — choices entries are {value, description} objects or plain \
-             strings, and the answer is the winning choice, its probability, the full \
-             distribution, and a confidence (include an \"other\" choice when the list \
-             might not cover the ground); score for ordered levels, lowest to highest — \
-             levels entries are {label, description} or plain strings, 2 to 10 of them, \
-             and the answer is the probability-weighted score between 0 and levels-1, \
-             with per-level probabilities and a confidence. Any question may instead come \
-             back as a refusal. Ask questions whose answers would actually change what \
-             you do. For now this is a deterministic toy stand-in for the Decisions API \
-             (source: \"toy\") — a structured way to get testable probability-shaped \
-             answers, not a live model verdict.",
+            format!(
+                "Ask typed questions about an input and get probability-shaped answers back: \
+                 a classifier model as a tool, minus its wire details (token, model, \
+                 endpoint), named as source: {}. input is any JSON the questions are about \
+                 — text or arbitrary JSON evidence (state is accepted as an alias). \
+                 questions is a non-empty array; each question has a unique name, \
+                 instructions (prompt works too), and a type: predicate (default) for a \
+                 yes/no probability — probability is the chance the condition is true, \
+                 and yes/no strings may say what true/false mean; choice for one of \
+                 supplied values — choices entries are {{value, description}} objects or \
+                 plain strings, and the answer is the winning choice, its probability, \
+                 the full distribution, and a confidence (include an \"other\" choice \
+                 when the list might not cover the ground); score for ordered levels, \
+                 lowest to highest — levels entries are {{label, description}} or plain \
+                 strings, 2 to 10 of them, and the answer is the probability-weighted \
+                 score between 0 and levels-1, with per-level probabilities and a \
+                 confidence. Any question may instead come back as a refusal (on the \
+                 OpenAI Decisions route). Ask questions whose answers would actually \
+                 change what you do. Answers are that model's probabilities — evidence \
+                 worth weighing, not certainty — and a failed call returns an error \
+                 saying why, never an invented number.",
+                self.decider.source()
+            ),
             json!({
                 "type": "object",
                 "properties": {
@@ -296,7 +596,10 @@ fn render(question: &Question, answer: &Answered) -> Result<Value> {
                 .enumerate()
                 .map(|(index, probability)| index as f64 * probability)
                 .sum();
-            let confidence = probabilities.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let confidence = probabilities
+                .iter()
+                .copied()
+                .fold(f64::NEG_INFINITY, f64::max);
             let probabilities: Vec<Value> = levels
                 .iter()
                 .zip(&probabilities)
@@ -385,9 +688,13 @@ fn questions(arguments: &Value) -> Result<Vec<Question>> {
     let mut questions: Vec<Question> = Vec::new();
     for item in items {
         let object = item.as_object().ok_or_else(|| {
-            Error::Tool("each question must be an object with a type, name and instructions".to_string())
+            Error::Tool(
+                "each question must be an object with a type, name and instructions".to_string(),
+            )
         })?;
-        let kind = required_text(object, "type").unwrap_or("predicate").to_lowercase();
+        let kind = required_text(object, "type")
+            .unwrap_or("predicate")
+            .to_lowercase();
         let name = required_text(object, "name").ok_or_else(|| {
             Error::Tool(
                 "each question needs a name: a non-empty string identifying it, \
@@ -422,7 +729,7 @@ fn questions(arguments: &Value) -> Result<Vec<Question>> {
             other => {
                 return Err(Error::Tool(format!(
                     "question `{name}` has type `{other}`: type must be predicate, choice or score"
-                )))
+                )));
             }
         };
         questions.push(Question {
@@ -465,7 +772,7 @@ fn options(
             _ => {
                 return Err(Error::Tool(format!(
                     "each entry in question `{name}`'s {field} must be a string or a {{{key}, description}} object"
-                )))
+                )));
             }
         };
         if text.is_empty() {
@@ -582,12 +889,22 @@ mod tests {
 
         let choice = &answers[1];
         let distribution = choice["probabilities"].as_array().expect("a distribution");
-        let sum: f64 = distribution.iter()
-            .map(|entry| entry["probability"].as_f64().expect("a probability")).sum();
-        assert!((sum - 1.0).abs() < 1e-9, "choice probabilities sum to 1: {choice}");
-        let (winner, best) = distribution.iter()
-            .map(|entry| (entry["value"].as_str().expect("a value"),
-                          entry["probability"].as_f64().expect("a probability")))
+        let sum: f64 = distribution
+            .iter()
+            .map(|entry| entry["probability"].as_f64().expect("a probability"))
+            .sum();
+        assert!(
+            (sum - 1.0).abs() < 1e-9,
+            "choice probabilities sum to 1: {choice}"
+        );
+        let (winner, best) = distribution
+            .iter()
+            .map(|entry| {
+                (
+                    entry["value"].as_str().expect("a value"),
+                    entry["probability"].as_f64().expect("a probability"),
+                )
+            })
             .max_by(|a, b| a.1.partial_cmp(&b.1).expect("probabilities order"))
             .expect("a winner");
         assert_eq!(choice["choice"], winner, "choice is the argmax: {choice}");
@@ -595,11 +912,19 @@ mod tests {
 
         let score = &answers[2];
         let weighted = score["score"].as_f64().expect("a score");
-        assert!((0.0..=2.0).contains(&weighted), "score within the levels: {score}");
+        assert!(
+            (0.0..=2.0).contains(&weighted),
+            "score within the levels: {score}"
+        );
         let distribution = score["probabilities"].as_array().expect("a distribution");
-        let sum: f64 = distribution.iter()
-            .map(|entry| entry["probability"].as_f64().expect("a probability")).sum();
-        assert!((sum - 1.0).abs() < 1e-9, "level probabilities sum to 1: {score}");
+        let sum: f64 = distribution
+            .iter()
+            .map(|entry| entry["probability"].as_f64().expect("a probability"))
+            .sum();
+        assert!(
+            (sum - 1.0).abs() < 1e-9,
+            "level probabilities sum to 1: {score}"
+        );
 
         // Malformed calls are tool errors the model can fix and retry.
         let bad_calls = [
@@ -618,5 +943,263 @@ mod tests {
         for bad in bad_calls {
             assert!(tools.decide(&bad).await.is_err(), "{bad}");
         }
+    }
+
+    /// The three questions of `typed_answers_are_deterministic_and_shaped`,
+    /// as a `Question` list.
+    fn three_questions() -> Vec<Question> {
+        vec![
+            Question {
+                name: "is_urgent".to_string(),
+                instructions: "Is this urgent?".to_string(),
+                kind: Kind::Predicate {
+                    yes: "it needs action today".to_string(),
+                    no: "it can wait".to_string(),
+                },
+            },
+            Question {
+                name: "route".to_string(),
+                instructions: "What should happen?".to_string(),
+                kind: Kind::Choice {
+                    values: vec![
+                        ("reply".to_string(), "answer now".to_string()),
+                        ("schedule".to_string(), "send it later today".to_string()),
+                        ("ignore".to_string(), String::new()),
+                    ],
+                },
+            },
+            Question {
+                name: "importance".to_string(),
+                instructions: "How important is it?".to_string(),
+                kind: Kind::Score {
+                    levels: vec![
+                        ("low".to_string(), "can wait".to_string()),
+                        ("medium".to_string(), "later today".to_string()),
+                        ("high".to_string(), String::new()),
+                    ],
+                },
+            },
+        ]
+    }
+
+    #[test]
+    fn systemone_questions_are_native_noul_choice_and_score() {
+        let questions = three_questions();
+        let definitions = systemone_questions(&questions);
+        assert_eq!(definitions.len(), 3);
+        // One runtime batch is what DynamicQuery sends: all three shapes at
+        // once, validated before anything is sent.
+        let query = DynamicQuery::new(definitions).expect("the batch validates");
+        let wire = serde_json::to_value(&query).unwrap();
+        assert_eq!(
+            wire["is_urgent"],
+            json!({
+                "type": "noul",
+                "instructions": "Is this urgent?",
+                "criteria": {"true": "it needs action today", "false": "it can wait"},
+            })
+        );
+        assert_eq!(
+            wire["route"],
+            json!({
+                "type": "choice",
+                "instructions": "What should happen?",
+                "criteria": {
+                    "reply": "answer now",
+                    "schedule": "send it later today",
+                    "ignore": null,
+                },
+            })
+        );
+        assert_eq!(
+            wire["importance"],
+            json!({
+                "type": "score",
+                "instructions": "How important is it?",
+                "criteria": [
+                    {"label": "low", "description": "can wait"},
+                    {"label": "medium", "description": "later today"},
+                    {"label": "high"},
+                ],
+            })
+        );
+    }
+
+    #[test]
+    fn systemone_answers_come_back_in_the_supplied_order() {
+        let questions = three_questions();
+        // BTreeMap answers: choice keyed by value, score by level index —
+        // neither in the order the questions supplied their options.
+        let answers: BTreeMap<String, JevAnswer> = BTreeMap::from([
+            (
+                "route".to_string(),
+                JevAnswer::Choice {
+                    choice: "schedule".to_string(),
+                    probabilities: BTreeMap::from([
+                        ("schedule".to_string(), 0.7),
+                        ("ignore".to_string(), 0.1),
+                        ("reply".to_string(), 0.2),
+                    ]),
+                    confidence: 0.7,
+                },
+            ),
+            ("is_urgent".to_string(), JevAnswer::Noul { noul: 0.87 }),
+            (
+                "importance".to_string(),
+                JevAnswer::Score {
+                    score: 1.6,
+                    probabilities: BTreeMap::from([
+                        ("2".to_string(), 0.7),
+                        ("0".to_string(), 0.1),
+                        ("1".to_string(), 0.2),
+                    ]),
+                    legend: BTreeMap::from([
+                        (
+                            "0".to_string(),
+                            json!({"label": "low", "description": "can wait"}),
+                        ),
+                        (
+                            "1".to_string(),
+                            json!({"label": "medium", "description": "later today"}),
+                        ),
+                        ("2".to_string(), json!({"label": "high"})),
+                    ]),
+                    confidence: 0.7,
+                },
+            ),
+        ]);
+        assert_eq!(
+            answered_from_systemone(&questions, &answers).unwrap(),
+            vec![
+                Answered::Predicate(0.87),
+                Answered::Choice(vec![0.2, 0.7, 0.1]),
+                Answered::Score(vec![0.1, 0.2, 0.7]),
+            ]
+        );
+        // A missing answer, and an answer in the wrong shape, are errors
+        // naming the question — not a probability made up to fill it.
+        let mut missing = answers.clone();
+        missing.remove("route");
+        let error = answered_from_systemone(&questions, &missing).unwrap_err();
+        assert!(error.to_string().contains("route"), "{error}");
+        let mut wrong = answers;
+        wrong.insert("is_urgent".to_string(), JevAnswer::Noul { noul: 0.5 });
+        wrong.insert("route".to_string(), JevAnswer::Noul { noul: 0.5 });
+        let error = answered_from_systemone(&questions, &wrong).unwrap_err();
+        assert!(error.to_string().contains("route"), "{error}");
+    }
+
+    #[test]
+    fn decisions_questions_map_one_to_one_and_refusals_are_errors() {
+        let questions = three_questions();
+        let wire: Vec<crate::decisions::Question> =
+            questions.iter().map(decisions_question).collect();
+        let wire = serde_json::to_value(&wire).unwrap();
+        assert_eq!(
+            wire[0],
+            json!({
+                "type": "predicate",
+                "name": "is_urgent",
+                "instructions": "Is this urgent?\n\nTrue means: it needs action today\nFalse means: it can wait",
+            })
+        );
+        assert_eq!(
+            wire[1],
+            json!({
+                "type": "choice",
+                "name": "route",
+                "instructions": "What should happen?",
+                "choices": [
+                    {"value": "reply", "description": "answer now"},
+                    {"value": "schedule", "description": "send it later today"},
+                    {"value": "ignore"},
+                ],
+            })
+        );
+        assert_eq!(
+            wire[2],
+            json!({
+                "type": "score",
+                "name": "importance",
+                "instructions": "How important is it?",
+                "levels": [
+                    {"label": "low", "description": "can wait"},
+                    {"label": "medium", "description": "later today"},
+                    {"label": "high"},
+                ],
+            })
+        );
+        let response: crate::decisions::Response = serde_json::from_value(json!({
+            "answers": [
+                {"name": "is_urgent", "type": "predicate", "probability": 0.87},
+                {"name": "route", "type": "choice", "choice": "schedule", "confidence": 0.7,
+                 "probabilities": [
+                    {"value": "schedule", "probability": 0.7},
+                    {"value": "ignore", "probability": 0.1},
+                    {"value": "reply", "probability": 0.2}]},
+                {"name": "importance", "type": "score", "score": 1.6, "confidence": 0.7,
+                 "probabilities": [
+                    {"label": "high", "value": 2, "probability": 0.7},
+                    {"label": "low", "value": 0, "probability": 0.1},
+                    {"label": "medium", "value": 1, "probability": 0.2}]},
+            ]
+        }))
+        .unwrap();
+        let answered: Vec<Answered> = questions
+            .iter()
+            .map(|question| answered_from_decisions(question, &response))
+            .collect::<Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(
+            answered,
+            vec![
+                Answered::Predicate(0.87),
+                Answered::Choice(vec![0.2, 0.7, 0.1]),
+                Answered::Score(vec![0.1, 0.2, 0.7]),
+            ]
+        );
+        // A refusal on this route is a tool error carrying its reason.
+        let refused: crate::decisions::Response = serde_json::from_value(json!({
+            "answers": [{"name": "is_urgent", "type": "refusal"}]
+        }))
+        .unwrap();
+        let error = answered_from_decisions(&questions[0], &refused).unwrap_err();
+        assert!(
+            error.to_string().contains("is_urgent") && error.to_string().contains("refusal"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn the_description_names_who_answers() {
+        let toy = DecisionTools::new(Arc::new(Empty));
+        let definition = &toy.definitions()[0];
+        assert!(
+            definition.description.contains("source: toy"),
+            "{}",
+            definition.description
+        );
+        let real = DecisionTools::new(Arc::new(Empty)).with_decider(Arc::new(
+            ClassifierDecider::system_one(
+                "token".to_string(),
+                "jev-1.14",
+                None,
+                "jev-profile/jev-1.14",
+            ),
+        ));
+        let definition = &real.definitions()[0];
+        assert!(
+            definition
+                .description
+                .contains("source: jev-profile/jev-1.14"),
+            "{}",
+            definition.description
+        );
+        assert!(
+            !definition.description.contains("toy"),
+            "{}",
+            definition.description
+        );
+        assert_eq!(real.decider.source(), "jev-profile/jev-1.14");
     }
 }

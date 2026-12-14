@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tsukuyomi_core::{Error, Model, Result};
 
-use crate::decisions::{self, DecisionsConfig, Predicate};
+use crate::decisions::{self, DecisionsConfig, Predicate, Question};
 
 /// The `CHAT_JUDGE_PROMPT`.
 const SYSTEM: &str = "You judge events in a team chat for one team member. The user message is JSON: \"state\" has the team member, what they are responsible for, the time now, the place, its conversation as people see it (messages in time order, the new ones marked) and the new events; \"questions\" has two yes-or-no questions about the new events.\nFor each question, give the probability from 0 to 1 that the answer is yes. Answer with only this JSON: {\"related\": <probability>, \"respond\": <probability>}";
@@ -246,7 +246,14 @@ impl Judge {
                     state: state.clone(),
                     questions: asked
                         .iter()
-                        .map(|q| Predicate::new(q.id, &q.instructions, &q.yes, &q.no))
+                        .map(|q| {
+                            Question::Predicate(Predicate::new(
+                                q.id,
+                                &q.instructions,
+                                &q.yes,
+                                &q.no,
+                            ))
+                        })
                         .collect(),
                 };
                 let response = model.call(request).await.map_err(classifier)?;
