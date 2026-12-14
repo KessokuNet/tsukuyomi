@@ -469,7 +469,8 @@ unchanged. Unsolicited speech later is an `Outbound` into a known
 conversation/place, not a continuation of an old A2A request or an A2A push notification.
 
 The inbound webhook wake is that `Outbound`'s doorbell, not a wire exchange:
-`POST /wake` (`platforms/webhook.rs`, behind `[webhook]`'s bearer token) with
+`POST /wake` (`platforms/webhook.rs`, served on the `[a2a]` listener behind
+`[webhook]`'s own bearer token) with
 `{place, text}` inserts a pending `wake` row (reason `webhook`) for the conversation
 at `place` — a full conversation key, so a task's `<parent>/<ULID>` conversation is
 addressable — and answers `202` with the wake id. No turn runs in the request and no
@@ -685,7 +686,7 @@ today are not yet a complete bot-definition format:
 | model profile | `[profiles.<name>]` with `provider` and `model`, chosen by `[agent].profile`; a profile whose provider is missing is refused with both names |
 | bot folder | `[agent].folder`, relative to the config file: `AGENTS.md` (the persona) and `skills/`, both read again for every turn, `forms/` (the Discord modals a `form:<name>` button opens), and an optional `prompt.md.tera` replacing the built-in template; `[agent].name` is the prompt's first line. `[agent].admins` names people (a person address, or a platform's bare user id) who may use components meant for someone else. A folder that is not there, or a template that does not render, is refused at start. Nothing is searched for upward from the working directory |
 | A2A wire | `[a2a]` with `listen` (or `TSUKUYOMI_A2A_LISTEN`), optional `url` for the card, and a bearer token named by `env` or `file`; absent `listen`, no HTTP wire; a non-loopback address with no token is refused. A wire's contexts live under its namespace (`a2a:`, `terminal:`) |
-| webhook wake | `[webhook]` with `listen` (or `TSUKUYOMI_WEBHOOK_LISTEN`) and a bearer token named by `env` or `file`; absent `listen`, no endpoint; a non-loopback address with no token is refused (the `[a2a]` rule). `POST /wake` inserts a `webhook`-reason wake for the named place and answers `202` with its id |
+| webhook wake | `[webhook]` present (the section is the opt-in, as with `[discord]`) and a bearer token named by `env` or `file`; no listen of its own — `/wake` is served on the `[a2a]` listener, behind the webhook token, not the A2A one; absent section, no endpoint; a tokenless endpoint on a non-loopback shared address is refused (the `[a2a]` rule), and a section with no `[a2a]` listen to share is refused at start. `POST /wake` inserts a `webhook`-reason wake for the named place and answers `202` with its id |
 | provider token | where the token is, never the token: `env = "VAR"` for a variable, `file = "/path"` for a file another program keeps it in — one of the two, never both, and a provider that reaches an endpoint and names neither is refused rather than guessed at |
 | database auth | `SURREALDB_AUTH` or `SURREAL_AUTH`, and never the config file: the file is committed; the HTTP path accepts Basic/Bearer forms, the typed root-sign-in path does not yet accept Bearer tokens; a root sign-in token lives one hour (no server flag extends it, and the SDK has no per-request-Basic path for RPC sessions), so `typed::connect` re-signs-in every 15 minutes in the background — inside `connect`, on a timer no caller owns (the 2026-12-14 incident: untouched, every store call 401s from ~63 minutes after start) |
 | toolserver settings | `--config`, or `$XDG_CONFIG_HOME/tsukuyomi/toolserver.toml` (falling back under `~/.config`), with host name, socket and host-local MCP definitions |

@@ -57,9 +57,9 @@ pub struct Config {
     /// The HTTP wire: where other agents reach this one.
     #[serde(default)]
     a2a: A2a,
-    /// The webhook wake endpoint: where outside callers ask for a wake.
-    #[serde(default)]
-    webhook: Webhook,
+    /// The webhook wake endpoint: where outside callers ask for a wake. The section being
+    /// there is what turns it on; it has no listen of its own and shares the `[a2a]` one.
+    webhook: Option<Webhook>,
     /// The Discord platform, on when the section is there.
     discord: Option<Discord>,
     /// Where the tools are served.
@@ -168,34 +168,36 @@ impl std::fmt::Debug for Listener {
     }
 }
 
-/// `[webhook]`: the inbound wake endpoint, off unless `listen` says where.
+/// `[webhook]`: the inbound wake endpoint, on when the section is there — the `[discord]`
+/// rule, and the smallest faithful replacement for its old opt-in: naming a `listen` used
+/// to be what turned it on, and the section's presence is that naming now that `/wake`
+/// shares the `[a2a]` listener and has no address of its own. (Enabled iff a token source
+/// were named instead would make the tokenless loopback endpoint unrepresentable.)
 ///
 /// Its token follows the `[a2a]` rule — `env` or `file` names where it is, never the
-/// value — and it is optional only on a loopback address: a wake endpoint can make the
-/// bot speak in a named place, so an open one on the network is refused at start.
+/// value — and it is optional only when the shared `[a2a]` address is loopback: a wake
+/// endpoint can make the bot speak in a named place, so an open one on the network is
+/// refused at start.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Webhook {
-    /// The address to bind, such as `127.0.0.1:7421`.
-    listen: Option<String>,
     /// The variable the bearer token is read from.
     env: Option<String>,
     /// The file the bearer token is read from.
     file: Option<PathBuf>,
 }
 
-/// The webhook endpoint, resolved: where it binds and the token it demands.
-pub struct WebhookListener {
-    /// The address to bind.
-    pub address: SocketAddr,
-    /// The bearer token callers present, or `None` on a loopback address with none named.
+/// The webhook endpoint, resolved: the token it demands. It binds nothing: `/wake` is
+/// served on the `[a2a]` listener, so there is no address here to resolve.
+pub struct WebhookEndpoint {
+    /// The bearer token callers present, or `None` when the shared `[a2a]` address is
+    /// loopback and none is named.
     pub token: Option<String>,
 }
 
-impl std::fmt::Debug for WebhookListener {
+impl std::fmt::Debug for WebhookEndpoint {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("WebhookListener")
-            .field("address", &self.address)
+        f.debug_struct("WebhookEndpoint")
             .field("token", &self.token.as_ref().map(|_| "[redacted]"))
             .finish()
     }
@@ -1113,12 +1115,15 @@ impl Config {
         }))
     }
 
-    /// The webhook wake endpoint, or `None` when nothing says where it listens.
+    /// The webhook wake endpoint, or `None` when `[webhook]` is not there.
     ///
-    /// `TSUKUYOMI_WEBHOOK_LISTEN` wins over `[webhook].listen`, like every other
-    /// setting. A non-loopback address with no token is refused rather than served
-    /// open — the `[a2a]` rule, for the same reason: a wake can make the bot speak.
-    pub fn webhook(&self) -> Result<Option<WebhookListener>> {
+    /// The section being there is the opt-in (see [`Webhook`]); there is no
+    /// `TSUKUYOMI_WEBHOOK_LISTEN` and no listen of its own — `/wake` is served on the
+    /// `[a2a]` listener. A tokenless endpoint is refused unless that shared address is
+    /// loopback — the `[a2a]` rule, for the same reason: a wake can make the bot speak.
+    /// A section with no `[a2a]` listener to share is refused too, loudly, rather than
+    /// the endpoint silently vanishing.
+    pub fn webhook(&self) -> Result<Option<WebhookEndpoint>> {
         self.webhook_with(&|name| std::env::var(name).ok())
     }
 
@@ -1126,17 +1131,11 @@ impl Config {
     pub fn webhook_with(
         &self,
         env: &dyn Fn(&str) -> Option<String>,
-    ) -> Result<Option<WebhookListener>> {
-        let Some(listen) = env("TSUKUYOMI_WEBHOOK_LISTEN")
-            .filter(|value| !value.is_empty())
-            .or_else(|| self.webhook.listen.clone())
-        else {
+    ) -> Result<Option<WebhookEndpoint>> {
+        let Some(webhook) = &self.webhook else {
             return Ok(None);
         };
-        let address: SocketAddr = listen
-            .parse()
-            .with_context(|| format!("[webhook] listen = {listen:?} is not an address and port"))?;
-        let token = match (&self.webhook.env, &self.webhook.file) {
+        let token = match (&webhook.env, &webhook.file) {
             (Some(variable), Some(path)) => bail!(
                 "[webhook] names both the variable {variable} and the file {}; a token comes from \
                  one place, so give one",
@@ -1146,13 +1145,20 @@ impl Config {
             (None, Some(path)) => Some(from_file("[webhook]", path)?),
             (None, None) => None,
         };
-        if token.is_none() && !address.ip().is_loopback() {
+        let Some(shared) = self.a2a_with(env)? else {
             bail!(
-                "[webhook] listens on {address}, which is not loopback, and names no token: write \
-                 `env = \"VAR\"` or `file = \"/path\"` so callers have to present one"
+                "[webhook] is set, but no [a2a] listen address (or TSUKUYOMI_A2A_LISTEN) names \
+                 the listener /wake shares: give [a2a] a `listen`, or drop the [webhook] section"
+            );
+        };
+        if token.is_none() && !shared.address.ip().is_loopback() {
+            bail!(
+                "[webhook] shares the [a2a] listener at {}, which is not loopback, and names no \
+                 token: write `env = \"VAR\"` or `file = \"/path\"` so callers have to present one",
+                shared.address
             );
         }
-        Ok(Some(WebhookListener { address, token }))
+        Ok(Some(WebhookEndpoint { token }))
     }
 
     /// The other agents this bot may call, resolved: `[a2a.peers.<name>]` with each
@@ -1613,31 +1619,44 @@ mod tests {
     }
 
     #[test]
-    fn the_webhook_endpoint_is_off_until_something_says_where_it_listens() {
+    fn the_webhook_endpoint_is_off_until_its_section_is_there() {
+        // No section: off — and the old `TSUKUYOMI_WEBHOOK_LISTEN` override no longer
+        // turns it on, because /wake has no listen of its own to override.
         assert!(
-            config("")
-                .webhook_with(&env(&[]))
+            config("[a2a]\nlisten = \"127.0.0.1:7420\"\n")
+                .webhook_with(&env(&[("TSUKUYOMI_WEBHOOK_LISTEN", "127.0.0.1:7421")]))
                 .expect("no endpoint")
                 .is_none()
         );
-        let endpoint = config("")
-            .webhook_with(&env(&[("TSUKUYOMI_WEBHOOK_LISTEN", "127.0.0.1:7421")]))
+        // The section there, on a loopback [a2a] listener, with no token named: the
+        // open loopback endpoint it always was.
+        let endpoint = config("[a2a]\nlisten = \"127.0.0.1:7420\"\n[webhook]\n")
+            .webhook_with(&env(&[]))
             .expect("a loopback endpoint")
             .expect("it is on");
-        assert_eq!(endpoint.address.to_string(), "127.0.0.1:7421");
         assert!(endpoint.token.is_none());
+        // The section there but no listener to share: refused, not quietly off.
+        let refused = config("[webhook]\n")
+            .webhook_with(&env(&[]))
+            .expect_err("a wake endpoint with nothing to share")
+            .to_string();
+        assert!(refused.contains("[a2a]"), "{refused}");
     }
 
     #[test]
     fn a_webhook_on_the_network_without_a_token_is_refused() {
-        let refused = config("[webhook]\nlisten = \"0.0.0.0:7421\"\n")
-            .webhook_with(&env(&[]))
+        let on_the_network = "[a2a]\nlisten = \"0.0.0.0:7420\"\nenv = \"A2A_TOKEN\"\n";
+        let refused = config(&format!("{on_the_network}[webhook]\n"))
+            .webhook_with(&env(&[("A2A_TOKEN", "a2a-t0ken")]))
             .expect_err("an open wake endpoint on the network")
             .to_string();
-        assert!(refused.contains("0.0.0.0:7421"), "{refused}");
+        assert!(refused.contains("0.0.0.0:7420"), "{refused}");
 
-        let endpoint = config("[webhook]\nlisten = \"0.0.0.0:7421\"\nenv = \"WEBHOOK_TOKEN\"\n")
-            .webhook_with(&env(&[("WEBHOOK_TOKEN", "t0ken")]))
+        let endpoint = config(&format!("{on_the_network}[webhook]\nenv = \"WEBHOOK_TOKEN\"\n"))
+            .webhook_with(&env(&[
+                ("A2A_TOKEN", "a2a-t0ken"),
+                ("WEBHOOK_TOKEN", "t0ken"),
+            ]))
             .expect("an endpoint with a token")
             .expect("it is on");
         assert_eq!(endpoint.token.as_deref(), Some("t0ken"));

@@ -25,25 +25,27 @@
 //! answers has landed in `clock.rs` yet; when one does, this endpoint
 //! needs no change — it only ever writes the wake.
 //!
-//! Auth follows the `[a2a]` platform's rule. When `[webhook]` names a token
-//! (by `env` or `file`, never the value), every request must carry it as a
+//! Auth follows the `[a2a]` platform's rule, but with its own token: `/wake`
+//! is served on the `[a2a]` listener (mounted by [`super::a2a`]) and is *not*
+//! behind the A2A bearer. When `[webhook]` names a token (by `env` or
+//! `file`, never the value), every request must carry that token as a
 //! bearer token or it is refused `401` before the body is read. When no
 //! token is named the endpoint is open — config refuses to resolve that
-//! shape on a non-loopback address, so an open webhook exists only on
-//! loopback.
+//! shape when the shared `[a2a]` address is not loopback, so an open
+//! webhook exists only on loopback.
 //!
 //! Errors are plain JSON, `{"error": "..."}`: `401` for a missing or wrong
 //! token, `400` for a malformed body or an empty `place`/`text`, and `500`
 //! when the store will not take the wake (logged with its reason, never
 //! echoed to the caller).
 //!
-//! This platform never sends and never runs a turn: it only inserts the
-//! wake, behind the [`WakeSink`] seam `bot.rs` wires to the same `Schedule`
-//! the clock and routines use, exactly as Discord is handed its
-//! [`super::FormSource`]. Its own wire therefore stays unused — wakes name
-//! other platforms' places, and those platforms post the answers.
+//! This endpoint is not a platform and never sends or runs a turn: it only
+//! inserts the wake, behind the [`WakeSink`] seam `bot.rs` wires to the same
+//! `Schedule` the clock and routines use, exactly as Discord is handed its
+//! [`super::FormSource`]. Wakes name other platforms' places, and those
+//! platforms post the answers.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use axum::body::Bytes;
@@ -53,12 +55,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use serde::Deserialize;
 use serde_json::json;
-use stable_eyre::eyre::{Context, Result};
-use tokio::net::TcpListener;
+use stable_eyre::eyre::Result;
 
-use super::{Error, Platform, Stop, stopped};
-use crate::config::WebhookListener;
-use crate::wire::Wire;
+use super::Error;
 
 /// What inserts a wake: the one store write this endpoint exists to make.
 ///
@@ -72,74 +71,11 @@ pub trait WakeSink: Send + Sync + 'static {
     async fn wake(&self, place: &str, text: &str) -> Result<String, Error>;
 }
 
-/// The webhook endpoint, bound and waiting to serve.
-pub struct Webhook {
-    /// Taken by [`Platform::run`]: a socket is served once.
-    socket: Mutex<Option<TcpListener>>,
-    token: Option<String>,
-    /// Where wakes are inserted, when wired (see [`Self::with_wake_sink`]).
-    sink: Option<Arc<dyn WakeSink>>,
-}
-
-impl Webhook {
-    /// The same endpoint, inserting wakes through `sink` (the bot's
-    /// `Schedule`, behind [`WakeSink`]).
-    pub fn with_wake_sink(mut self, sink: Arc<dyn WakeSink>) -> Self {
-        self.sink = Some(sink);
-        self
-    }
-
-    /// Bind the configured address now, so a port in use fails the start, not
-    /// a later wake.
-    pub async fn bind(listener: WebhookListener) -> Result<Self> {
-        let socket = TcpListener::bind(listener.address)
-            .await
-            .with_context(|| format!("the webhook endpoint cannot bind {}", listener.address))?;
-        Ok(Self {
-            socket: Mutex::new(Some(socket)),
-            token: listener.token,
-            sink: None,
-        })
-    }
-}
-
-#[async_trait]
-impl Platform for Webhook {
-    fn name(&self) -> &'static str {
-        "webhook"
-    }
-
-    fn trusted(&self) -> bool {
-        false
-    }
-
-    fn posts_progress(&self) -> bool {
-        false
-    }
-
-    async fn run(&self, _wire: Arc<Wire>, mut stop: Stop) -> Result<(), Error> {
-        let socket = self
-            .socket
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take()
-            .ok_or("the webhook endpoint was already served")?;
-        let address = socket.local_addr()?;
-        // No sink wired is a wiring mistake, not a caller error: say so at
-        // serve time rather than answering every wake with a 500.
-        let sink = self
-            .sink
-            .clone()
-            .ok_or("the webhook endpoint has no wake sink wired")?;
-        tracing::info!(%address, secured = self.token.is_some(), "webhook endpoint listening");
-        axum::serve(socket, router(sink, self.token.clone()))
-            .with_graceful_shutdown(async move { stopped(&mut stop).await })
-            .await?;
-        Ok(())
-    }
-}
-
 /// The routes: `POST /wake`, behind the bearer check when there is a `token`.
+///
+/// Mounted on the `[a2a]` listener by [`super::a2a`], outside that platform's
+/// bearer layer: the two tokens stay separate, and this handler's own check
+/// is the only one `/wake` answers to.
 pub fn router(sink: Arc<dyn WakeSink>, token: Option<String>) -> axum::Router {
     axum::Router::new()
         .route("/wake", post(wake))
