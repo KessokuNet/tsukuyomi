@@ -20,7 +20,7 @@
 //! scroll away, and new arrivals don't move a scrolled-up viewport);
 //! the mouse wheel scrolls too. Space pauses the stream.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::io;
 use std::time::Duration;
 
@@ -346,13 +346,22 @@ fn transcript_lines(view: &View) -> Vec<Line<'static>> {
             .duration_ms()
             .map(format_duration)
             .unwrap_or_default();
+        // A running episode's wire status is `unset` (or empty on a
+        // span-first stub); the header says running, styled as such
+        // below, instead of leaking the store's unset marker.
+        let status = if !episode.ended() && (episode.status.is_empty() || episode.status == "unset")
+        {
+            "running"
+        } else {
+            episode.status.as_str()
+        };
         let mut head = format!(
             "{} {} {} · {} · {}",
             episode_marker(episode),
             short_time(&episode.started_at),
             episode.name,
             episode.conversation.as_deref().unwrap_or("-"),
-            episode.status,
+            status,
         );
         if !duration.is_empty() {
             head.push(' ');
@@ -638,6 +647,86 @@ mod tests {
         assert!(text.contains("turn"), "{text}");
         assert!(text.contains("a2a:room"), "{text}");
         assert!(text.contains("Hello"), "the finished span's detail: {text}");
+    }
+
+    #[test]
+    fn a_running_episode_renders_its_started_spans_not_a_bare_run_header() {
+        // The live-streaming bug as the user saw it: a running turn
+        // showed only a floating `[run] … unset` header, because the
+        // opening frame keyed its episode by the `trace:<ulid>` row id
+        // while its spans and deltas keyed theirs by the 32-hex tracer
+        // id. Now the running episode is in the transcript from its
+        // opening frame — spans as they start, deltas streaming into
+        // the open assistant block — and its finish settles it in place.
+        let mut view = View::new("http://127.0.0.1:7420".to_string());
+        view.apply_event(
+            "episode_started",
+            &json!({"trace_id":"18f1304d7508562718f1304d75085628","trace":{"id":"trace:1669zu15tm1aztaezmy4","name":"turn","conversation":"a2a:room","status":"unset","started_at":"2026-01-01T00:00:00Z","ended_at":null}}),
+        );
+        view.apply_event(
+            "span.started",
+            &json!({"trace_id":"18f1304d7508562718f1304d75085628","span_id":"18f1304d75085629","span":{"id":"18f1304d75085629","name":"turn","parent_id":null,"status":"unset","started_at":"2026-01-01T00:00:00Z","ended_at":null}}),
+        );
+        view.apply_event(
+            "span.started",
+            &json!({"trace_id":"18f1304d7508562718f1304d75085628","span_id":"18f1304d7508562a","span":{"id":"18f1304d7508562a","name":"model.call","parent_id":"18f1304d75085629","status":"unset","started_at":"2026-01-01T00:00:00.100Z","ended_at":null}}),
+        );
+        view.apply_event(
+            "model.delta",
+            &json!({"trace_id":"18f1304d7508562718f1304d75085628","span_id":"18f1304d7508562a","span_name":"model.call","episode_name":"turn","delta":{"kind":"reasoning","text":"checking the log"}}),
+        );
+        view.apply_event(
+            "model.delta",
+            &json!({"trace_id":"18f1304d7508562718f1304d75085628","span_id":"18f1304d7508562a","span_name":"model.call","episode_name":"turn","delta":{"kind":"text","text":"streaming "}}),
+        );
+        view.apply_event(
+            "model.delta",
+            &json!({"trace_id":"18f1304d7508562718f1304d75085628","span_id":"18f1304d7508562a","span_name":"model.call","episode_name":"turn","delta":{"kind":"text","text":"answer"}}),
+        );
+        assert_eq!(view.store.episodes().len(), 1, "one running episode");
+        assert_eq!(view.store.episodes()[0].spans.len(), 2, "its started spans");
+        let backend = TestBackend::new(100, 30);
+        let mut terminal = Terminal::new(backend).expect("a test terminal");
+        terminal.draw(|frame| draw(frame, &view)).expect("a draw");
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(text.contains("[run]"), "styled running: {text}");
+        assert!(text.contains("running"), "the header says running: {text}");
+        assert!(!text.contains("unset"), "no leaked unset status: {text}");
+        assert!(text.contains("turn"), "{text}");
+        assert!(text.contains("Thinking..."), "streamed reasoning: {text}");
+        assert!(
+            text.contains("streaming answer"),
+            "deltas stream into the open block before any finish: {text}"
+        );
+
+        // Finishing settles the same episode in place, still following
+        // the tail (scroll-up untouched).
+        view.apply_event(
+            "span.finished",
+            &json!({"trace_id":"18f1304d7508562718f1304d75085628","span_id":"18f1304d7508562a","span":{"id":"18f1304d7508562a","name":"model.call","parent_id":"18f1304d75085629","status":"ok","started_at":"2026-01-01T00:00:00.100Z","ended_at":"2026-01-01T00:00:00.600Z","attributes":{"model.reply":"streaming answer"}}}),
+        );
+        view.apply_event(
+            "episode_finished",
+            &json!({"trace_id":"18f1304d7508562718f1304d75085628","trace":{"id":"trace:1669zu15tm1aztaezmy4","name":"turn","conversation":"a2a:room","status":"ok","started_at":"2026-01-01T00:00:00Z","ended_at":"2026-01-01T00:00:00.700Z"}}),
+        );
+        assert_eq!(view.store.episodes().len(), 1, "settled, not duplicated");
+        assert_eq!(view.scroll_up, 0, "still following the tail");
+        terminal.draw(|frame| draw(frame, &view)).expect("a draw");
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(text.contains("[ok]"), "settled in place: {text}");
+        assert!(text.contains("streaming answer"), "{text}");
     }
 
     #[test]

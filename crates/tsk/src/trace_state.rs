@@ -5,7 +5,15 @@
 //!
 //! Events are the endpoint's frames (`platforms/trace.rs`): `trace.created`,
 //! `span.started`, `span.finished`, `trace.finished`, `trace.failed`, and
-//! live-only `model.delta`. A span's finished frame carries its stored
+//! live-only `model.delta`; `episode_started`/`episode_finished` (and
+//! `episode_failed`) are accepted as aliases for the created/finished
+//! kinds. One trace answers to two ids on the wire: the top-level
+//! `trace_id` is the tracer's 32-hex id (live frames and every frame's
+//! routing key), while the trace row's `id` is the store's `trace:<ulid>`
+//! (on created/finished frames, including replay). Both bind to the one
+//! episode here — keying the created frame by its row id and the span
+//! frames by the tracer id split one trace into a header-only running
+//! shell and a span-only stub. A span's finished frame carries its stored
 //! attributes whole, so finishing a span replaces whatever its live deltas
 //! accumulated with those attributes; deltas for a finished span are dropped.
 
@@ -546,10 +554,12 @@ impl TraceStore {
     /// name; `body` its JSON data. Unknown kinds are ignored.
     pub fn apply(&mut self, kind: &str, body: &Value) {
         match kind {
-            "trace.created" => self.created(body),
+            "trace.created" | "episode_started" => self.created(body),
             "span.started" => self.span_frame(body, false),
             "span.finished" => self.span_frame(body, true),
-            "trace.finished" | "trace.failed" => self.episode_ended(kind, body),
+            "trace.finished" | "trace.failed" | "episode_finished" | "episode_failed" => {
+                self.episode_ended(kind, body)
+            }
             "model.delta" => self.delta(body),
             _ => {}
         }
@@ -568,44 +578,141 @@ impl TraceStore {
             .sum()
     }
 
-    fn episode_mut(&mut self, trace_id: &str) -> &mut Episode {
-        let at = *self
-            .by_trace
-            .entry(trace_id.to_string())
-            .or_insert_with(|| {
+    /// The slot of the one episode any of `keys` names, binding every key
+    /// to it. `keys` carries a frame's ids together — the top-level tracer
+    /// `trace_id` and the trace row's `id` (`trace:<ulid>`) — so a created
+    /// frame binds the row id live span frames will never carry, and span
+    /// or delta frames that arrived before their created frame (the tail
+    /// joined mid-turn) find the episode their stub opened instead of a
+    /// second one. When two keys already own different episodes (the
+    /// created frame arrived keyed by row id alone, spans by tracer id
+    /// alone, and only now a frame carrying both lands), the later
+    /// episodes merge into the earliest — still one episode, spans kept.
+    fn episode_slot(&mut self, keys: &[String]) -> usize {
+        let mut found: Vec<usize> = Vec::new();
+        for key in keys {
+            if let Some(&at) = self.by_trace.get(key)
+                && !found.contains(&at)
+            {
+                found.push(at);
+            }
+        }
+        let target = match found.iter().min() {
+            Some(&at) => at,
+            None => {
                 self.episodes.push(Episode::stub());
                 self.episodes.len() - 1
-            });
-        &mut self.episodes[at]
+            }
+        };
+        if found.len() > 1 {
+            self.merge_episodes(target, &found);
+        }
+        for key in keys {
+            self.by_trace.insert(key.clone(), target);
+        }
+        target
+    }
+
+    /// Fold every episode in `found` other than `target` into `target`,
+    /// then drop them and re-point the id map past the holes. Header
+    /// fields fill only what the target lacks (an ended episode's status
+    /// and end win over a running shell's); spans move by id, a finished
+    /// copy winning over a running one.
+    fn merge_episodes(&mut self, target: usize, found: &[usize]) {
+        let mut removed: Vec<usize> = found.iter().copied().filter(|at| *at != target).collect();
+        removed.sort_unstable();
+        removed.dedup();
+        for &other_at in &removed {
+            let Episode {
+                name,
+                conversation,
+                status,
+                started_at,
+                ended_at,
+                spans,
+            } = self.episodes[other_at].clone();
+            let other_ended = ended_at.is_some();
+            let episode = &mut self.episodes[target];
+            if episode.name.is_empty() {
+                episode.name = name;
+            }
+            if episode.conversation.is_none() {
+                episode.conversation = conversation;
+            }
+            if episode.started_at.is_empty() {
+                episode.started_at = started_at;
+            }
+            if episode.status.is_empty() {
+                episode.status = status.clone();
+            }
+            if !episode.ended() && other_ended {
+                episode.status = status;
+                episode.ended_at = ended_at;
+            }
+            for span in spans {
+                match episode.spans.iter().position(|s| s.span_id == span.span_id) {
+                    Some(at) => merge_span(&mut episode.spans[at], span),
+                    None => episode.spans.push(span),
+                }
+            }
+        }
+        for &at in removed.iter().rev() {
+            self.episodes.remove(at);
+        }
+        for slot in self.by_trace.values_mut() {
+            *slot -= removed.iter().filter(|&&at| at < *slot).count();
+        }
     }
 
     fn created(&mut self, body: &Value) {
         let trace = child(body, "trace");
-        let Some(trace_id) = str_of(trace, "id") else {
+        let keys = trace_keys(body, trace);
+        if keys.is_empty() {
             return;
-        };
-        let episode = self.episode_mut(&trace_id);
-        episode.name = str_of(trace, "name").unwrap_or_default();
-        episode.conversation = str_of(trace, "conversation");
-        episode.status = str_of(trace, "status").unwrap_or_default();
-        episode.started_at = str_of(trace, "started_at").unwrap_or_default();
-        episode.ended_at = str_of(trace, "ended_at");
-    }
-
-    fn episode_ended(&mut self, kind: &str, body: &Value) {
-        let trace = child(body, "trace");
-        let Some(trace_id) = str_of(body, "trace_id").or_else(|| str_of(trace, "id")) else {
-            return;
-        };
-        let episode = self.episode_mut(&trace_id);
+        }
+        let at = self.episode_slot(&keys);
+        let episode = &mut self.episodes[at];
         if let Some(name) = str_of(trace, "name") {
             episode.name = name;
         }
         if let Some(conversation) = str_of(trace, "conversation") {
             episode.conversation = Some(conversation);
         }
+        if let Some(started_at) = str_of(trace, "started_at") {
+            episode.started_at = started_at;
+        }
+        // A replayed opening landing after the live finish must not
+        // un-end the episode or downgrade its status back to unset.
+        if !episode.ended() {
+            if let Some(status) = str_of(trace, "status") {
+                episode.status = status;
+            }
+            episode.ended_at = str_of(trace, "ended_at");
+        }
+    }
+
+    fn episode_ended(&mut self, kind: &str, body: &Value) {
+        let trace = child(body, "trace");
+        let keys = trace_keys(body, trace);
+        if keys.is_empty() {
+            return;
+        }
+        let at = self.episode_slot(&keys);
+        let episode = &mut self.episodes[at];
+        if let Some(name) = str_of(trace, "name") {
+            episode.name = name;
+        }
+        if let Some(conversation) = str_of(trace, "conversation") {
+            episode.conversation = Some(conversation);
+        }
+        if episode.started_at.is_empty()
+            && let Some(started_at) = str_of(trace, "started_at")
+        {
+            episode.started_at = started_at;
+        }
+        let failed = matches!(kind, "trace.failed" | "episode_failed");
         episode.status = str_of(trace, "status").unwrap_or_else(|| {
-            if kind == "trace.failed" {
+            if failed {
                 "error".to_string()
             } else {
                 "ok".to_string()
@@ -622,19 +729,33 @@ impl TraceStore {
             return;
         };
         let span_body = child(body, "span");
-        let episode = self.episode_mut(&trace_id);
-        let at = match episode.span_mut(&span_id) {
-            Some(span) => {
-                update_span(span, span_body, finished);
-                return;
-            }
+        // An explicit null parent names the root span, whose name is the
+        // episode's: a tail that joined mid-turn, before the created
+        // frame, still gets a named header from its first span.
+        let is_root = span_body.get("parent_id").is_some_and(Value::is_null);
+        let at = self.episode_slot(&[trace_id]);
+        let episode = &mut self.episodes[at];
+        let span_at = match episode
+            .spans
+            .iter()
+            .position(|span| span.span_id == span_id)
+        {
+            Some(at) => at,
             None => {
                 episode.spans.push(Span::stub(&span_id));
                 episode.spans.len() - 1
             }
         };
-        let span = &mut episode.spans[at];
-        update_span(span, span_body, finished);
+        update_span(&mut episode.spans[span_at], span_body, finished);
+        if is_root {
+            let span = &episode.spans[span_at];
+            if episode.name.is_empty() {
+                episode.name = span.name.clone();
+            }
+            if episode.started_at.is_empty() {
+                episode.started_at = span.started_at.clone();
+            }
+        }
     }
 
     fn delta(&mut self, body: &Value) {
@@ -642,7 +763,13 @@ impl TraceStore {
         else {
             return;
         };
-        let episode = self.episode_mut(&trace_id);
+        let at = self.episode_slot(&[trace_id]);
+        let episode = &mut self.episodes[at];
+        if episode.name.is_empty()
+            && let Some(name) = str_of(body, "episode_name")
+        {
+            episode.name = name;
+        }
         if episode.span(&span_id).is_none() {
             // A delta for a span whose start was missed (the tail joined
             // mid-turn): a stub named from the frame, so the text has a home.
@@ -667,7 +794,83 @@ impl TraceStore {
     }
 }
 
+/// Every id a created/finished frame names for its trace, tracer id
+/// first: the top-level `trace_id` every frame carries, then the trace
+/// row's `id` (and a `trace_id` inside the row, when a sender puts the
+/// binding there). Empty when the frame names no trace at all.
+fn trace_keys(body: &Value, trace: &Value) -> Vec<String> {
+    let mut keys: Vec<String> = Vec::new();
+    for key in [
+        str_of(body, "trace_id"),
+        str_of(trace, "id"),
+        str_of(trace, "trace_id"),
+    ] {
+        if let Some(key) = key
+            && !keys.contains(&key)
+        {
+            keys.push(key);
+        }
+    }
+    keys
+}
+
+/// Fold `incoming` into `existing` (the same span seen under two episode
+/// stubs being merged): identity gaps fill, live text yields to a
+/// finished copy, and two running copies keep the first one's deltas.
+fn merge_span(existing: &mut Span, incoming: Span) {
+    if incoming.finished && !existing.finished {
+        *existing = incoming;
+        return;
+    }
+    if existing.name.is_empty() {
+        existing.name = incoming.name;
+    }
+    if existing.parent_id.is_none() {
+        existing.parent_id = incoming.parent_id;
+    }
+    if existing.status.is_empty() || existing.status == "unset" {
+        existing.status = incoming.status;
+    }
+    if existing.error.is_none() {
+        existing.error = incoming.error;
+    }
+    if existing.started_at.is_empty() {
+        existing.started_at = incoming.started_at;
+    }
+    if existing.ended_at.is_none() {
+        existing.ended_at = incoming.ended_at;
+    }
+    if existing.attributes == Value::Object(Default::default()) {
+        existing.attributes = incoming.attributes;
+    }
+    if existing.live.is_empty() {
+        existing.live = incoming.live;
+    }
+}
+
 fn update_span(span: &mut Span, body: &Value, finished: bool) {
+    if span.finished && !finished {
+        // A started frame landing after the finish — the replay/live
+        // boundary handing the same span twice — must not downgrade the
+        // finished frame's authoritative attributes and status; it may
+        // only fill identity the finish somehow lacked.
+        if span.name.is_empty()
+            && let Some(name) = str_of(body, "name")
+        {
+            span.name = name;
+        }
+        if span.parent_id.is_none()
+            && let Some(parent) = str_of(body, "parent_id")
+        {
+            span.parent_id = Some(parent);
+        }
+        if span.started_at.is_empty()
+            && let Some(started_at) = str_of(body, "started_at")
+        {
+            span.started_at = started_at;
+        }
+        return;
+    }
     if let Some(name) = str_of(body, "name") {
         span.name = name;
     }
@@ -996,6 +1199,231 @@ mod tests {
 
         assert_eq!(store.span_count(), 3);
         assert_eq!(store.episodes().len(), 1);
+    }
+
+    // The wire's two ids for one trace, as the server sends them: the
+    // top-level `trace_id` is the tracer's 32-hex id on every frame,
+    // the trace row's `id` is the store's `trace:<ulid>` on the
+    // created/finished frames. Keying created by the row id and spans
+    // by the tracer id split one live trace into a `[run] … unset`
+    // header episode and a separate span episode — the bug the tests
+    // below pin.
+    const TRACER_ID: &str = "18f1304d7508562718f1304d75085628";
+    const ROW_ID: &str = "trace:1669zu15tm1aztaezmy4";
+    const ROOT_SPAN: &str = "18f1304d75085629";
+    const MODEL_SPAN: &str = "18f1304d7508562a";
+
+    /// One finished turn as the store replay sends it (`trace.*` kinds).
+    fn replay_sequence() -> Vec<Value> {
+        vec![
+            json!({"type":"trace.created","trace_id":TRACER_ID,"trace":{"id":ROW_ID,"name":"turn","conversation":"a2a:room","status":"unset","started_at":T0,"ended_at":null}}),
+            json!({"type":"span.started","trace_id":TRACER_ID,"span_id":ROOT_SPAN,"span":{"id":ROOT_SPAN,"name":"turn","parent_id":null,"status":"unset","started_at":T0,"ended_at":null}}),
+            json!({"type":"span.started","trace_id":TRACER_ID,"span_id":MODEL_SPAN,"span":{"id":MODEL_SPAN,"name":"model.call","parent_id":ROOT_SPAN,"status":"unset","started_at":"2026-01-01T00:00:00.100Z","ended_at":null}}),
+            json!({"type":"span.finished","trace_id":TRACER_ID,"span_id":MODEL_SPAN,"span":{"id":MODEL_SPAN,"name":"model.call","parent_id":ROOT_SPAN,"status":"ok","started_at":"2026-01-01T00:00:00.100Z","ended_at":"2026-01-01T00:00:00.600Z","attributes":{"model.reply":"stored reply"}}}),
+            json!({"type":"span.finished","trace_id":TRACER_ID,"span_id":ROOT_SPAN,"span":{"id":ROOT_SPAN,"name":"turn","parent_id":null,"status":"ok","started_at":T0,"ended_at":"2026-01-01T00:00:00.650Z","attributes":{}}}),
+            json!({"type":"trace.finished","trace_id":TRACER_ID,"trace":{"id":ROW_ID,"name":"turn","conversation":"a2a:room","status":"ok","started_at":T0,"ended_at":"2026-01-01T00:00:00.700Z"}}),
+        ]
+    }
+
+    /// The same turn as the live watcher pushes it (`episode_*` kinds
+    /// plus deltas, all keyed by the tracer id).
+    fn live_sequence() -> Vec<Value> {
+        vec![
+            json!({"type":"episode_started","trace_id":TRACER_ID,"trace":{"id":ROW_ID,"name":"turn","conversation":"a2a:room","status":"unset","started_at":T0,"ended_at":null}}),
+            json!({"type":"span.started","trace_id":TRACER_ID,"span_id":ROOT_SPAN,"span":{"id":ROOT_SPAN,"name":"turn","parent_id":null,"status":"unset","started_at":T0,"ended_at":null}}),
+            json!({"type":"span.started","trace_id":TRACER_ID,"span_id":MODEL_SPAN,"span":{"id":MODEL_SPAN,"name":"model.call","parent_id":ROOT_SPAN,"status":"unset","started_at":"2026-01-01T00:00:00.100Z","ended_at":null}}),
+            json!({"type":"model.delta","trace_id":TRACER_ID,"span_id":MODEL_SPAN,"span_name":"model.call","episode_name":"turn","delta":{"kind":"text","text":"live "}}),
+            json!({"type":"model.delta","trace_id":TRACER_ID,"span_id":MODEL_SPAN,"span_name":"model.call","episode_name":"turn","delta":{"kind":"text","text":"words"}}),
+            json!({"type":"span.finished","trace_id":TRACER_ID,"span_id":MODEL_SPAN,"span":{"id":MODEL_SPAN,"name":"model.call","parent_id":ROOT_SPAN,"status":"ok","started_at":"2026-01-01T00:00:00.100Z","ended_at":"2026-01-01T00:00:00.600Z","attributes":{"model.reply":"live reply"}}}),
+            json!({"type":"span.finished","trace_id":TRACER_ID,"span_id":ROOT_SPAN,"span":{"id":ROOT_SPAN,"name":"turn","parent_id":null,"status":"ok","started_at":T0,"ended_at":"2026-01-01T00:00:00.650Z","attributes":{}}}),
+            json!({"type":"episode_finished","trace_id":TRACER_ID,"trace":{"id":ROW_ID,"name":"turn","conversation":"a2a:room","status":"ok","started_at":T0,"ended_at":"2026-01-01T00:00:00.700Z"}}),
+        ]
+    }
+
+    #[test]
+    fn live_episode_sequence_streams_into_one_episode() {
+        // The reported bug, live end to end: `episode_started` opens a
+        // trace whose row id differs from its tracer id, span and delta
+        // frames carry only the tracer id, and `episode_finished`
+        // closes it. Before the binding, the opening landed on a
+        // separate `trace:<ulid>` episode (the floating `[run]` unset
+        // header) and the spans on a tracer-id stub.
+        let mut store = TraceStore::default();
+        feed(
+            &mut store,
+            vec![
+                json!({"type":"episode_started","trace_id":TRACER_ID,"trace":{"id":ROW_ID,"name":"turn","conversation":"a2a:room","status":"unset","started_at":T0,"ended_at":null}}),
+                json!({"type":"span.started","trace_id":TRACER_ID,"span_id":MODEL_SPAN,"span":{"id":MODEL_SPAN,"name":"model.call","parent_id":ROOT_SPAN,"status":"unset","started_at":"2026-01-01T00:00:00.100Z","ended_at":null}}),
+                json!({"type":"model.delta","trace_id":TRACER_ID,"span_id":MODEL_SPAN,"span_name":"model.call","episode_name":"turn","delta":{"kind":"text","text":"Hel"}}),
+                json!({"type":"model.delta","trace_id":TRACER_ID,"span_id":MODEL_SPAN,"span_name":"model.call","episode_name":"turn","delta":{"kind":"text","text":"lo"}}),
+            ],
+        );
+        assert_eq!(
+            store.episodes().len(),
+            1,
+            "one episode, not a header shell plus a stub"
+        );
+        let episode = the_episode(&store);
+        assert_eq!(episode.name, "turn");
+        assert!(!episode.ended(), "still running");
+        assert_eq!(episode.spans.len(), 1);
+        let span = episode.span(MODEL_SPAN).expect("the streamed span");
+        assert!(!span.finished);
+        assert_eq!(
+            span.block_text().as_deref(),
+            Some("Hello"),
+            "deltas stream into the open block"
+        );
+
+        feed(
+            &mut store,
+            vec![
+                json!({"type":"span.finished","trace_id":TRACER_ID,"span_id":MODEL_SPAN,"span":{"id":MODEL_SPAN,"name":"model.call","parent_id":ROOT_SPAN,"status":"ok","started_at":"2026-01-01T00:00:00.100Z","ended_at":"2026-01-01T00:00:00.600Z","attributes":{"model.reply":"Hello stored"}}}),
+                json!({"type":"episode_finished","trace_id":TRACER_ID,"trace":{"id":ROW_ID,"name":"turn","conversation":"a2a:room","status":"ok","started_at":T0,"ended_at":"2026-01-01T00:00:00.700Z"}}),
+            ],
+        );
+        assert_eq!(
+            store.episodes().len(),
+            1,
+            "finishing settles the same episode in place"
+        );
+        let episode = the_episode(&store);
+        assert!(episode.ended());
+        assert_eq!(episode.status, "ok");
+        assert_eq!(episode.duration_ms(), Some(700));
+        assert_eq!(episode.spans.len(), 1);
+        let span = episode.span(MODEL_SPAN).expect("the span");
+        assert!(span.finished);
+        assert_eq!(span.duration_ms(), Some(500));
+        let detail = span.detail_text();
+        assert!(detail.contains("Hello stored"), "{detail}");
+    }
+
+    #[test]
+    fn replay_then_live_of_the_same_trace_collapse_to_one_episode() {
+        // Live frames keyed by the tracer id arriving after a store
+        // replay keyed (in its trace row) by `trace:<ulid>` must land
+        // on the replayed episode, not open a second one.
+        let mut store = TraceStore::default();
+        feed(&mut store, replay_sequence());
+        assert_eq!(store.episodes().len(), 1);
+        feed(&mut store, live_sequence());
+        assert_eq!(store.episodes().len(), 1, "no duplicate episode");
+        let episode = the_episode(&store);
+        assert_eq!(episode.spans.len(), 2, "no duplicate spans");
+        assert!(episode.ended());
+        assert_eq!(episode.status, "ok");
+        let model = episode.span(MODEL_SPAN).expect("the model span");
+        assert!(model.finished);
+        assert!(
+            model.detail_text().contains("live reply"),
+            "the later finish wins: {}",
+            model.detail_text()
+        );
+    }
+
+    #[test]
+    fn live_then_replay_of_the_same_trace_collapse_to_one_episode() {
+        let mut store = TraceStore::default();
+        feed(&mut store, live_sequence());
+        assert_eq!(store.episodes().len(), 1);
+        feed(&mut store, replay_sequence());
+        assert_eq!(store.episodes().len(), 1, "no duplicate episode");
+        let episode = the_episode(&store);
+        assert_eq!(episode.spans.len(), 2, "no duplicate spans");
+        assert!(episode.ended(), "the replayed opening must not un-end it");
+        assert_eq!(episode.status, "ok");
+        let model = episode.span(MODEL_SPAN).expect("the model span");
+        assert!(model.finished);
+        assert!(
+            model.detail_text().contains("stored reply"),
+            "the later finish wins: {}",
+            model.detail_text()
+        );
+    }
+
+    #[test]
+    fn spans_before_their_episode_started_render_and_merge() {
+        // The tail joined mid-turn: model frames keyed by the tracer id
+        // arrive before any opening frame. Their stub renders (delta
+        // text has a home, the root span names the episode), and the
+        // opening frame then binds row id to tracer id on the same
+        // episode instead of stranding the spans on a stub.
+        let mut store = TraceStore::default();
+        feed(
+            &mut store,
+            vec![
+                json!({"type":"span.started","trace_id":TRACER_ID,"span_id":MODEL_SPAN,"span":{"id":MODEL_SPAN,"name":"model.call","parent_id":ROOT_SPAN,"status":"unset","started_at":"2026-01-01T00:00:00.100Z","ended_at":null}}),
+                json!({"type":"model.delta","trace_id":TRACER_ID,"span_id":MODEL_SPAN,"span_name":"model.call","episode_name":"turn","delta":{"kind":"text","text":"joined mid-turn"}}),
+                json!({"type":"span.started","trace_id":TRACER_ID,"span_id":ROOT_SPAN,"span":{"id":ROOT_SPAN,"name":"turn","parent_id":null,"status":"unset","started_at":T0,"ended_at":null}}),
+            ],
+        );
+        assert_eq!(store.episodes().len(), 1);
+        let episode = the_episode(&store);
+        assert_eq!(episode.name, "turn", "the root span names the stub");
+        assert!(!episode.ended());
+        let model = episode.span(MODEL_SPAN).expect("the mid-turn span");
+        assert_eq!(model.block_text().as_deref(), Some("joined mid-turn"));
+
+        feed(
+            &mut store,
+            vec![
+                json!({"type":"episode_started","trace_id":TRACER_ID,"trace":{"id":ROW_ID,"name":"turn","conversation":"a2a:room","status":"unset","started_at":T0,"ended_at":null}}),
+                json!({"type":"span.finished","trace_id":TRACER_ID,"span_id":MODEL_SPAN,"span":{"id":MODEL_SPAN,"name":"model.call","parent_id":ROOT_SPAN,"status":"ok","started_at":"2026-01-01T00:00:00.100Z","ended_at":"2026-01-01T00:00:00.600Z","attributes":{"model.reply":"joined mid-turn"}}}),
+                json!({"type":"episode_finished","trace_id":TRACER_ID,"trace":{"id":ROW_ID,"name":"turn","conversation":"a2a:room","status":"ok","started_at":T0,"ended_at":"2026-01-01T00:00:00.700Z"}}),
+            ],
+        );
+        assert_eq!(
+            store.episodes().len(),
+            1,
+            "the opening merged into the stub, not beside it"
+        );
+        let episode = the_episode(&store);
+        assert_eq!(episode.conversation.as_deref(), Some("a2a:room"));
+        assert!(episode.ended());
+        assert_eq!(episode.spans.len(), 2);
+        assert!(episode.span(MODEL_SPAN).expect("the span").finished);
+    }
+
+    #[test]
+    fn row_only_opening_and_tracer_only_spans_merge_on_a_frame_carrying_both_ids() {
+        // The split at its worst: an opening keyed by the row id alone
+        // and spans keyed by the tracer id alone open two episodes;
+        // the finished frame carrying both ids folds them into one.
+        let mut store = TraceStore::default();
+        feed(
+            &mut store,
+            vec![
+                json!({"type":"trace.created","trace":{"id":ROW_ID,"name":"turn","conversation":"a2a:room","status":"unset","started_at":T0}}),
+                json!({"type":"span.started","trace_id":TRACER_ID,"span_id":MODEL_SPAN,"span":{"id":MODEL_SPAN,"name":"model.call","parent_id":ROOT_SPAN,"status":"unset","started_at":"2026-01-01T00:00:00.100Z","ended_at":null}}),
+                json!({"type":"model.delta","trace_id":TRACER_ID,"span_id":MODEL_SPAN,"span_name":"model.call","delta":{"kind":"text","text":"split"}}),
+            ],
+        );
+        assert_eq!(
+            store.episodes().len(),
+            2,
+            "the pre-bind split the bug produced"
+        );
+        feed(
+            &mut store,
+            vec![
+                json!({"type":"trace.finished","trace_id":TRACER_ID,"trace":{"id":ROW_ID,"name":"turn","conversation":"a2a:room","status":"ok","started_at":T0,"ended_at":"2026-01-01T00:00:00.700Z"}}),
+            ],
+        );
+        assert_eq!(store.episodes().len(), 1, "merged into one episode");
+        let episode = the_episode(&store);
+        assert_eq!(episode.name, "turn");
+        assert_eq!(episode.conversation.as_deref(), Some("a2a:room"));
+        assert!(episode.ended());
+        assert_eq!(episode.spans.len(), 1);
+        assert_eq!(
+            episode
+                .span(MODEL_SPAN)
+                .expect("the span")
+                .block_text()
+                .as_deref(),
+            Some("split")
+        );
     }
 
     #[test]
