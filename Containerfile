@@ -138,9 +138,19 @@ COPY vendor ./vendor
 # No `--mount=type=cache` on the registry here, deliberately (see above): the fetched crates
 # are the layer. `cargo fetch` still validates that every member manifest has a target, so
 # empty lib.rs/main.rs dummies stand in for the sources fetch does not read; they are removed
-# in this same layer, before the real sources are copied over them.
+# in this same layer, before the real sources are copied over them. A local builder may bind
+# a populated host registry at /host-registry (see scripts/build-image.sh): when present it
+# is copied in and the fetch runs offline — container-side index updates have been observed
+# stalling outright where the host's own cargo completes in seconds. Absent (CI), the fetch
+# is online exactly as before.
 RUN for d in crates/*/; do mkdir -p "$d/src"; : > "$d/src/lib.rs"; : > "$d/src/main.rs"; done; \
-    cargo fetch --locked; \
+    if [ -d /host-registry/cache ]; then \
+      mkdir -p /usr/local/cargo/registry; \
+      cp -a /host-registry/. /usr/local/cargo/registry/; \
+      cargo fetch --locked --offline; \
+    else \
+      cargo fetch --locked; \
+    fi; \
     rm -rf crates/*/src
 
 # The whole workspace now, because a crate's build depends on its siblings' sources, not only on
