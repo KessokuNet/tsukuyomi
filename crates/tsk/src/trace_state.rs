@@ -104,49 +104,290 @@ impl Span {
         duration_between(&self.started_at, ended)
     }
 
-    /// What the detail pane shows: a finished span's stored attributes as
-    /// JSON; a running span's accumulated deltas, by kind; else whichever
-    /// exists, else a placeholder saying so.
-    pub fn detail_text(&self) -> String {
+    /// The span as readable lines, the way a CLI agent harness shows it
+    /// (the old `kaguya-tail` renderer is the model): a running span
+    /// streams its deltas — reply text as paragraphs, reasoning as a
+    /// dimmed `~` summary — and a finished span shows its outcome:
+    /// tool args summarized (never a raw JSON blob), tool output
+    /// unwrapped and capped, model replies and turn answers as text.
+    /// Empty when there is nothing worth showing.
+    pub fn summary_lines(&self) -> Vec<String> {
         if self.finished {
-            if self
-                .attributes
-                .as_object()
-                .is_some_and(|attrs| !attrs.is_empty())
-            {
-                return pretty(&self.attributes);
-            }
-            return "(no attributes)".to_string();
+            return finished_summary(&self.name, &self.attributes);
         }
-        if !self.live.is_empty() {
-            // Text and reasoning first (the kinds a reader looks for), the
-            // rest in name order so the pane is stable between redraws.
-            let mut kinds: Vec<&str> = self.live.keys().map(String::as_str).collect();
-            kinds.sort_by_key(|kind| match *kind {
-                "text" => (0, *kind),
-                "reasoning" => (1, *kind),
-                "arguments" => (2, *kind),
-                other => (3, other),
-            });
-            return kinds
-                .into_iter()
-                .map(|kind| format!("{kind}:\n{}", self.live[kind]))
-                .collect::<Vec<_>>()
-                .join("\n\n");
+        let mut lines = Vec::new();
+        if let Some(text) = self.live.get("text") {
+            lines.extend(text.lines().take(12).map(str::to_string));
         }
-        if self
-            .attributes
-            .as_object()
-            .is_some_and(|attrs| !attrs.is_empty())
+        // Reasoning stays hidden behind one dim line while it runs
+        // (pi's collapsed thinking block); the trace stream carries the
+        // full text for `--raw` readers who want it.
+        if let Some(reasoning) = self.live.get("reasoning")
+            && reasoning.trim().len() > 0
         {
-            return pretty(&self.attributes);
+            lines.push("~ Thinking…".to_string());
         }
-        "(running — nothing streamed into this span yet)".to_string()
+        if let Some(args) = self.live.get("arguments") {
+            lines.push(one_line(args, 200));
+        }
+        let mut kinds: Vec<&str> = self.live.keys().map(String::as_str).collect();
+        kinds.sort_unstable();
+        for kind in kinds {
+            if matches!(kind, "text" | "reasoning" | "arguments") {
+                continue;
+            }
+            lines.push(format!("{}: {}", kind, one_line(&self.live[kind], 160)));
+        }
+        lines
+    }
+
+    /// [`Span::summary_lines`] joined, for callers that want one text.
+    pub fn detail_text(&self) -> String {
+        self.summary_lines().join("\n")
     }
 }
 
-fn pretty(value: &Value) -> String {
-    serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())
+/// One line of `text`, trimmed and cut to `limit` characters with an
+/// ellipsis. The old tail's `one_line`.
+fn one_line(text: &str, limit: usize) -> String {
+    let first = text.trim().lines().next().unwrap_or("").trim();
+    if first.chars().count() <= limit {
+        first.to_string()
+    } else {
+        let kept: String = first.chars().take(limit.saturating_sub(1)).collect();
+        format!("{kept}…")
+    }
+}
+
+/// A string value as one summary line: its first line (cut), with a
+/// `(+N lines)` tail when it ran longer — never a JSON-escaped blob.
+fn value_line(key: &str, value: &str) -> String {
+    let lines: Vec<&str> = value.lines().collect();
+    let first = lines.first().map(|l| l.trim()).unwrap_or("");
+    let mut text = if first.chars().count() > 160 {
+        let kept: String = first.chars().take(159).collect();
+        format!("{kept}…")
+    } else {
+        first.to_string()
+    };
+    if lines.len() > 1 {
+        text.push_str(&format!("  (+{} lines)", lines.len() - 1));
+    }
+    text = text.trim().to_string();
+    if key == "text" {
+        format!("\"{text}\"")
+    } else {
+        text
+    }
+}
+
+/// A tool call's arguments as readable lines, read from its JSON and
+/// never shown as a raw blob: each tool's telling keys (the old tail's
+/// table), inline keys bare, `text` quoted.
+fn summarize_args(tool: &str, raw: &str) -> Vec<String> {
+    const ARG_KEYS: &[(&str, &[&str])] = &[
+        ("bash", &["command"]),
+        ("screen", &["command"]),
+        ("read", &["path"]),
+        ("write", &["path"]),
+        ("edit", &["path"]),
+        ("grep", &["pattern"]),
+        ("find", &["pattern"]),
+        ("send", &["text", "to"]),
+        ("react", &["emoji"]),
+        ("task", &["action", "title"]),
+        ("codemode", &["code"]),
+        ("call", &["method", "path"]),
+    ];
+    const INLINE_KEYS: &[&str] = &["command", "code", "path", "pattern", "title"];
+    let parsed: Option<Value> = serde_json::from_str(raw).ok();
+    let Some(args) = parsed.as_ref().and_then(Value::as_object) else {
+        return raw.lines().take(3).map(str::to_string).collect();
+    };
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(keys) = ARG_KEYS
+        .iter()
+        .find(|(name, _)| *name == tool)
+        .map(|(_, keys)| *keys)
+    {
+        for key in keys {
+            let Some(val) = args.get(*key) else { continue };
+            match val {
+                Value::String(text) => {
+                    let line = value_line(key, text);
+                    if key == &"command" {
+                        parts.push(format!("$ {line}"));
+                    } else if key == &"text" || INLINE_KEYS.contains(key) {
+                        parts.push(line);
+                    } else {
+                        parts.push(format!("{key}={line}"));
+                    }
+                }
+                other => parts.push(format!("{key}={}", one_line(&other.to_string(), 80))),
+            }
+        }
+    }
+    if parts.is_empty() {
+        for (key, val) in args {
+            let scalar = match val {
+                Value::String(text) => Some(one_line(text, 60)),
+                Value::Number(n) => Some(n.to_string()),
+                Value::Bool(b) => Some(b.to_string()),
+                _ => None,
+            };
+            if let Some(scalar) = scalar.filter(|s| !s.is_empty()) {
+                parts.push(format!("{key}={scalar}"));
+                if parts.len() >= 2 {
+                    break;
+                }
+            }
+        }
+    }
+    parts
+}
+
+fn human_bytes(n: i64) -> String {
+    let n = n.max(0) as f64;
+    if n < 1024.0 {
+        format!("{} B", n as i64)
+    } else if n < 1024.0 * 1024.0 {
+        format!("{:.1} KiB", n / 1024.0)
+    } else if n < 1024.0 * 1024.0 * 1024.0 {
+        format!("{:.1} MiB", n / (1024.0 * 1024.0))
+    } else {
+        format!("{:.1} GiB", n / (1024.0 * 1024.0 * 1024.0))
+    }
+}
+
+/// A finished span's attributes as readable lines, by span kind.
+/// Shared by the waterfall and the line stream (`trace::human_lines`).
+pub fn finished_summary(name: &str, attributes: &Value) -> Vec<String> {
+    let Some(attrs) = attributes.as_object() else {
+        return Vec::new();
+    };
+    let text_of = |key: &str| attrs.get(key).and_then(Value::as_str);
+    match name {
+        "tool.call" => {
+            let mut lines = Vec::new();
+            let tool = text_of("tool.name").unwrap_or("");
+            if let Some(raw_args) = text_of("tool.args") {
+                lines.extend(summarize_args(tool, raw_args));
+            }
+            let failed = attrs
+                .get("tool.result")
+                .and_then(Value::as_str)
+                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                .is_some_and(|result| {
+                    result
+                        .get("exitCode")
+                        .and_then(Value::as_i64)
+                        .is_some_and(|code| code != 0)
+                });
+            if let Some(raw_result) = text_of("tool.result") {
+                if let Ok(result) = serde_json::from_str::<Value>(raw_result) {
+                    if let Some(output) = result.get("output").and_then(Value::as_str) {
+                        // Collapsed preview, like pi's: first 10 lines
+                        // (last 10 on error, where the tail matters).
+                        let out_lines: Vec<&str> = output.lines().collect();
+                        let kept: Vec<&str> = if failed && out_lines.len() > 10 {
+                            out_lines[out_lines.len() - 10..].to_vec()
+                        } else {
+                            out_lines.iter().take(10).copied().collect()
+                        };
+                        lines.extend(kept.iter().map(|l| one_line(l, 200)));
+                        if !failed && out_lines.len() > 10 {
+                            lines.push(format!("… (+{} lines)", out_lines.len() - 10));
+                        }
+                    }
+                    let mut bits = Vec::new();
+                    if let Some(code) = result.get("exitCode").and_then(Value::as_i64) {
+                        bits.push(format!("exit {code}"));
+                    }
+                    if let Some(bytes) = attrs.get("tool.bytes").and_then(Value::as_i64) {
+                        bits.push(human_bytes(bytes));
+                    }
+                    if !bits.is_empty() {
+                        lines.push(bits.join(" · "));
+                    }
+                }
+            }
+            if lines.is_empty() {
+                generic_summary(attrs)
+            } else {
+                lines
+            }
+        }
+        "model.call" => {
+            let mut lines = Vec::new();
+            if let Some(reply) = text_of("model.reply") {
+                if reply.trim_start().starts_with("[tool calls:") {
+                    lines.push(one_line(reply, 200));
+                } else {
+                    lines.extend(reply.lines().take(6).map(|l| one_line(l, 200)));
+                }
+            }
+            let tokens_in = attrs.get("model.tokens.in");
+            let tokens_out = attrs.get("model.tokens.out");
+            if tokens_in.is_some() || tokens_out.is_some() {
+                lines.push(format!(
+                    "{} in · {} out tok",
+                    tokens_in
+                        .map(Value::to_string)
+                        .unwrap_or_else(|| "?".into()),
+                    tokens_out
+                        .map(Value::to_string)
+                        .unwrap_or_else(|| "?".into())
+                ));
+            }
+            if lines.is_empty() {
+                generic_summary(attrs)
+            } else {
+                lines
+            }
+        }
+        "turn" => {
+            let mut lines = Vec::new();
+            if let Some(outcome) = text_of("turn.outcome")
+                && outcome != "done"
+            {
+                lines.push(format!("outcome: {outcome}"));
+            }
+            if let Some(answer) = text_of("turn.answer") {
+                lines.extend(answer.lines().take(8).map(|l| one_line(l, 200)));
+            }
+            if lines.is_empty() {
+                generic_summary(attrs)
+            } else {
+                lines
+            }
+        }
+        _ => generic_summary(attrs),
+    }
+}
+
+/// Any other span: `key: value` lines, strings unwrapped to their
+/// first line, durations skipped (the span line already shows them).
+fn generic_summary(attrs: &serde_json::Map<String, Value>) -> Vec<String> {
+    let mut keys: Vec<&str> = attrs.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    let mut lines = Vec::new();
+    for key in keys {
+        if key.ends_with(".ms") {
+            continue;
+        }
+        let value = match &attrs[key] {
+            Value::String(text) => value_line(key, text),
+            Value::Number(n) => n.to_string(),
+            Value::Bool(b) => b.to_string(),
+            Value::Null => continue,
+            other => one_line(&other.to_string(), 120),
+        };
+        if value.is_empty() {
+            continue;
+        }
+        lines.push(format!("{key}: {value}"));
+    }
+    lines
 }
 
 /// One visible span-tree row: the span, its depth, and whether its children
@@ -506,9 +747,11 @@ mod tests {
         let child = episode.span("s1").expect("the span");
         assert!(child.finished);
         assert_eq!(child.duration_ms(), Some(500));
-        // The finished attributes replace the live delta buffer.
+        // The finished attributes replace the live delta buffer, shown
+        // humanized (the reply as text, not a JSON blob).
         let detail = child.detail_text();
-        assert!(detail.contains("\"reply\""), "{detail}");
+        assert!(detail.contains("Hello"), "{detail}");
+        assert!(!detail.contains("\"reply\""), "{detail}");
         assert!(!detail.contains("text:"), "{detail}");
         assert_eq!(episode.duration_ms(), Some(700));
         assert!(episode.ended());

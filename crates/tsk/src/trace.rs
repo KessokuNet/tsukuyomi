@@ -11,6 +11,8 @@
 
 use serde_json::Value;
 
+use crate::trace_state::finished_summary;
+
 /// One SSE frame: its `event:` name when it carried one, and its `data:`
 /// payload (multiple `data:` lines joined by a newline, as SSE defines).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -138,6 +140,29 @@ pub fn human_line(frame: &Frame) -> String {
         parts.push(format!("error={error}"));
     }
     parts.join(" ")
+}
+
+/// [`human_line`] plus, for a finished span, its readable summary
+/// indented beneath the head line — the same per-span detail the
+/// waterfall shows, in line mode.
+pub fn human_lines(frame: &Frame) -> Vec<String> {
+    let mut lines = vec![human_line(frame)];
+    let body: Value = serde_json::from_str(&frame.data).unwrap_or(Value::Null);
+    let kind = frame
+        .event
+        .clone()
+        .filter(|kind| !kind.is_empty())
+        .or_else(|| string_of(&body, "type"));
+    if kind.as_deref() == Some("span.finished") {
+        if let Some(span) = body.get("span") {
+            let name = string_of(span, "name").unwrap_or_default();
+            let attrs = span.get("attributes").cloned().unwrap_or(Value::Null);
+            for line in finished_summary(&name, &attrs) {
+                lines.push(format!("  {line}"));
+            }
+        }
+    }
+    lines
 }
 
 fn string_of(value: &Value, key: &str) -> Option<String> {

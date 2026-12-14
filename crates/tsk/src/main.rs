@@ -4,7 +4,7 @@
 //! tsk check                 print the bot's agent card, and stop
 //! tsk ask [--context ID] TEXT…   send one message over A2A, print the answer
 //! tsk trace [--tui|--raw]  follow the bot's /trace stream as one scroll:
-//!                            every stored episode replays, then live tails
+//!                            the latest episodes replay, then live tails
 //!                            (ratatui waterfall on a TTY; `--raw` payloads)
 //! tsk acp                   speak ACP on stdin/stdout, over A2A (for an editor)
 //! ```
@@ -103,7 +103,7 @@ enum Command {
     },
 
     /// Follow the bot's trace stream as one continuous scroll, like a
-    /// tail: every stored episode replays first (oldest first), then
+    /// tail: the latest episodes replay first (20 by default), then
     /// live ones stream in as they happen.
     ///
     /// On a terminal the default is the ratatui waterfall: one
@@ -126,11 +126,12 @@ enum Command {
         tui: bool,
 
         /// Replay episodes that started at or after this RFC3339 instant,
-        /// instead of every stored episode.
+        /// instead of the latest-episodes default.
         #[arg(long)]
         after: Option<String>,
 
-        /// Episodes per replay/poll batch (the bot caps this at 200).
+        /// How many past episodes to replay at open (the bot caps this
+        /// at 200; default 20).
         #[arg(long)]
         limit: Option<usize>,
     },
@@ -305,12 +306,6 @@ async fn ask(client: &Client, context: Option<&str>, text: &str) -> Result<()> {
     Ok(())
 }
 
-/// Where a default replay starts: every stored episode, oldest first.
-/// The endpoint's own no-`after` default is a 30-day window of recent
-/// history; naming the epoch asks for all of it, and the live tail keeps
-/// paging forward through the backlog in `limit` batches.
-const ALL_EPOCH: &str = "1970-01-01T00:00:00Z";
-
 /// Follow `/trace` in the mode the flags and the terminal pick: the
 /// ratatui waterfall on a TTY (or under `--tui`), scrolling lines
 /// otherwise — `--raw` is always lines with the payloads untouched.
@@ -323,8 +318,10 @@ async fn trace(
     after: Option<&str>,
     limit: Option<usize>,
 ) -> Result<()> {
-    let after = after.or(Some(ALL_EPOCH));
-    let limit = limit.unwrap_or(200);
+    // Opening lands at the bottom: no `after` asks the endpoint for
+    // its latest episodes (its default window), then live tails.
+    // `--after` replays from an instant instead, paging forward.
+    let limit = limit.unwrap_or(20);
     if !raw && (tui || std::io::stdout().is_terminal()) {
         return trace_tui::run(client, after, limit).await;
     }
@@ -366,7 +363,9 @@ fn print_frame(stdout: &mut impl Write, frame: &trace::Frame, raw: bool) -> Resu
     if raw {
         writeln!(stdout, "{}", frame.data).context("writing to stdout")?;
     } else {
-        writeln!(stdout, "{}", trace::human_line(frame)).context("writing to stdout")?;
+        for line in trace::human_lines(frame) {
+            writeln!(stdout, "{line}").context("writing to stdout")?;
+        }
     }
     stdout.flush().context("writing to stdout")?;
     Ok(())

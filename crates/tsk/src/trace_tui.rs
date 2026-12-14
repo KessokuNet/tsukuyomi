@@ -390,32 +390,29 @@ fn waterfall_lines(view: &View) -> Vec<Line<'static>> {
                 text.push(' ');
                 text.push_str(&span.status);
             }
+            let is_error = span.status.contains("error")
+                || span.status.contains("fail")
+                || span.error.is_some();
             let mut line = Line::from(text);
-            if span.status.contains("error") || span.status.contains("fail") || span.error.is_some()
-            {
+            if is_error {
                 line = line.style(Style::default().fg(Color::Red));
             } else if !span.finished {
                 line = line.style(Style::default().fg(Color::Yellow));
             }
             lines.push(line);
-            let detail = span.detail_text();
-            if detail.starts_with('(') {
-                continue; // "(no attributes)" / "(running — …)": no inline detail to show
+            let detail_style = if is_error {
+                Style::default().fg(Color::Red)
+            } else {
+                Style::default().add_modifier(Modifier::DIM)
+            };
+            let summary = span.summary_lines();
+            for dl in summary.iter().take(10) {
+                lines.push(Line::from(format!("{indent}  {dl}")).style(detail_style));
             }
-            let detail_lines: Vec<&str> = detail.lines().collect();
-            for dl in detail_lines.iter().take(10) {
+            if summary.len() > 10 {
                 lines.push(
-                    Line::from(format!("{indent}  {dl}"))
-                        .style(Style::default().add_modifier(Modifier::DIM)),
-                );
-            }
-            if detail_lines.len() > 10 {
-                lines.push(
-                    Line::from(format!(
-                        "{indent}  ⋮ {} more lines",
-                        detail_lines.len() - 10
-                    ))
-                    .style(Style::default().add_modifier(Modifier::DIM)),
+                    Line::from(format!("{indent}  ⋮ {} more lines", summary.len() - 10))
+                        .style(detail_style),
                 );
             }
         }
