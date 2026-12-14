@@ -50,7 +50,9 @@ pub use conversation::{
     Conversation, ConversationKind, Entry, EntryRole, Person, Place, PlaceKind, Run, RunState,
     Step, Summary, ToolCall,
 };
-pub use knowledge::{About, Artifact, Carried, Cited, Embedding, Memory, MemoryKind};
+pub use knowledge::{
+    About, Artifact, ArtifactVisibility, Carried, Cited, Embedding, Memory, MemoryKind,
+};
 pub use orchestration::{
     Child, ChildOutcome, ChildState, Routine, RoutineRun, RoutineRunResult, Spawned, Timer,
     TimerSetBy, TimerState, Wake, WakeReason, WakeState,

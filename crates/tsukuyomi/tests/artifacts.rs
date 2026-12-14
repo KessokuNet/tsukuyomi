@@ -8,6 +8,7 @@
 //! database is embedded (`connect("memory")`), discarded when the test ends.
 
 use tsukuyomi::schema;
+use tsukuyomi_store::model::ArtifactVisibility;
 use tsukuyomi_store::{Artifacts, Put};
 
 /// A record id as the store's string ids spell it (`artifact:<key>`):
@@ -63,6 +64,7 @@ async fn bytes_go_first_and_the_same_bytes_are_one_artifact_async() {
             about: Some("standup notes"),
             source: Some("discord:#general/m1"),
             by: Some("discord:@you"),
+            visibility: ArtifactVisibility::Unlisted,
         })
         .await
         .expect("kept");
@@ -72,6 +74,11 @@ async fn bytes_go_first_and_the_same_bytes_are_one_artifact_async() {
         "artifact:2d711642b726b044"
     );
     assert_eq!(kept.artifact.size, 1);
+    assert_eq!(
+        kept.artifact.visibility,
+        ArtifactVisibility::Unlisted,
+        "unlisted unless a put says listed"
+    );
     assert_eq!(
         kept.artifact.content_type.as_deref(),
         Some("text/plain"),
@@ -137,6 +144,7 @@ async fn bytes_go_first_and_the_same_bytes_are_one_artifact_async() {
         .put(Put {
             bytes: &[0, 159, 255, 10],
             name: Some("blob.bin"),
+            visibility: ArtifactVisibility::Listed,
             ..Default::default()
         })
         .await
@@ -154,6 +162,33 @@ async fn bytes_go_first_and_the_same_bytes_are_one_artifact_async() {
         .expect("readable")
         .expect("there");
     assert_eq!(blob_got.bytes, [0, 159, 255, 10]);
+    assert_eq!(blob.artifact.visibility, ArtifactVisibility::Listed);
+
+    // Listed is viewer-side only: the bot's list sees every artifact, the
+    // viewer's filtered list only the listed one, and `record` reads a row
+    // without its bytes (here: a row whose bytes are about to be tampered).
+    assert_eq!(
+        artifacts.list(None, None, 20).await.expect("listed").len(),
+        2,
+        "the unfiltered list sees listed and unlisted alike"
+    );
+    let viewer = artifacts
+        .list_listed(None, 20)
+        .await
+        .expect("the viewer list");
+    assert_eq!(
+        viewer.len(),
+        1,
+        "only the listed artifact is in the viewer list"
+    );
+    assert_eq!(viewer[0].id, blob.artifact.id);
+    let row = artifacts
+        .record("2d711642b726b044")
+        .await
+        .expect("readable")
+        .expect("there");
+    assert_eq!(row.id, kept.artifact.id);
+    assert_eq!(row.visibility, ArtifactVisibility::Unlisted);
 
     // Bytes that no longer hash to the record's digest are refused, not served
     // under its id.

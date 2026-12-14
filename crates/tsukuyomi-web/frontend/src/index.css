@@ -78,3 +78,43 @@
     @apply bg-background text-foreground antialiased;
   }
 }
+
+/*
+ * Rendered Markdown/LaTeX (`components/Markdown`): the pots web UI's
+ * `.markdown` rules (kaguya `kit/web/src/web.css`), trimmed to what
+ * react-markdown emits here — no diagram fences — over this file's shadcn
+ * tokens. KaTeX's own stylesheet, imported by that component, styles the
+ * math itself (`.katex`, `.katex-display`).
+ */
+@layer components {
+  .markdown { @apply min-w-0 break-words [overflow-wrap:anywhere]; }
+  .markdown > :first-child { margin-top: 0; }
+  .markdown > :last-child { margin-bottom: 0; }
+  .markdown :where(p, ul, ol, blockquote, table, figure, .katex-display, h1, h2, h3, h4, h5, h6, hr) { @apply my-3; }
+  .markdown :where(h1, h2, h3, h4, h5, h6) { @apply font-semibold leading-snug text-foreground; }
+  .markdown h1 { @apply text-xl; }
+  .markdown h2 { @apply text-lg; }
+  .markdown h3 { @apply text-base; }
+  .markdown :where(h4, h5, h6) { @apply text-sm; }
+  .markdown strong { @apply font-semibold text-foreground; }
+  .markdown a { @apply font-medium text-foreground underline underline-offset-4 decoration-muted-foreground/50 hover:decoration-foreground; }
+  .markdown :where(ul, ol) { @apply pl-6; }
+  .markdown ul { @apply list-disc; }
+  .markdown ol { @apply list-decimal; }
+  .markdown li { @apply my-1; }
+  .markdown li > :where(ul, ol, p) { @apply my-1; }
+  .markdown li::marker { @apply text-muted-foreground; }
+  .markdown li.task-list-item { @apply list-none; }
+  .markdown .task-list-item input { @apply -ml-5 mr-1.5 align-middle accent-primary; }
+  .markdown blockquote { @apply border-l-2 pl-4 text-muted-foreground; }
+  .markdown hr { @apply border-t; }
+  .markdown :not(pre) > code { @apply rounded-sm bg-muted px-1 py-0.5 font-mono text-[0.875em]; }
+  .markdown pre { @apply overflow-x-auto rounded-md bg-muted/50 p-4 text-sm; }
+  .markdown table { @apply block w-max max-w-full overflow-x-auto border-collapse text-sm; }
+  .markdown :where(th, td) { @apply border px-3 py-1.5 text-left align-top; }
+  .markdown th { @apply bg-muted/50 font-semibold text-foreground; }
+  .markdown del { @apply text-muted-foreground; }
+  .markdown .katex-display { @apply overflow-x-auto overflow-y-hidden py-1; }
+  .markdown .footnotes { @apply border-t pt-2 text-xs text-muted-foreground; }
+  .markdown .sr-only { @apply sr-only; }
+}

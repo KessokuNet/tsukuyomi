@@ -14,7 +14,7 @@ path = "src/main.rs"
 [dependencies]
 # The store, over the same typed (WebSocket) client the bot connects with
 # (`typed::connect` in `../tsukuyomi/src/bot.rs`): this binary reads artifact
-# rows and bytes through `Artifacts::list`/`get` and never writes.
+# rows and bytes through `Artifacts::list_listed`/`record`/`get` and never writes.
 tsukuyomi-store.workspace = true
 axum.workspace = true
 # The built SPA (`frontend/dist`, committed) embedded at compile time; see

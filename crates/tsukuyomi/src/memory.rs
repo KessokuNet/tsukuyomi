@@ -233,8 +233,8 @@ impl MemoryTools {
                      text: the text to keep, or base64: the bytes to keep, base64-encoded. One of them — put takes no path; read a file yourself first when a file's text is what belongs in the artifact. \
                      At most {} bytes. name: what to call it. about: what it is, in your words, so a later artifact_list can find it. \
                      source: where it came from, such as a message address, a task or a URL (by default, the place). by: who put it (by default, the bot). \
-                     content_type: when the name does not say. place: the conversation you are in — the address this conversation is at — so the file is linked to its latest message and rides with that conversation's returns; omit it for a file that belongs to no message here. \
-                     The same bytes put twice are one artifact: the second put returns the first, with its name and source.",
+                     content_type: when the name does not say. visibility: listed also publishes it into the web viewer's list; unlisted (the default) is reachable by the link and id a put returns but absent from the viewer list (artifact_list here still sees it); private is reserved for owner-only access and behaves as unlisted for now. place: the conversation you are in — the address this conversation is at — so the file is linked to its latest message and rides with that conversation's returns; omit it for a file that belongs to no message here. \
+                     The same bytes put twice are one artifact: the second put returns the first, with its name and source. Keeping a file shows it to no one: to share it in chat, post it with attach, which takes this artifact's id and a place.",
                     size_of(MAX_ARTIFACT_BYTES)
                 ),
                 object(
@@ -246,6 +246,7 @@ impl MemoryTools {
                         "source": { "type": "string" },
                         "by": { "type": "string" },
                         "content_type": { "type": "string" },
+                        "visibility": { "type": "string", "enum": ["listed", "unlisted", "private"] },
                         "place": { "type": "string" }
                     }),
                     &[],
@@ -462,6 +463,16 @@ impl MemoryTools {
         let content_type = optional(arguments, "content_type")
             .or_else(|| (inline.is_some() && name.is_none()).then_some("text/plain"));
         let place = optional(arguments, "place");
+        let visibility = match optional(arguments, "visibility") {
+            None | Some("unlisted") => tsukuyomi_store::model::ArtifactVisibility::Unlisted,
+            Some("listed") => tsukuyomi_store::model::ArtifactVisibility::Listed,
+            Some("private") => tsukuyomi_store::model::ArtifactVisibility::Private,
+            Some(other) => {
+                return Err(Error::Tool(format!(
+                    "`visibility` is {other:?}: listed, unlisted or private"
+                )))
+            }
+        };
         let kept = artifacts
             .put(Put {
                 bytes: &bytes,
@@ -470,6 +481,7 @@ impl MemoryTools {
                 about: optional(arguments, "about"),
                 source: optional(arguments, "source").or(place),
                 by: Some(optional(arguments, "by").unwrap_or("bot")),
+                visibility,
             })
             .await
             .map_err(unanswered)?;
@@ -886,6 +898,7 @@ mod tests {
             about: None,
             source: None,
             by: None,
+            visibility: tsukuyomi_store::model::ArtifactVisibility::Unlisted,
             text: None,
             at: surrealdb::types::Datetime::default(),
         };

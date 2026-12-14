@@ -69,6 +69,20 @@ impl Cited {
     pub const TABLE: &'static str = "cited";
 }
 
+/// `artifact.visibility` (`0031_artifact_visibility`): whether the viewer
+/// lists it, and — once the OIDC slice enforces it — who may reach it at all.
+/// Today only `Listed` appears in the viewer list; `Unlisted` (the default)
+/// and `Private` (reserved for owner-only) are reached by link/id only, and
+/// the bot's `artifact_list` sees every value regardless.
+#[derive(SurrealValue, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[surreal(untagged, rename_all = "snake_case")]
+pub enum ArtifactVisibility {
+    Listed,
+    #[default]
+    Unlisted,
+    Private,
+}
+
 /// `artifact` — a file kept past the message it came in with.
 ///
 /// The row is metadata only: no blob bytes, and no pointer columns either. The bytes
@@ -92,6 +106,10 @@ pub struct Artifact {
     pub source: Option<String>,
     /// Who put it: a person address, a task, or the bot itself.
     pub by: Option<String>,
+    /// Its visibility tag (`0031_artifact_visibility`): `unlisted` by
+    /// default — reachable by link/id, absent from `tsukuyomi-web`'s list.
+    /// The bot's `artifact_list` sees it either way.
+    pub visibility: ArtifactVisibility,
     /// The text, when the artifact is text: what fulltext and the embedding read.
     pub text: Option<String>,
     pub at: Datetime,

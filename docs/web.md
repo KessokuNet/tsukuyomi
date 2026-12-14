@@ -9,8 +9,8 @@ ingress-facing surface and must hold no such power. The bot publishes the
 URL; this binary answers it.
 
 Read-only by construction, not by policy: the handlers call only
-`Artifacts::list` and `Artifacts::get` on the shared store, and the router
-has no write or delete route. The canonical route and configuration
+`Artifacts::list_listed`, `Artifacts::record` and `Artifacts::get` on the
+shared store, and the router has no write or delete route. The canonical route and configuration
 reference is the module documentation in `crates/tsukuyomi-web/src/main.rs`;
 this file is the operator's version: image, running it, and where it sits.
 
@@ -47,11 +47,35 @@ a node install. Rebuild the frontend with
 | route | what it is |
 |---|---|
 | `GET /healthz` | `200 ok`, plain. Open even with a viewer token set, answered without touching the store — the probe a deploy points at. |
-| `GET /` | the SPA: the artifact list (name, about, size, kept-at, by, source), newest first, `?about=` search. |
-| `GET /view/{id}` | the SPA viewer page for one artifact: images/video/audio in native elements, text in a scrollable block, everything else a download. |
-| `GET /api/artifacts?about=&limit=` | the list as JSON (`limit` clamped 1–100, default 100). |
-| `GET /api/artifacts/{id}` and `GET /{id}` | one artifact's bytes, inline under its stored content type with `Content-Disposition: inline` (sanitized filename) and `X-Content-Type-Options: nosniff`. `/{id}` is the published-URL target; both routes share one handler. Unknown or malformed id (never 16 hex characters) is `404`. |
+| `GET /` | the SPA: the artifact list (name, about, size, kept-at, by, source), newest first, `?about=` search. **`visibility = listed` only** (see “Visibility: unlisted by default”). Row title → `/view/{id}`, a details affordance → `/artifact/{id}`, raw → `/{id}`. |
+| `GET /view/{id}` | the user-facing display URL — the artifact itself, directly, no summary chrome. An **HTML artifact is served here, itself, with its stored content type** (the server answers; the SPA never loads): scripts run same-origin at top level, which the planned `tsukuyomi.js` kit relies on, and relative references inside a single-file artifact keep working (multi-file relative references are not served — one artifact is one file). Every other artifact gets the SPA viewer: Markdown rendered (react-markdown + remark-gfm, KaTeX math), standalone `.tex` rendered through the same KaTeX pipeline, image/video/audio native full-bleed, other text/code/JSON in a readable block, anything else a download. |
+| `GET /artifact/{id}` | the SPA metadata page for one artifact: name, about, size, content type, by, source, kept-at, listed, sha256 — with actions to open it at `/view/{id}` and download/raw at `/{id}`. |
+| `GET /api/artifacts?about=&limit=` | the list as JSON (`limit` clamped 1–100, default 100), **`visibility = listed` only**; rows carry `visibility` (always `listed` here). |
+| `GET /api/artifacts/{id}` | one artifact's **metadata** as JSON (the list row's shape), from its record only. Bytes are *not* served here — they live only at `/{id}` (plus HTML at `/view/{id}`); this route moved off bytes when the metadata page needed it, and the SPA viewer now reads type/name from here instead of scanning the list. Unknown or malformed id is a JSON `404`. |
+| `GET /{id}` | one artifact's bytes, inline under its stored content type with `Content-Disposition: inline` (sanitized filename) and `X-Content-Type-Options: nosniff` — the unchanged raw/download target. Unknown or malformed id (never 16 hex characters) is `404`. |
 | anything else | the embedded frontend with SPA fallback (`index.html`). |
+
+## Visibility: unlisted by default
+
+Every artifact carries a `visibility` tag (`0031_artifact_visibility`):
+`listed`, `unlisted` (the default — rows kept before the migration read as
+unlisted too), or `private`. Today the tag decides exactly one thing:
+only `listed` appears in the viewer list (`GET /` and
+`GET /api/artifacts`); `unlisted` and `private` never do. Direct routes
+are unchanged by it in this slice — `/view/{id}`, `/{id}` and the metadata
+at `/artifact/{id}` and `/api/artifacts/{id}` answer for any tag, gated
+only by the existing optional shared viewer token (every route but
+`/healthz`), exactly as before. `private` is reserved: the OIDC slice
+that follows this one enforces the tag as access (list routes require
+OIDC; anonymous reaches a display/metadata/bytes URL only for `unlisted`;
+`listed` requires auth; `private` requires auth plus owner match against
+`by`) — until then `private` behaves as not-listed and not-anon-exempt,
+i.e. precisely as `unlisted` does here. The bot's own `artifact_list`
+tool is unaffected and sees every artifact (the store's
+`Artifacts::list` is unfiltered; the viewer reads
+`Artifacts::list_listed`). `artifact_put` takes `visibility: "listed"`
+to also publish an artifact into the viewer list; first writer wins, as
+with its other provenance fields.
 
 There is no live tail and no Range support in this slice: the list changes
 when a put happens, not in a stream this binary can see, and media is served
@@ -100,8 +124,12 @@ answers, from `[web]` in `tsukuyomi.toml`:
 
 ```toml
 [web]
-url_template = "https://kaguya.cappuchino.xyz/{id}"
+url_template = "https://kaguya.cappuchino.xyz/view/{id}"
 ```
+
+The template points at `/view/{id}` — the display URL — so a link the bot
+hands a person shows the artifact itself (HTML pages served as pages),
+whatever its visibility.
 
 `TSUKUYOMI_WEB_URL_TEMPLATE` wins over the file. A template without `{id}`
 refuses startup rather than publishing the same useless URL on every answer.
@@ -132,7 +160,7 @@ never writes.)
 
 One service running this image, fronted by ingress at
 `kaguya.cappuchino.xyz` — the origin `[web].url_template` points at, so
-`/{id}` must reach this binary's root. The binary is stateless (all state is
+`/{id}` and `/view/{id}` must reach this binary's root. The binary is stateless (all state is
 in SurrealDB), so it scales to zero and back under Knative fine; each start
 signs in fresh over WS. Probes point at `/healthz`. The one deployment
 requirement to solve in the cluster is reachability: the viewer must be
@@ -147,7 +175,8 @@ file — no separate artifact type and no `page` tool). The follow-up slice
 gives them a callback library: `tsukuyomi.js`, served by this binary at
 `/__tsukuyomi/kit/tsukuyomi.js`, exposing `Tsukuyomi.wake(payload)` and
 `[data-tsukuyomi]` form auto-binding. The library derives the artifact id
-from the page URL and POSTs same-origin to a broker route here; the viewer
+from the page URL (`/view/{id}`, where HTML artifacts are now served
+directly, same-origin at top level) and POSTs same-origin to a broker route here; the viewer
 forwards to the bot's `/wake` with a server-side token (never in the page)
 and the place taken from the artifact's `source` metadata — one-way only:
 the bot answers in chat at that place, nothing streams back into the page.
