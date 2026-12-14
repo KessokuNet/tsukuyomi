@@ -17,10 +17,14 @@
 -- `DEFAULT 'unlisted'` is the point: rows kept before this migration read
 -- as unlisted, and a put that does not say is unlisted. First writer wins,
 -- as with the artifact's other provenance fields (`0029`): a second put of
--- the same bytes does not restate it.
+-- the same bytes does not restate it. Existing rows hold no value yet, and
+-- on a SCHEMAFULL table with rows at compatibility level 4 the migration
+-- must say what they become (`MIGRATE EXISTING ROWS`, as `0027` does):
+-- none becomes 'unlisted'.
 --
 -- NOTE: numbered 0031 here; a sibling slice adds a different 0031 in its own
 -- fork, and the parent renumbers at merge.
 
 DEFINE FIELD IF NOT EXISTS visibility ON artifact TYPE 'listed' | 'unlisted' | 'private' DEFAULT 'unlisted'
+  MIGRATE EXISTING ROWS AS visibility_before_0031 USING IF $value IS NONE THEN 'unlisted' ELSE <string> $value END FALLBACK 'unlisted'
   COMMENT 'Viewer visibility: listed appears in the tsukuyomi-web list; unlisted (the default) is reachable by link and id only; private is reserved for owner-only access (enforced by the OIDC slice). No value hides an artifact from the bot artifact_list.';
