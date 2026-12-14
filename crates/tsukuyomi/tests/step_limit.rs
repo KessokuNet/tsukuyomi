@@ -246,8 +246,8 @@ async fn a_non_exhaustion_error_still_fails_the_turn() {
     let (result, _store, _scratch) = turn("terminal:explodes", Scripted::failing()).await;
     let error = result.expect_err("an ordinary failure is still a failure");
     assert!(
-        error.contains("provider exploded"),
-        "the model's failure reaches the asker as it always did: {error}"
+        error.contains("the turn failed") && !error.contains("step limit"),
+        "an ordinary failure still fails the turn (the hub's generic failure, not a visible step-limit answer): {error}"
     );
 }
 
