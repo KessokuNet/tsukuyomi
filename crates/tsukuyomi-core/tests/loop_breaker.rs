@@ -16,8 +16,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use async_trait::async_trait;
 use rig_core::completion::CompletionRequest;
 use tsukuyomi_core::{
-    Driver, Error, FileRunStore, Model, ModelReply, RunConfig, RunSpec, Status, Stop, ToolDef,
-    ToolHost,
+    Driver, Error, FileRunStore, Model, ModelReply, RunConfig, RunSpec, RunStore, Status, Stop,
+    ToolDef, ToolHost,
 };
 
 const CONVERSATION: &str = "loop-breaker";
@@ -201,7 +201,7 @@ async fn the_turn_after_exhaustion_starts_fresh_not_wedged() {
         limit: 0,
     };
     let outcome = Driver::new(&fresh, &host, &store)
-        .drive(CONVERSATION, &config(), "again", Stop::AtDone)
+        .drive(CONVERSATION, &config, "again", Stop::AtDone)
         .await
         .expect("the next turn runs, it does not resume the spent budget");
     assert_eq!(outcome.status, Status::Done);

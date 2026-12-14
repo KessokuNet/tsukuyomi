@@ -574,7 +574,7 @@ fn target(address: &str) -> Result<Target, Error> {
 /// the thread's. Anything else (another surface, a person, garbage) is none:
 /// no sign is shown, and nothing panics.
 fn wake_channel(context: &str) -> Option<Id<ChannelMarker>> {
-    let channel = match target(context.strip_prefix("discord:")?)? {
+    let channel = match target(context.strip_prefix("discord:")?).ok()? {
         Target::Place { channel, .. } => channel,
         Target::Person(_) => return None,
     };
@@ -1307,7 +1307,10 @@ fn watermark(context: &str, message_id: &str) -> Option<(u64, u64)> {
     let message = message_id.split('?').next()?;
     let message = message.strip_prefix("discord:").unwrap_or(message);
     let (named, snowflake) = message.strip_prefix('#')?.split_once('/')?;
-    (digits(named)? == channel).then(|| (channel, digits(snowflake)?))
+    if digits(named)? != channel {
+        return None;
+    }
+    Some((channel, digits(snowflake)?))
 }
 
 /// The stored arrivals as starting marks, per channel: the newest id a
@@ -1394,7 +1397,7 @@ async fn backfill_channel(
     cursor: u64,
 ) -> Result<usize, Error> {
     let info = get(http, format!("channels/{channel}")).await?;
-    let last = info
+    let last: Option<u64> = info
         .get("last_message_id")
         .and_then(Value::as_str)
         .and_then(|text| text.parse().ok());

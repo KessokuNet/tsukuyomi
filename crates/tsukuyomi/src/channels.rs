@@ -730,7 +730,7 @@ impl<T: Turns> Inbox for Hub<T> {
     }
 
     async fn cancel(&self, context: ContextId) -> bool {
-        Hub::cancel(self, context).await
+        Hub::cancel(self, &context).await
     }
 
     async fn newest_arrivals(&self, prefix: &str) -> Vec<(String, String)> {

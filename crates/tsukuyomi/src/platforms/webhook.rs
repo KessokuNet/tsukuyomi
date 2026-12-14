@@ -143,7 +143,7 @@ impl Platform for Webhook {
 pub fn router(sink: Arc<dyn WakeSink>, token: Option<String>) -> axum::Router {
     axum::Router::new()
         .route("/wake", post(wake))
-        .with_state(Arc::new(State {
+        .with_state(Arc::new(Shared {
             token: token.map(Arc::from),
             sink,
         }))
@@ -164,6 +164,7 @@ struct WakeRequest {
 
 /// Why a request was refused, as the status it answers and the plain words
 /// it carries.
+#[derive(Debug)]
 struct Refused {
     status: StatusCode,
     message: String,

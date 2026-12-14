@@ -127,6 +127,7 @@ COPY crates/tsukuyomi-core/Cargo.toml ./crates/tsukuyomi-core/Cargo.toml
 COPY crates/tsukuyomi-store/Cargo.toml ./crates/tsukuyomi-store/Cargo.toml
 COPY crates/tsukuyomi-toolhost/Cargo.toml ./crates/tsukuyomi-toolhost/Cargo.toml
 COPY crates/tsukuyomi-toolserver/Cargo.toml ./crates/tsukuyomi-toolserver/Cargo.toml
+COPY crates/tsk/Cargo.toml ./crates/tsk/Cargo.toml
 # The workspace patches surrealkit from vendor/ (`[patch.crates-io]` in
 # Cargo.toml); without it resolution/fetch fails with "patch location
 # /src/vendor/surrealkit does not contain packages matching surrealkit"
