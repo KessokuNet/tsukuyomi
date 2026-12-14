@@ -76,6 +76,11 @@ pub struct MemoryTools {
     /// without an embedder, but degraded rather than absent there because the
     /// memory itself always exists; no bucket, no artifact tools.
     artifacts: Option<Artifacts>,
+    /// The published-URL template from `[web].url_template`, when set: the
+    /// artifact tools' answers then carry each artifact's `url`. Absent, no
+    /// URLs are published — the bot serves no artifact HTTP itself, and the
+    /// separate `tsukuyomi-web` binary is what a rendered URL lands on.
+    artifact_url_template: Option<String>,
     /// Tells the embedding sweep something was written.
     written: Arc<Notify>,
 }
@@ -88,6 +93,7 @@ impl MemoryTools {
             tools,
             embedder: None,
             artifacts: None,
+            artifact_url_template: None,
             written: Arc::new(Notify::new()),
         }
     }
@@ -107,12 +113,29 @@ impl MemoryTools {
         self
     }
 
+    /// Publish artifact URLs by rendering `template` (already validated to
+    /// contain `{id}` where it resolved) with each artifact's bare id:
+    /// `artifact_put`/`get`/`list` answers then carry a `url` field beside
+    /// the ones they carry today. `None` (the default) publishes nothing.
+    pub fn with_artifact_url_template(mut self, template: Option<String>) -> Self {
+        self.artifact_url_template = template;
+        self
+    }
+
+    /// One artifact's published URL, when a template is configured and the
+    /// artifact has the string id every kept artifact has.
+    fn artifact_url(&self, artifact: &tsukuyomi_store::model::Artifact) -> Option<String> {
+        let template = self.artifact_url_template.as_deref()?;
+        let id = artifact.id.as_ref().and_then(bare_key)?;
+        Some(render_url(template, &id))
+    }
+
     /// The store, when wired: a tool called without one refuses by name rather
     /// than being advertised and failing mysteriously.
     fn artifacts(&self) -> Result<&Artifacts> {
-        self.artifacts
-            .as_ref()
-            .ok_or_else(|| Error::Tool("no artifact store is wired in, so there are no artifacts".into()))
+        self.artifacts.as_ref().ok_or_else(|| {
+            Error::Tool("no artifact store is wired in, so there are no artifacts".into())
+        })
     }
 
     const NAMES: [&'static str; 8] = [
@@ -200,9 +223,9 @@ impl MemoryTools {
 
     /// The `artifact_*` tools, as the model sees them: advertised only when a
     /// store is wired in (see [`MemoryTools::with_artifacts`]).
-    fn artifact_definitions() -> Vec<ToolDef> {
+    fn artifact_definitions(&self) -> Vec<ToolDef> {
         let object = |properties: Value, required: &[&str]| json!({ "type": "object", "properties": properties, "required": required });
-        vec![
+        let mut tools = vec![
             ToolDef::new(
                 "artifact_put",
                 format!(
@@ -254,7 +277,18 @@ impl MemoryTools {
                  Use it for a file that should not be kept or that someone asked you to drop, not to tidy.",
                 object(json!({ "id": { "type": "string" } }), &["id"]),
             ),
-        ]
+        ];
+        // With a template configured the model should know the answers carry
+        // a URL a person can open — put/get/list, never delete, whose artifact
+        // is gone by the time it answers.
+        if self.artifact_url_template.is_some() {
+            for tool in &mut tools[..3] {
+                tool.description.push_str(
+                    " Its answer also carries the artifact's published `url`, rendered from the configured template: pass that link straight back to the person you are answering, in place of the id, which they cannot open.",
+                );
+            }
+        }
+        tools
     }
 
     #[tracing::instrument(
@@ -451,24 +485,25 @@ impl MemoryTools {
                     let artifact = kept.artifact.id.clone().expect("a kept artifact has an id");
                     match artifacts.link(entry, artifact).await {
                         Ok(()) => format!(" Linked to {place}'s latest message."),
-                        Err(error) => format!(
-                            " Kept, but not linked to {place}'s latest message ({error})."
-                        ),
+                        Err(error) => {
+                            format!(" Kept, but not linked to {place}'s latest message ({error}).")
+                        }
                     }
                 }
-                Ok(None) => format!(
-                    " Kept, but there is no message in {place} yet to link it to."
-                ),
-                Err(error) => format!(" Kept, but {place}'s latest message could not be read ({error})."),
+                Ok(None) => format!(" Kept, but there is no message in {place} yet to link it to."),
+                Err(error) => {
+                    format!(" Kept, but {place}'s latest message could not be read ({error}).")
+                }
             },
             None => String::new(),
         };
         let artifact = &kept.artifact;
+        let url = self.artifact_url(artifact);
         Ok(Value::String(format!(
             "{} as {}.\n{}\nsha256 {}{link_note}",
             if kept.created { "Kept" } else { "Already kept" },
             record_id(artifact.id.as_ref().expect("a kept artifact has an id")),
-            artifact_line(artifact),
+            artifact_line(artifact, url.as_deref()),
             artifact.sha256,
         )))
     }
@@ -476,15 +511,14 @@ impl MemoryTools {
     #[tracing::instrument(name = "tool.artifact_get", level = "debug", skip_all)]
     async fn artifact_get(&self, arguments: &Value) -> Result<Value> {
         let id = text(arguments, "id")?;
-        let got = self
-            .artifacts()?
-            .get(id)
-            .await
-            .map_err(unanswered)?;
+        let got = self.artifacts()?.get(id).await.map_err(unanswered)?;
         let Some(got) = got else {
-            return Ok(Value::String(format!("There is no artifact {id}; nothing was fetched.")));
+            return Ok(Value::String(format!(
+                "There is no artifact {id}; nothing was fetched."
+            )));
         };
-        let line = artifact_line(&got.artifact);
+        let url = self.artifact_url(&got.artifact);
+        let line = artifact_line(&got.artifact, url.as_deref());
         match &got.artifact.text {
             Some(body) => {
                 let more = body.chars().count().saturating_sub(INLINE_CHARS);
@@ -492,7 +526,9 @@ impl MemoryTools {
                     "{line}\n\n{}{}",
                     cut(body, INLINE_CHARS),
                     if more > 0 {
-                        format!("\n({more} more characters; this answer shows the first {INLINE_CHARS})")
+                        format!(
+                            "\n({more} more characters; this answer shows the first {INLINE_CHARS})"
+                        )
                     } else {
                         String::new()
                     }
@@ -501,7 +537,10 @@ impl MemoryTools {
             None => Ok(Value::String(format!(
                 "{line}\nThis is {} of {}; its bytes are not shown here.",
                 size_of(got.bytes.len()),
-                got.artifact.content_type.as_deref().unwrap_or("application/octet-stream"),
+                got.artifact
+                    .content_type
+                    .as_deref()
+                    .unwrap_or("application/octet-stream"),
             ))),
         }
     }
@@ -525,7 +564,13 @@ impl MemoryTools {
         if listed.is_empty() {
             return Ok(Value::String("No artifacts match.".to_string()));
         }
-        let lines: Vec<String> = listed.iter().map(artifact_line).collect();
+        let lines: Vec<String> = listed
+            .iter()
+            .map(|artifact| {
+                let url = self.artifact_url(artifact);
+                artifact_line(artifact, url.as_deref())
+            })
+            .collect();
         Ok(Value::String(format!(
             "Artifacts (id, size, type, name):\n{}",
             lines.join("\n")
@@ -535,17 +580,14 @@ impl MemoryTools {
     #[tracing::instrument(name = "tool.artifact_delete", level = "debug", skip_all)]
     async fn artifact_delete(&self, arguments: &Value) -> Result<Value> {
         let id = text(arguments, "id")?;
-        let removed = self
-            .artifacts()?
-            .delete(id)
-            .await
-            .map_err(unanswered)?;
+        let removed = self.artifacts()?.delete(id).await.map_err(unanswered)?;
         self.written.notify_one();
         Ok(Value::String(match removed {
+            // No url: the artifact is gone, so its published URL would be dead.
             Some(artifact) => format!(
                 "Removed {}.\n{}",
                 record_id(artifact.id.as_ref().expect("a removed artifact had an id")),
-                artifact_line(&artifact)
+                artifact_line(&artifact, None)
             ),
             None => format!("There is no {id}; nothing was removed."),
         }))
@@ -559,7 +601,7 @@ impl ToolHost for MemoryTools {
         tools.retain(|tool| !Self::NAMES.contains(&tool.name.as_str()));
         tools.extend(Self::definitions());
         if self.artifacts.is_some() {
-            tools.extend(Self::artifact_definitions());
+            tools.extend(self.artifact_definitions());
         }
         Ok(tools)
     }
@@ -609,9 +651,26 @@ fn render(answers: &[StatementResult]) -> String {
     format!("{first}\n… cut at {SQL_CHARS} of {length} characters; ask for fewer rows or fields.")
 }
 
+/// A record id's bare key, when it is the string key every artifact id is.
+fn bare_key(id: &RecordId) -> Option<String> {
+    match &id.key {
+        RecordIdKey::String(key) => Some(key.clone()),
+        _ => None,
+    }
+}
+
+/// A published URL: the validated template with the artifact's bare id in
+/// every `{id}` it carries. Validation lives at config resolution; this is
+/// the render, and it cannot fail.
+fn render_url(template: &str, id: &str) -> String {
+    template.replace("{id}", id)
+}
+
 /// One artifact as a line the agent can read and cite: id, size, type, name, then
-/// what it is about and where it came from (pots' line).
-fn artifact_line(artifact: &tsukuyomi_store::model::Artifact) -> String {
+/// what it is about and where it came from (pots' line) — and, when one is
+/// published, its `url`, so a person reading over the agent's shoulder can
+/// open the file the citation names.
+fn artifact_line(artifact: &tsukuyomi_store::model::Artifact, url: Option<&str>) -> String {
     let id = artifact
         .id
         .as_ref()
@@ -620,8 +679,14 @@ fn artifact_line(artifact: &tsukuyomi_store::model::Artifact) -> String {
     let parts = [
         id,
         size_of(usize::try_from(artifact.size).unwrap_or(0)),
-        artifact.content_type.clone().unwrap_or_else(|| "application/octet-stream".to_string()),
-        artifact.name.clone().unwrap_or_else(|| "(no name)".to_string()),
+        artifact
+            .content_type
+            .clone()
+            .unwrap_or_else(|| "application/octet-stream".to_string()),
+        artifact
+            .name
+            .clone()
+            .unwrap_or_else(|| "(no name)".to_string()),
     ];
     let mut tail: Vec<String> = Vec::new();
     if let Some(about) = &artifact.about {
@@ -632,6 +697,9 @@ fn artifact_line(artifact: &tsukuyomi_store::model::Artifact) -> String {
     }
     if let Some(by) = &artifact.by {
         tail.push(format!("by {by}"));
+    }
+    if let Some(url) = url {
+        tail.push(format!("url {url}"));
     }
     let head = format!("- {}", parts.join("  "));
     if tail.is_empty() {
@@ -690,7 +758,10 @@ fn decode_base64(text: &str) -> Option<Vec<u8>> {
             _ => return None,
         })
     };
-    let compact: Vec<u8> = text.bytes().filter(|byte| !byte.is_ascii_whitespace()).collect();
+    let compact: Vec<u8> = text
+        .bytes()
+        .filter(|byte| !byte.is_ascii_whitespace())
+        .collect();
     if compact.is_empty() || compact.len() % 4 != 0 {
         return None;
     }
@@ -793,6 +864,38 @@ mod tests {
         assert!(!variable("1x"));
         assert!(!variable("a-b"));
         assert!(!variable(""));
+    }
+
+    #[test]
+    fn a_published_url_renders_the_bare_id_and_rides_the_line() {
+        // Every {id} renders, with the bare 16-hex key — never artifact:<key>.
+        assert_eq!(
+            render_url("https://kaguya.example/{id}", "0123456789abcdef"),
+            "https://kaguya.example/0123456789abcdef"
+        );
+        assert_eq!(render_url("{id}/{id}", "ab"), "ab/ab");
+        let id = RecordId::new("artifact", "0123456789abcdef");
+        assert_eq!(bare_key(&id).as_deref(), Some("0123456789abcdef"));
+
+        let artifact = tsukuyomi_store::model::Artifact {
+            id: Some(id),
+            name: Some("notes.md".to_string()),
+            content_type: Some("text/markdown".to_string()),
+            size: 5,
+            sha256: "0".repeat(64),
+            about: None,
+            source: None,
+            by: None,
+            text: None,
+            at: surrealdb::types::Datetime::default(),
+        };
+        let with_url = artifact_line(&artifact, Some("https://kaguya.example/0123456789abcdef"));
+        assert!(
+            with_url.contains("url https://kaguya.example/0123456789abcdef"),
+            "{with_url}"
+        );
+        let without = artifact_line(&artifact, None);
+        assert!(!without.contains("url https://"), "{without}");
     }
 
     #[test]

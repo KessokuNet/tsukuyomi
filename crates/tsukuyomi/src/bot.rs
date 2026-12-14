@@ -189,9 +189,13 @@ async fn run_bot(
     let embedder = embedder(config)?;
     // The bucket store the artifact tools keep files on, over the same typed
     // connection the runs use; the task runner shares it, so a task's carried
-    // artifacts render on its wire returns.
+    // artifacts render on its wire returns. The `[web]` URL template resolves
+    // here, at assembly: a template without `{id}` refuses startup rather than
+    // publishing the same useless URL on every artifact answer.
     let artifacts = tsukuyomi_store::Artifacts::new(runs.client());
-    let mut tools = MemoryTools::new(memories.clone(), actions).with_artifacts(artifacts.clone());
+    let mut tools = MemoryTools::new(memories.clone(), actions)
+        .with_artifacts(artifacts.clone())
+        .with_artifact_url_template(config.web_url_template()?);
     if let Some(embedder) = &embedder {
         tools = tools.with_embedder(Arc::clone(embedder), Arc::clone(&written));
     }

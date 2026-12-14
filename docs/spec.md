@@ -310,8 +310,11 @@ scheduler or define how a persisted `suspended` run is claimed. A unique optiona
 `timer.request_id` allows many anonymous timers but not two timers with one id. Knowledge
 embeddings are unique on `(source, column)`; unchanged text can be skipped by hash and
 re-embedding is an upsert. `artifact.sha256` deduplicates identical bytes, whose storage is
-outside the row in a bucket/object key. There is no artifact upload or recall service here
-yet just because their rows exist.
+outside the row in a bucket/object key. The rows alone are not a service: the bot's artifact
+tools write through the store, and a separate read-only binary (`tsukuyomi-web`) serves the
+list and the bytes — the bot itself serves no artifact HTTP. A published URL appears in tool
+answers only when `[web].url_template` configures one, and the viewer it lands on is open or
+gated by its own optional token, never by the bot's.
 
 ### Append-only is a policy, not a magic table option
 

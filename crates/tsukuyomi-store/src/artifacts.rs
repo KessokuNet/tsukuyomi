@@ -28,9 +28,11 @@
 //! transactional in SurrealDB, which is why the orderings above are spelled out per
 //! call rather than wrapped in `BEGIN TRANSACTION`.
 //!
-//! Deliberately absent, as in the schema: publishing (a share id of its own, checked
-//! per viewer — that belongs to a web surface tsukuyomi does not have) and signed
-//! URLs. The tools over this API (`artifact_put` and its siblings) live with the
+//! Deliberately absent, as in the schema: per-viewer publishing (a share id of its
+//! own, checked per viewer) and signed URLs — this crate publishes nothing. Where
+//! a published URL lands is the separate `tsukuyomi-web` binary's business: it
+//! reads through this API and serves the list and bytes read-only. The tools over
+//! this API (`artifact_put` and its siblings) live with the
 //! memory tools in the `tsukuyomi` crate, which is where prompts are built; this
 //! crate owns the store and never builds one. Beside put/get/list/delete it offers
 //! the linkage those tools and the A2A wire need: [`Artifacts::link`] writes the
@@ -40,9 +42,9 @@
 
 use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
+use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
 use surrealdb::types::{Bytes, Datetime, RecordId, Value};
-use surrealdb::Surreal;
 use tsukuyomi_core::{Error, Result};
 
 use crate::model::Artifact;

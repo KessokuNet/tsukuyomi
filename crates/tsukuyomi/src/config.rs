@@ -60,6 +60,9 @@ pub struct Config {
     /// The webhook wake endpoint: where outside callers ask for a wake.
     #[serde(default)]
     webhook: Webhook,
+    /// The published artifact URL template: where the viewer serves bytes.
+    #[serde(default)]
+    web: Web,
     /// The Discord platform, on when the section is there.
     discord: Option<Discord>,
     /// Where the tools are served.
@@ -199,6 +202,21 @@ impl std::fmt::Debug for WebhookListener {
             .field("token", &self.token.as_ref().map(|_| "[redacted]"))
             .finish()
     }
+}
+
+/// `[web]`: the published URL of an artifact, as a template.
+///
+/// The bot serves no artifact HTTP itself — `tsukuyomi-web` does, read-only,
+/// on its own deploy. What the bot owns is the string its tool answers carry:
+/// `url_template` with `{id}` in it, rendered per artifact. Absent, no URLs
+/// are published and the answers are exactly what they were before.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Web {
+    /// The template, such as `https://kaguya.cappuchino.xyz/{id}`; must
+    /// contain `{id}`, validated when it resolves rather than per render.
+    /// `TSUKUYOMI_WEB_URL_TEMPLATE` wins over it.
+    url_template: Option<String>,
 }
 
 /// `[store]`: where the database is and which of its namespaces is ours.
@@ -707,9 +725,8 @@ impl Config {
     pub fn restart_required(&self, fresh: &Config) -> Vec<&'static str> {
         // Every section type derives `Debug` (Config itself does), and a
         // section is a plain value: its Debug text is its equality here.
-        let changed = |a: &dyn std::fmt::Debug, b: &dyn std::fmt::Debug| {
-            format!("{a:?}") == format!("{b:?}")
-        };
+        let changed =
+            |a: &dyn std::fmt::Debug, b: &dyn std::fmt::Debug| format!("{a:?}") == format!("{b:?}");
         let mut groups = Vec::new();
         let mut group = |name: &'static str, same: bool| {
             if !same {
@@ -722,6 +739,7 @@ impl Config {
         group("provider", changed(&self.provider, &fresh.provider));
         group("profiles", changed(&self.profiles, &fresh.profiles));
         group("a2a", changed(&self.a2a, &fresh.a2a));
+        group("web", changed(&self.web, &fresh.web));
         group("discord", changed(&self.discord, &fresh.discord));
         group("tools", changed(&self.tools, &fresh.tools));
         group("embedding", changed(&self.embedding, &fresh.embedding));
@@ -1155,6 +1173,41 @@ impl Config {
         Ok(Some(WebhookListener { address, token }))
     }
 
+    /// The published artifact URL template, or `None` when no URLs are
+    /// published — the section absent, or present without the key.
+    ///
+    /// `TSUKUYOMI_WEB_URL_TEMPLATE` wins over `[web].url_template`, like every
+    /// other setting. A template is refused rather than rendered when it does
+    /// not contain `{id}`: the startup that resolves this (the memory tools'
+    /// wiring) is where a typoed template surfaces, since every artifact
+    /// answer would otherwise carry the same useless URL forever.
+    pub fn web_url_template(&self) -> Result<Option<String>> {
+        self.web_url_template_with(&|name| std::env::var(name).ok())
+    }
+
+    /// The same, with the environment supplied by the caller.
+    pub fn web_url_template_with(
+        &self,
+        env: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<Option<String>> {
+        let template = pick(
+            env("TSUKUYOMI_WEB_URL_TEMPLATE"),
+            self.web.url_template.as_deref(),
+            "",
+        );
+        let template = template.trim();
+        if template.is_empty() {
+            return Ok(None);
+        }
+        if !template.contains("{id}") {
+            bail!(
+                "`[web].url_template` is {template:?}; it must contain `{{id}}`, such as \
+                 `https://kaguya.example/{{id}}` — without it every artifact would carry the same URL"
+            );
+        }
+        Ok(Some(template.to_string()))
+    }
+
     /// The other agents this bot may call, resolved: `[a2a.peers.<name>]` with each
     /// peer's token read from the place it names, and its request timeout settled
     /// (30 s unless `timeout` says otherwise).
@@ -1197,11 +1250,15 @@ impl Config {
                 Some(text) => {
                     let parsed = crate::duration::parse(text)
                         .map_err(|why| stable_eyre::eyre::eyre!("{owner} `timeout`: {why}"))?;
-                    parsed.to_std().ok().filter(|timeout| !timeout.is_zero()).ok_or_else(|| {
-                        stable_eyre::eyre::eyre!(
-                            "{owner} `timeout` is {text:?}; it must be longer than zero"
-                        )
-                    })?
+                    parsed
+                        .to_std()
+                        .ok()
+                        .filter(|timeout| !timeout.is_zero())
+                        .ok_or_else(|| {
+                            stable_eyre::eyre::eyre!(
+                                "{owner} `timeout` is {text:?}; it must be longer than zero"
+                            )
+                        })?
                 }
             };
             peers.push(crate::platforms::a2a_client::Peer {
@@ -2039,10 +2096,49 @@ mod tests {
     }
 
     #[test]
+    fn a_web_url_template_renders_an_id_or_is_refused_or_absent() {
+        // Absent is no URLs published — the behaviour before the section.
+        assert_eq!(config("").web_url_template().unwrap(), None);
+        assert_eq!(config("[web]\n").web_url_template().unwrap(), None);
+
+        let named = config("[web]\nurl_template = \"https://kaguya.example/{id}\"\n");
+        assert_eq!(
+            named.web_url_template().unwrap().as_deref(),
+            Some("https://kaguya.example/{id}")
+        );
+
+        // The environment wins over the file, as everywhere else.
+        let won = named
+            .web_url_template_with(&env(&[(
+                "TSUKUYOMI_WEB_URL_TEMPLATE",
+                "https://web.example/a/{id}/raw",
+            )]))
+            .unwrap();
+        assert_eq!(won.as_deref(), Some("https://web.example/a/{id}/raw"));
+
+        // No `{id}`, no startup: a template that cannot name the artifact is
+        // refused rather than rendered the same for all of them.
+        let refused = config("[web]\nurl_template = \"https://kaguya.example/files\"\n");
+        let error = refused.web_url_template().unwrap_err().to_string();
+        assert!(error.contains("[web].url_template"), "{error}");
+        assert!(error.contains("{id}"), "{error}");
+        // The same refusal when the environment is the one carrying it.
+        assert!(
+            config("")
+                .web_url_template_with(&env(&[("TSUKUYOMI_WEB_URL_TEMPLATE", "https://x/")]))
+                .is_err()
+        );
+    }
+
+    #[test]
     fn a_zero_dreaming_window_is_refused_rather_than_believed() {
         assert!(config("[dreaming]\ntraces = \"0s\"\n").dreaming().is_err());
         assert!(config("[dreaming]\nevery = \"0s\"\n").dreaming().is_err());
-        assert!(config("[dreaming]\ntraces = \"a week\"\n").dreaming().is_err());
+        assert!(
+            config("[dreaming]\ntraces = \"a week\"\n")
+                .dreaming()
+                .is_err()
+        );
         // An unknown key never reaches dreaming(): the file itself is refused.
         assert!(toml::from_str::<Config>("[dreaming]\nunknown = \"1d\"\n").is_err());
     }
