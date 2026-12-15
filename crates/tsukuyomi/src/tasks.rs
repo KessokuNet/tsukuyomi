@@ -13,7 +13,10 @@
 //!   for with it, and, when nobody was waiting, woken into the parent
 //!   conversation as one line, because a result that arrives nowhere is
 //!   lost;
-//! * **a stop** that ends it and everything it started.
+//! * **a stop** that ends it and everything it started;
+//! * **a revive** — an ended task run again from its brief in its own
+//!   conversation ([`TaskTools::revive`]), for work that is still wanted
+//!   after the task died.
 //!
 //! Each task is a conversation in the same store, so the machinery it uses
 //! is the one the parent uses — which is why a task is cheap and why its
@@ -187,13 +190,20 @@ impl TaskTools {
              reads it at its next step boundary and keeps working on the same \
              conversation and work, instead of stopping it and starting fresh — \
              only a running task can be steered. \
+             revive: runs an ended task again (task: its ID) — a finished, \
+             failed or stopped task can be revived with its id, never a running \
+             one. It runs again in its own conversation from its brief, resuming \
+             its checkpointed work, and its end settles and wakes its parent \
+             again; this is the path when a task died — including one settled \
+             failed by an earlier restart — and its work is still wanted, \
+             instead of starting a similar task from scratch. \
              A task's end wakes its parent conversation with one line naming it. \
              All tasks share the cap. A task is model work with a brief; a long \
              shell command (a build, a test suite) is `background`, not a task.",
             json!({
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["start", "list", "result", "wait", "stop", "steer"] },
+                    "action": { "type": "string", "enum": ["start", "list", "result", "wait", "stop", "steer", "revive"] },
                     "title": { "type": "string" },
                     "brief": { "type": "string" },
                     "place": { "type": "string" },
@@ -305,6 +315,41 @@ impl TaskTools {
             tracing::info!(resumed, "tasks left working by a previous run were resumed");
         }
         resumed
+    }
+
+    /// Run an ended task again, in its own conversation from its brief:
+    /// the row is reset to `starting` with its end cleared (the store's
+    /// guarded `revive`), then re-run through the same `run` path a fresh
+    /// start and a restart-resume take — so the brief re-ask resumes the
+    /// checkpointed run, and the settle, the push transitions and the
+    /// wake of the parent all apply exactly as for a fresh start.
+    /// Refused while the task has not ended, naming its state: a running
+    /// task is steered or stopped, never double-run. Deliberately not
+    /// through `start`: no new row and no cap check — the row was already
+    /// counted against the cap when it was first started, as with
+    /// `resume_working`.
+    pub async fn revive(&self, id: &str) -> Result<Task> {
+        let task = self
+            .store
+            .task(id)
+            .await?
+            .ok_or_else(|| Error::Tool(format!("no task `{id}`")))?;
+        if !matches!(task.state.as_str(), "done" | "failed" | "stopped") {
+            return Err(Error::Tool(format!(
+                "task {} is {}, not ended: only a done, failed or stopped task can be revived",
+                task.id, task.state
+            )));
+        }
+        let revived = self.store.revive(&task.id).await?;
+        let task_span = Self::task_span(&revived);
+        self.run(
+            revived.id.clone(),
+            revived.context.clone(),
+            revived.brief.clone(),
+            task_span,
+        )
+        .await;
+        Ok(revived)
     }
 
     /// Start the task a routine firing began, naming it in `routine_run`:
@@ -885,6 +930,16 @@ impl TaskTools {
         let task = self.stop(id).await?;
         Ok(Value::String(format!("{} stopped.", task.id)))
     }
+
+    /// `task` with `action` revive.
+    async fn revive_action(&self, arguments: &Value) -> Result<Value> {
+        let id = text(arguments, "task")?;
+        let task = self.revive(id).await?;
+        Ok(Value::String(format!(
+            "task {} revived in {}:\n{}",
+            task.id, task.context, task.brief
+        )))
+    }
 }
 
 /// Partition a drained task's steer slots into the ones the finished
@@ -1037,8 +1092,9 @@ impl ToolHost for TaskTools {
             Some("wait") => self.wait_action(arguments).await,
             Some("stop") => self.stop_action(arguments).await,
             Some("steer") => self.steer_action(arguments).await,
+            Some("revive") => self.revive_action(arguments).await,
             Some(other) => Err(Error::Tool(format!(
-                "`task` actions are start, list, result, wait, stop and steer, not `{other}`"
+                "`task` actions are start, list, result, wait, stop, steer and revive, not `{other}`"
             ))),
             None => Err(Error::Tool("`task` takes an `action`".into())),
         }

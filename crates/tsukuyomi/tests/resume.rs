@@ -5,16 +5,22 @@
 //! `SURREALDB_AUTH`; a skip is not a pass. This lives outside
 //! `tests/tasks.rs` because that suite is a deliberately disabled
 //! timing suite (`#![cfg(any())]`) — a regression test there would
-//! never run.
+//! never run. The spawned-parent, parent-wake and revive scenarios
+//! below share this harness, each on its own database (`tasks_parent`,
+//! `tasks_wake`, `tasks_revive`) so they may run beside the resume one.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
+use async_trait::async_trait;
+use rig_core::completion::CompletionRequest;
 use serde_json::json;
 use tsukuyomi::channels::Hub;
 use tsukuyomi::offline::{ANSWER, NoteToolHost, OfflineModel};
 use tsukuyomi::schema;
 use tsukuyomi::tasks::TaskTools;
-use tsukuyomi_core::{FileRunStore, ToolHost};
+use tsukuyomi_core::{Error, FileRunStore, Model, ModelReply, ToolHost};
 use tsukuyomi_store::typed;
 use tsukuyomi_store::{Schedule, SurrealConfig, SurrealRunStore};
 
@@ -97,7 +103,11 @@ async fn a_task_left_working_by_a_previous_process_is_resumed_not_settled_failed
     ));
     tools.set_inbox(Arc::clone(&hub) as Arc<dyn tsukuyomi::channels::Inbox>);
 
-    assert_eq!(tools.resume_working().await, 0, "nothing working, nothing resumed");
+    assert_eq!(
+        tools.resume_working().await,
+        0,
+        "nothing working, nothing resumed"
+    );
 
     // Seed the previous process's leftover directly through the store,
     // without running it: started, marked working, then abandoned.
@@ -111,7 +121,10 @@ async fn a_task_left_working_by_a_previous_process_is_resumed_not_settled_failed
         )
         .await
         .expect("seeded");
-    tasks.mark_working(&seeded.id).await.expect("marked working");
+    tasks
+        .mark_working(&seeded.id)
+        .await
+        .expect("marked working");
 
     assert_eq!(tools.resume_working().await, 1, "the orphan was re-driven");
 
@@ -128,10 +141,359 @@ async fn a_task_left_working_by_a_previous_process_is_resumed_not_settled_failed
         "the resumed task answered with the model's answer: {waited_text}"
     );
 
-    let task = tasks.task(&seeded.id).await.expect("read").expect("the task");
-    assert_eq!(task.state, "done", "resumed to an end, not settled failed at startup");
+    let task = tasks
+        .task(&seeded.id)
+        .await
+        .expect("read")
+        .expect("the task");
+    assert_eq!(
+        task.state, "done",
+        "resumed to an end, not settled failed at startup"
+    );
     assert_eq!(task.outcome.as_deref(), Some("answered"));
     assert_eq!(task.result.as_deref(), Some(ANSWER));
+
+    let _ = hub.shutdown().await;
+}
+
+/// A model that fails every call while `fail` stands and otherwise defers to
+/// [`OfflineModel`]: the flap between the two is what lets one rig settle a
+/// task failed and later revive it into an answer.
+struct FlapModel {
+    fail: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl Model for FlapModel {
+    async fn complete(&self, request: CompletionRequest) -> tsukuyomi_core::Result<ModelReply> {
+        if self.fail.load(Ordering::SeqCst) {
+            return Err(Error::Model("provider exploded".to_string()));
+        }
+        OfflineModel.complete(request).await
+    }
+}
+
+/// A runner over the shared store on `model`, as the resumed test above
+/// builds inline: the tools, their hub, and the scratch dir the note log
+/// and run store live in (kept alive by the caller).
+async fn rig(
+    store: SurrealRunStore,
+    tasks: &tsukuyomi_store::Tasks,
+    model: Arc<dyn Model>,
+) -> (
+    tempfile::TempDir,
+    Arc<TaskTools>,
+    Arc<Hub<tsukuyomi::agent::Agent>>,
+) {
+    let scratch = tempfile::tempdir().expect("a scratch directory");
+    let host: Arc<dyn ToolHost> = Arc::new(NoteToolHost::new(scratch.path().join("tools.log")));
+    let runs = Arc::new(FileRunStore::new(scratch.path().join("runs")));
+    let agent = tsukuyomi::agent::Agent::new(
+        model,
+        host.clone(),
+        runs,
+        rig_agent::run::RunSpec::default(),
+    )
+    .await
+    .expect("the host answers with its catalogue");
+    let hub = Arc::new(Hub::new(agent));
+    let tools = Arc::new(TaskTools::new(tasks.clone(), Schedule::new(store), host));
+    tools.set_inbox(Arc::clone(&hub) as Arc<dyn tsukuyomi::channels::Inbox>);
+    (scratch, tools, hub)
+}
+
+/// The pending `child` wake naming `task_id` at `place`, polled for: the
+/// runner writes it just after the row settles, so a `wait` that saw the
+/// settle can still race ahead of the wake row.
+async fn pending_child_wake(
+    schedule: &Schedule,
+    place: &str,
+    task_id: &str,
+) -> tsukuyomi_store::schedule::Pending {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let pending = schedule.pending(50).await.expect("pending wakes");
+        if let Some(wake) = pending.iter().find(|wake| {
+            wake.reason == "child" && wake.place == place && wake.text.contains(task_id)
+        }) {
+            return wake.clone();
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no child wake for {task_id} at {place} within 10s; pending: {pending:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// The Bug 1 regression, pinned at the store: a spawned task reports the
+/// conversation that started it as its parent, on every read path that
+/// shares the task SELECT (`task`, `working`, `all`, `children_of`).
+/// The old SELECT correlated its subquery on `$self`, which inside the
+/// subquery is the spawned edge itself, so `parent` always read back
+/// `None` and no settled task ever woke its parent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_spawned_task_reports_its_parent_conversation() {
+    let Some((_store, tasks)) = live("tasks_parent").await else {
+        return;
+    };
+    // A task seeded straight through the store, as a live parent left it:
+    // forked from a plain place, never run by a runner in this process.
+    let plain = tasks
+        .start(
+            &format!("discord:#parent/{}", tsukuyomi::id()),
+            Some("discord:#parent"),
+            "Write one note.",
+            None,
+            "offline/offline",
+        )
+        .await
+        .expect("seeded");
+    assert_eq!(
+        plain.parent.as_deref(),
+        Some("discord:#parent"),
+        "start's read-back names the parent"
+    );
+    let read = tasks
+        .task(&plain.id)
+        .await
+        .expect("read")
+        .expect("the task");
+    assert_eq!(
+        read.parent.as_deref(),
+        Some("discord:#parent"),
+        "task() parent"
+    );
+    let working = tasks.working().await.expect("working");
+    assert_eq!(
+        working
+            .iter()
+            .find(|task| task.id == plain.id)
+            .and_then(|task| task.parent.as_deref()),
+        Some("discord:#parent"),
+        "working() parent"
+    );
+    let all = tasks.all().await.expect("all");
+    assert_eq!(
+        all.iter()
+            .find(|task| task.id == plain.id)
+            .and_then(|task| task.parent.as_deref()),
+        Some("discord:#parent"),
+        "all() parent"
+    );
+
+    // A task forked from another task: the parent is that task's own
+    // conversation key, and `children_of` walks the same edge.
+    let child = tasks
+        .start(
+            &format!("{}/{}", plain.context, tsukuyomi::id()),
+            Some(&plain.context),
+            "Write one note.",
+            None,
+            "offline/offline",
+        )
+        .await
+        .expect("seeded child");
+    assert_eq!(child.parent.as_deref(), Some(plain.context.as_str()));
+    let children = tasks.children_of(&plain.id).await.expect("children");
+    let found = children
+        .iter()
+        .find(|task| task.id == child.id)
+        .expect("the child among its parent's children");
+    assert_eq!(
+        found.parent.as_deref(),
+        Some(plain.context.as_str()),
+        "children_of() parent"
+    );
+}
+
+/// Bug 1 at the runner: a task whose model always fails settles `failed`
+/// AND wakes its parent — a pending wake row with reason `child` at the
+/// parent place, carrying the "could not answer" line. Before the parent
+/// fix the settle happened but the wake silently never did.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_task_wakes_its_parent() {
+    let Some((store, tasks)) = live("tasks_wake").await else {
+        return;
+    };
+    let model: Arc<dyn Model> = Arc::new(FlapModel {
+        fail: Arc::new(AtomicBool::new(true)),
+    });
+    let (_scratch, tools, hub) = rig(store.clone(), &tasks, model).await;
+
+    let started = tools
+        .start(
+            Some("discord:#wake"),
+            "Write one note.",
+            None,
+            "offline/offline",
+        )
+        .await
+        .expect("started");
+    assert_eq!(
+        started.parent.as_deref(),
+        Some("discord:#wake"),
+        "the started task names its parent"
+    );
+
+    let waited = ToolHost::execute(
+        &*tools,
+        "task",
+        &json!({ "action": "wait", "tasks": [started.id.clone()], "seconds": 30 }),
+    )
+    .await
+    .expect("waited");
+    let waited_text = waited.as_str().expect("wait text");
+    assert!(
+        waited_text.contains("failed"),
+        "the wait reports the failure: {waited_text}"
+    );
+
+    let task = tasks
+        .task(&started.id)
+        .await
+        .expect("read")
+        .expect("the task");
+    assert_eq!(task.state, "failed");
+    assert_eq!(task.outcome.as_deref(), Some("failed"));
+    assert_eq!(task.parent.as_deref(), Some("discord:#wake"));
+    // The agent wraps a failed turn generically (the model's own words do
+    // not survive into the task error), so what is pinned here is that a
+    // failure stands on the row at all — the wake below is where the
+    // parent reads that the task could not answer.
+    assert!(
+        task.error.as_deref().is_some_and(|error| !error.is_empty()),
+        "the failure is recorded on the row: {:?}",
+        task.error
+    );
+
+    let wake = pending_child_wake(&Schedule::new(store), "discord:#wake", &started.id).await;
+    assert!(
+        wake.text.contains("could not answer"),
+        "the wake carries the could-not-answer line: {}",
+        wake.text
+    );
+
+    let _ = hub.shutdown().await;
+}
+
+/// Bug 2, pinned: a task settled failed — as an earlier restart used to
+/// settle the tasks it found working — can be revived by id. It re-runs
+/// from its brief in its own conversation through the ordinary runner,
+/// settles answered with its new result, and wakes its parent again;
+/// a task that has not ended is refused by name, never double-run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dead_task_can_be_revived_and_wakes_its_parent_again() {
+    let Some((store, tasks)) = live("tasks_revive").await else {
+        return;
+    };
+    let fail = Arc::new(AtomicBool::new(true));
+    let model: Arc<dyn Model> = Arc::new(FlapModel {
+        fail: Arc::clone(&fail),
+    });
+    let (_scratch, tools, hub) = rig(store.clone(), &tasks, model).await;
+
+    // The dead task: seeded and settled failed by the store alone, the
+    // way a previous process's restart left it — never run by this rig.
+    let seeded = tasks
+        .start(
+            &format!("discord:#revive/{}", tsukuyomi::id()),
+            Some("discord:#revive"),
+            "Write one note.",
+            None,
+            "offline/offline",
+        )
+        .await
+        .expect("seeded");
+    let dead = tasks
+        .finish_failed(&seeded.id, "provider exploded")
+        .await
+        .expect("settled failed");
+    assert_eq!(dead.state, "failed");
+    assert_eq!(dead.outcome.as_deref(), Some("failed"));
+    assert_eq!(dead.parent.as_deref(), Some("discord:#revive"));
+
+    // A task that has not ended is refused, naming its state.
+    let running = tasks
+        .start(
+            &format!("discord:#revive/{}", tsukuyomi::id()),
+            Some("discord:#revive"),
+            "Write one note.",
+            None,
+            "offline/offline",
+        )
+        .await
+        .expect("seeded running");
+    tasks
+        .mark_working(&running.id)
+        .await
+        .expect("marked working");
+    let refused = tools
+        .revive(&running.id)
+        .await
+        .expect_err("a running task is not revived");
+    assert!(
+        refused.to_string().contains("working"),
+        "the refusal names the running state: {refused}"
+    );
+    let still = tasks
+        .task(&running.id)
+        .await
+        .expect("read")
+        .expect("the task");
+    assert_eq!(
+        still.state, "working",
+        "the refused revive left the row alone"
+    );
+
+    // Revive through the tool surface, with the model healed.
+    fail.store(false, Ordering::SeqCst);
+    let revived = ToolHost::execute(
+        &*tools,
+        "task",
+        &json!({ "action": "revive", "task": seeded.id.clone() }),
+    )
+    .await
+    .expect("revived");
+    let revived_text = revived.as_str().expect("revive text");
+    assert!(
+        revived_text.contains("revived") && revived_text.contains(&seeded.id),
+        "the tool answers the revival: {revived_text}"
+    );
+
+    let waited = ToolHost::execute(
+        &*tools,
+        "task",
+        &json!({ "action": "wait", "tasks": [seeded.id.clone()], "seconds": 30 }),
+    )
+    .await
+    .expect("waited");
+    let waited_text = waited.as_str().expect("wait text");
+    assert!(
+        waited_text.contains(ANSWER),
+        "the revived task answered with the model's answer: {waited_text}"
+    );
+
+    let task = tasks
+        .task(&seeded.id)
+        .await
+        .expect("read")
+        .expect("the task");
+    assert_eq!(task.state, "done", "re-run to a new end, not left failed");
+    assert_eq!(task.outcome.as_deref(), Some("answered"));
+    assert_eq!(task.result.as_deref(), Some(ANSWER));
+    assert_eq!(task.error, None, "the old failure is cleared");
+    assert_eq!(task.parent.as_deref(), Some("discord:#revive"));
+
+    // The revived settle wakes the parent again, answered this time: the
+    // store-settled failure above wrote no wake, so this row is the
+    // revival's alone.
+    let wake = pending_child_wake(&Schedule::new(store), "discord:#revive", &seeded.id).await;
+    assert!(
+        wake.text.contains("finished"),
+        "the wake carries the finished line: {}",
+        wake.text
+    );
 
     let _ = hub.shutdown().await;
 }

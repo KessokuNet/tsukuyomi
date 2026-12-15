@@ -268,12 +268,21 @@ A child is the same agent with a separate conversation, not a second thread insi
 parent's transcript. The intended child runner shares a cap across descendants, starts from
 a self-contained brief, keeps state and result in `child`, and routes completion back to the
 starter. If the starter is not running, completion must still reach the bot rather than be
-lost. Stopping a child stops its descendants too. Scheduling and the exact completion-wake
-policy are not implemented yet; the existing `children` stub is a design, not a worker pool.
-A task still `starting`/`working` at a restart is re-driven at startup — its brief re-asked
-in its own context through the ordinary runner, so the driver resumes the checkpointed run
-and its end settles and wakes its parent as any task's does; it is no longer settled failed
-at startup.
+lost. Stopping a child stops its descendants too. Scheduling is the clock's; the
+completion wake is one `child` wake row into the parent conversation, written when the
+end settles (answered or failed alike; a stop settles without one — the stopper already
+knows). A task still `starting`/`working` at a restart is re-driven at startup — its
+brief re-asked in its own context through the ordinary runner, so the driver resumes the
+checkpointed run and its end settles and wakes its parent as any task's does; it is no
+longer settled failed at startup.
+
+An ended task — `done`, `failed` or `stopped`, including one an earlier restart settled
+failed — can be revived by id: its row resets to `starting` with the end cleared and its
+brief is re-asked in its own conversation through the ordinary runner, so the
+checkpointed run resumes and the new end settles and wakes the parent again. A running
+task is refused a revive (it is steered or stopped instead), and a steered message to an
+ended task is still refused outright — revive is the explicit way back, never a silent
+continuation.
 
 A running child can be steered instead of stopped and restarted: a message naming it lands
 in its conversation — read mid-turn at its next step boundary when the turn takes it, or

@@ -13,6 +13,8 @@
 //! "everything this conversation started" is a traversal, and a routine's
 //! firing names the task it started in `routine_run.child`.
 
+use std::collections::HashMap;
+
 use serde_json::{Value, json};
 use tsukuyomi_core::{Error, Result};
 
@@ -175,51 +177,128 @@ impl Tasks {
         let answer = self
             .store
             .execute(&format!(
-                "SELECT <string> id AS id, <string> conversation AS conversation_id, \
-                 conversation.key AS context, brief, profile, model, state, outcome, \
-                 result, error, (SELECT VALUE in.key FROM spawned WHERE out = $self LIMIT 1) AS parent \
-                 FROM {} LIMIT 1;",
+                "SELECT {TASK_SELECT} FROM {} LIMIT 1;",
                 record_in("child", id)?
             ))
             .await?;
-        Ok(answer
-            .as_array()
-            .and_then(|rows| rows.first())
-            .and_then(task_row))
+        let mut tasks = task_rows(&answer);
+        self.with_parents(&mut tasks).await?;
+        Ok(tasks.into_iter().next())
     }
 
     /// The tasks still working, oldest first.
     pub async fn working(&self) -> Result<Vec<Task>> {
         let answer = self
             .store
-            .execute(
-                "SELECT <string> id AS id, <string> conversation AS conversation_id, \
-                 conversation.key AS context, brief, profile, model, state, outcome, \
-                 result, error, (SELECT VALUE in.key FROM spawned WHERE out = $self LIMIT 1) AS parent \
-                 FROM child WHERE state IN ['starting', 'working'] ORDER BY started_at;",
-            )
+            .execute(&format!(
+                "SELECT {TASK_SELECT} FROM child \
+                 WHERE state IN ['starting', 'working'] ORDER BY started_at;"
+            ))
             .await?;
-        Ok(answer
-            .as_array()
-            .map(|rows| rows.iter().filter_map(task_row).collect())
-            .unwrap_or_default())
+        let mut tasks = task_rows(&answer);
+        self.with_parents(&mut tasks).await?;
+        Ok(tasks)
     }
 
     /// Every task, oldest first. Bounded by the caller when it matters.
     pub async fn all(&self) -> Result<Vec<Task>> {
         let answer = self
             .store
-            .execute(
-                "SELECT <string> id AS id, <string> conversation AS conversation_id, \
-                 conversation.key AS context, brief, profile, model, state, outcome, \
-                 result, error, (SELECT VALUE in.key FROM spawned WHERE out = $self LIMIT 1) AS parent \
-                 FROM child ORDER BY started_at;",
-            )
+            .execute(&format!(
+                "SELECT {TASK_SELECT} FROM child ORDER BY started_at;"
+            ))
             .await?;
-        Ok(answer
-            .as_array()
-            .map(|rows| rows.iter().filter_map(task_row).collect())
-            .unwrap_or_default())
+        let mut tasks = task_rows(&answer);
+        self.with_parents(&mut tasks).await?;
+        Ok(tasks)
+    }
+
+    /// Fill each task's `parent` — the key of the conversation its
+    /// `spawned` edge comes from — in two batched reads after the task
+    /// rows: the edges for these tasks, then the conversations they name.
+    ///
+    /// Resolved in Rust, not in the SELECT: the correlated subquery this
+    /// replaces filtered on `out = $self`, but inside a subquery `$self`
+    /// is the subquery's own row (the spawned edge), not the outer task —
+    /// `$parent` names the enclosing row in SurrealQL v4 — so the
+    /// predicate never matched, the subquery answered `[]`, and every
+    /// task read back with no parent and never woke one (the kaguya
+    /// history: no `child` wake row, ever). Reading the edge's `in`
+    /// record and then that conversation's `key` by id needs no
+    /// link-traversal syntax at all, and one pair of queries serves a
+    /// whole page of tasks. A task with no edge keeps `parent: None`.
+    async fn with_parents(&self, tasks: &mut [Task]) -> Result<()> {
+        if tasks.is_empty() {
+            return Ok(());
+        }
+        let marks = tasks
+            .iter()
+            .map(|task| record_in("child", &task.id))
+            .collect::<Result<Vec<_>>>()?;
+        let edges = self
+            .store
+            .execute(&format!(
+                "SELECT <string> in AS parent_id, <string> out AS task \
+                 FROM spawned WHERE out IN [{}];",
+                marks.join(", ")
+            ))
+            .await?;
+        let mut links: Vec<(String, String)> = Vec::new();
+        let mut parent_ids: Vec<String> = Vec::new();
+        if let Some(rows) = edges.as_array() {
+            for row in rows {
+                let (Some(parent_id), Some(task)) = (
+                    row.get("parent_id").and_then(Value::as_str),
+                    row.get("task").and_then(Value::as_str),
+                ) else {
+                    continue;
+                };
+                if !parent_ids.iter().any(|id| id == parent_id) {
+                    parent_ids.push(parent_id.to_string());
+                }
+                links.push((task.to_string(), parent_id.to_string()));
+            }
+        }
+        if parent_ids.is_empty() {
+            return Ok(());
+        }
+        let marks = parent_ids
+            .iter()
+            .map(|id| record_in("conversation", id))
+            .collect::<Result<Vec<_>>>()?;
+        let conversations = self
+            .store
+            .execute(&format!(
+                "SELECT <string> id AS id, key FROM conversation WHERE id IN [{}];",
+                marks.join(", ")
+            ))
+            .await?;
+        let mut keys: HashMap<String, String> = HashMap::new();
+        if let Some(rows) = conversations.as_array() {
+            for row in rows {
+                if let (Some(id), Some(key)) = (
+                    row.get("id").and_then(Value::as_str),
+                    row.get("key").and_then(Value::as_str),
+                ) {
+                    keys.insert(id.to_string(), key.to_string());
+                }
+            }
+        }
+        // The first edge wins, as the old `LIMIT 1` subquery intended;
+        // `start` writes exactly one edge per task, so this is belt and
+        // braces against a hand-edited store with two.
+        let mut parents: HashMap<String, String> = HashMap::new();
+        for (task, parent_id) in links {
+            if let Some(key) = keys.get(&parent_id) {
+                parents.entry(task).or_insert_with(|| key.clone());
+            }
+        }
+        for task in tasks.iter_mut() {
+            if let Some(parent) = parents.get(&task.id) {
+                task.parent = Some(parent.clone());
+            }
+        }
+        Ok(())
     }
 
     /// Name `task` in the routine firing that started it (`routine_run.child`).
@@ -238,24 +317,23 @@ impl Tasks {
     }
 
     /// The tasks `id` started, directly: rows whose `spawned` edge comes
-    /// from this task's conversation. `stop` walks this out.
+    /// from this task's conversation. `stop` walks this out. The `IN` is
+    /// load-bearing: the subquery answers an array, and `in = (…)`
+    /// compared the record to the array and never matched — so no
+    /// descendant was ever found through here.
     pub async fn children_of(&self, id: &str) -> Result<Vec<Task>> {
         let answer = self
             .store
             .execute(&format!(
-                "SELECT <string> id AS id, <string> conversation AS conversation_id, \
-                 conversation.key AS context, brief, profile, model, state, outcome, \
-                 result, error, (SELECT VALUE in.key FROM spawned WHERE out = $self LIMIT 1) AS parent \
-                 FROM child WHERE id IN (SELECT VALUE out FROM spawned \
-                   WHERE in = (SELECT VALUE conversation FROM {})) \
+                "SELECT {TASK_SELECT} FROM child WHERE id IN (SELECT VALUE out FROM spawned \
+                   WHERE in IN (SELECT VALUE conversation FROM {})) \
                  ORDER BY started_at;",
                 record_in("child", id)?
             ))
             .await?;
-        Ok(answer
-            .as_array()
-            .map(|rows| rows.iter().filter_map(task_row).collect())
-            .unwrap_or_default())
+        let mut tasks = task_rows(&answer);
+        self.with_parents(&mut tasks).await?;
+        Ok(tasks)
     }
 
     /// Mark a task working (its turn is running).
@@ -271,17 +349,53 @@ impl Tasks {
 
     /// Settle a task that answered: state `done`, outcome `answered`.
     pub async fn finish_answered(&self, id: &str, result: &str) -> Result<Task> {
-        self.settle(id, "done", Some("answered"), Some(result), None).await
+        self.settle(id, "done", Some("answered"), Some(result), None)
+            .await
     }
 
     /// Settle a task that failed: state `failed`, outcome `failed`.
     pub async fn finish_failed(&self, id: &str, error: &str) -> Result<Task> {
-        self.settle(id, "failed", Some("failed"), None, Some(error)).await
+        self.settle(id, "failed", Some("failed"), None, Some(error))
+            .await
     }
 
     /// Settle a task that was stopped: state `stopped`, outcome `stopped`.
     pub async fn finish_stopped(&self, id: &str) -> Result<Task> {
-        self.settle(id, "stopped", Some("stopped"), None, None).await
+        self.settle(id, "stopped", Some("stopped"), None, None)
+            .await
+    }
+
+    /// Revive an ended task for another run: back to `starting`, its
+    /// outcome, result, error and end time cleared, so the runner's
+    /// re-asked brief resumes it in its own context exactly as a restart
+    /// resumes a working task. Only a terminal task (`done`, `failed`,
+    /// `stopped`) can be revived — the UPDATE is guarded by state, so a
+    /// running task is refused (named, with its state) rather than
+    /// double-run, including when two revives race: the loser's guard
+    /// no longer matches the `starting` the winner wrote.
+    pub async fn revive(&self, id: &str) -> Result<Task> {
+        let answer = self
+            .store
+            .execute(&format!(
+                "UPDATE {} SET state = 'starting', outcome = NONE, result = NONE, \
+                 error = NONE, ended_at = NONE \
+                 WHERE state IN ['done', 'failed', 'stopped'] RETURN VALUE <string> id;",
+                record_in("child", id)?
+            ))
+            .await?;
+        match created(&answer) {
+            Some(revived) => self
+                .task(&revived)
+                .await?
+                .ok_or_else(|| Error::Store("the revived task could not be read back".into())),
+            None => match self.task(id).await? {
+                Some(task) => Err(Error::Tool(format!(
+                    "task {} is {}, not ended: only a done, failed or stopped task can be revived",
+                    task.id, task.state
+                ))),
+                None => Err(Error::Tool(format!("no task `{id}`"))),
+            },
+        }
     }
 
     async fn settle(
@@ -382,7 +496,23 @@ impl Tasks {
 /// The provider half of a `provider/model` id, or the whole string when it
 /// names no provider.
 fn provider_of(model: &str) -> &str {
-    model.split_once('/').map_or(model, |(provider, _)| provider)
+    model
+        .split_once('/')
+        .map_or(model, |(provider, _)| provider)
+}
+
+/// The task columns every read selects. `parent` is deliberately not
+/// among them: it is resolved from the `spawned` edge by
+/// [`Tasks::with_parents`], for the reason given there.
+const TASK_SELECT: &str = "<string> id AS id, <string> conversation AS conversation_id, \
+    conversation.key AS context, brief, profile, model, state, outcome, result, error";
+
+/// The task rows of a select answer, in answer order.
+fn task_rows(answer: &Value) -> Vec<Task> {
+    answer
+        .as_array()
+        .map(|rows| rows.iter().filter_map(task_row).collect())
+        .unwrap_or_default()
 }
 
 /// One task row out of a select.
@@ -390,13 +520,25 @@ fn task_row(row: &Value) -> Option<Task> {
     Some(Task {
         id: row.get("id")?.as_str()?.to_string(),
         context: row.get("context")?.as_str()?.to_string(),
-        parent: row.get("parent").and_then(Value::as_str).map(str::to_string),
+        parent: row
+            .get("parent")
+            .and_then(Value::as_str)
+            .map(str::to_string),
         brief: row.get("brief")?.as_str().unwrap_or_default().to_string(),
-        profile: row.get("profile").and_then(Value::as_str).map(str::to_string),
+        profile: row
+            .get("profile")
+            .and_then(Value::as_str)
+            .map(str::to_string),
         model: row.get("model")?.as_str().unwrap_or_default().to_string(),
         state: row.get("state")?.as_str().unwrap_or("starting").to_string(),
-        outcome: row.get("outcome").and_then(Value::as_str).map(str::to_string),
-        result: row.get("result").and_then(Value::as_str).map(str::to_string),
+        outcome: row
+            .get("outcome")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        result: row
+            .get("result")
+            .and_then(Value::as_str)
+            .map(str::to_string),
         error: row.get("error").and_then(Value::as_str).map(str::to_string),
     })
 }
