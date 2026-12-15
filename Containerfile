@@ -175,8 +175,8 @@ RUN --mount=type=cache,id=registry,target=/usr/local/cargo/registry,sharing=lock
     trap 'sccache --stop-server >/dev/null 2>&1 || true' EXIT; \
     if [ -f /run/secrets/sccache_env ]; then set -a; . /run/secrets/sccache_env; set +a; fi; \
     if [ -n "$SCCACHE_BUCKET" ]; then \
-      echo "sccache: S3 bucket '$SCCACHE_BUCKET' at '${SCCACHE_ENDPOINT:-the AWS default}' \\
-            (region '${SCCACHE_REGION:-the client default}', prefix '$SCCACHE_S3_KEY_PREFIX')"; \
+      echo "sccache: S3 bucket '$SCCACHE_BUCKET' at '${SCCACHE_ENDPOINT:-the AWS default}'" \
+           "(region '${SCCACHE_REGION:-the client default}', prefix '$SCCACHE_S3_KEY_PREFIX')"; \
       export SCCACHE_BUCKET SCCACHE_ENDPOINT SCCACHE_REGION SCCACHE_S3_USE_SSL \
              SCCACHE_S3_KEY_PREFIX; \
     else \
