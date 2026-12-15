@@ -11,7 +11,7 @@
 #
 # Environment (all optional):
 #   TOOLSERVER_IMAGE    artifact repository
-#                       (default registry.chi1.cappuchino.xyz/kessokunet/tsukuyomi-toolserver)
+#                       (default ghcr.io/kessokunet/tsukuyomi-toolserver)
 #   TOOLSERVER_DEST     where the binary is installed
 #                       (default $HOME/.local/libexec/tsukuyomi/tsukuyomi-toolserver)
 #   TOOLSERVER_SERVICE  user service restarted after install
@@ -32,7 +32,7 @@
 set -eu
 
 tag=${1:-latest}
-TOOLSERVER_IMAGE=${TOOLSERVER_IMAGE:-registry.chi1.cappuchino.xyz/kessokunet/tsukuyomi-toolserver}
+TOOLSERVER_IMAGE=${TOOLSERVER_IMAGE:-ghcr.io/kessokunet/tsukuyomi-toolserver}
 TOOLSERVER_DEST=${TOOLSERVER_DEST:-$HOME/.local/libexec/tsukuyomi/tsukuyomi-toolserver}
 TOOLSERVER_SERVICE=${TOOLSERVER_SERVICE:-tsukuyomi-tools.service}
 SKIP_RESTART=${SKIP_RESTART:-}

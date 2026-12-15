@@ -50,9 +50,9 @@ scripts/build-image.sh              # -> tsukuyomi:latest
 The `Containerfile` builds the bot, `tsukuyomi-toolserver` and `tsukuyomi-acp` in one image: a
 Rust build stage and a slim runtime (tini as PID 1) with the tools a coworker is expected to
 have. No configuration and no secret is in any layer; `tsukuyomi.toml` is mounted at
-`/etc/tsukuyomi/tsukuyomi.toml` and `/workspace` is where the bot folder goes. Forgejo CI
-(`.forgejo/workflows/oci.yml`) builds and pushes the same image to
-`git.cappuchino.xyz/kessokunet/tsukuyomi` (`main`+`sha-<short>` from `main`, `X.Y.Z`+`latest`
+`/etc/tsukuyomi/tsukuyomi.toml` and `/workspace` is where the bot folder goes. GitHub Actions CI
+(`.github/workflows/oci.yml`) builds and pushes the same image to
+`ghcr.io/kessokunet/tsukuyomi` (`sha-<short>` always, `latest` only from `main`, `X.Y.Z`
 from a `vX.Y.Z` tag); deploying and rolling back stay host scripts. `just oci` queues a local
 build through pueue.
 
@@ -61,7 +61,7 @@ sccache for compiled crates (its directory lives in the target bind, so it survi
 builds), the target directory bound from the host (a release build of this workspace is several
 gigabytes, and a container-size quota is otherwise enough to kill the build), and the layer
 cache through `--cache-from`/`--cache-to` — a registry cache when `TSUKUYOMI_BUILD_CACHE_REF`
-names one, so CI and other machines share it.
+names one, so other machines can share it.
 
 sccache caches to local disk by default, which needs no credentials and cannot fail because a
 remote is down. To share compiled crates through Garage instead, give it a bucket and a

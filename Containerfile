@@ -1,9 +1,9 @@
 # syntax=docker/dockerfile:1
 
 # An OCI image for tsukuyomi: the bot, the tool server it talks to over a unix socket, and
-# the ACP bridge, in one image under three names in /usr/local/bin. Forgejo CI
-# (.forgejo/workflows/oci.yml) builds and pushes it to
-# git.cappuchino.xyz/kessokunet/tsukuyomi; deploys still mount config and secrets from the host.
+# the ACP bridge, in one image under three names in /usr/local/bin. GitHub Actions CI
+# (.github/workflows/oci.yml) builds and pushes it to
+# ghcr.io/kessokunet/tsukuyomi; deploys still mount config and secrets from the host.
 #
 # ```sh
 # podman build -t tsukuyomi .            # or: docker build -t tsukuyomi .
@@ -239,7 +239,7 @@ ARG GIT_SHA=""
 ARG VERSION=""
 LABEL org.opencontainers.image.title="tsukuyomi" \
       org.opencontainers.image.description="An agent in Rust: the loop, the wires and the memory, as one process." \
-      org.opencontainers.image.source="https://git.cappuchino.xyz/KessokuNet/tsukuyomi" \
+      org.opencontainers.image.source="https://github.com/KessokuNet/tsukuyomi" \
       org.opencontainers.image.revision="${GIT_SHA}" \
       org.opencontainers.image.version="${VERSION}"
 

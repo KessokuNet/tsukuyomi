@@ -775,9 +775,9 @@ what was added reaches it through `tool.list`. Its deployment wiring is
 `ExecReload=/usr/bin/podman kill --signal=HUP systemd-<unit>` in `[Service]` — the toolserver
 container runs the binary directly as PID 1, no tini, so the signal lands on it.
 On kaguya the bare-metal wiring is the deployment actually in use: the binary is
-released as the single-file OCI artifact `kessokunet/tsukuyomi-toolserver` (tags mirror
+released as the single-file OCI artifact `ghcr.io/kessokunet/tsukuyomi-toolserver` (tags mirror
 the bot image: `sha-<7>` always, `latest` only on main, `X.Y.Z` on tags; built by
-`.forgejo/workflows/oci.yml` from the same run's image) and installed on the host by
+`.github/workflows/oci.yml` from the same run's image) and installed on the host by
 `scripts/deploy-toolserver.sh` (pull, extract, atomic install, restart
 `tsukuyomi-tools.service`, `.bak` rollback) to
 `~/.local/libexec/tsukuyomi/tsukuyomi-toolserver`, with

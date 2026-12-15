@@ -1,0 +1,220 @@
+# CI for the image: check the tree, then build the OCI image and publish it
+# to GHCR (ghcr.io/kessokunet/tsukuyomi), plus the single-file toolserver
+# artifact (ghcr.io/kessokunet/tsukuyomi-toolserver, from
+# Containerfile.toolserver built off the just-pushed image) whose tags
+# mirror the main image's. Deploying and rolling back remain host scripts
+# (docs/parity.md, Operations).
+#
+# Runners: GitHub-hosted ubuntu-latest, with Docker/buildx on the VM. The
+# Forgejo-era runner workarounds are gone with the self-hosted fedora
+# runners: no privileged podman-on-tmpfs, no buildah --isolation/
+# --network=host flags, and no scripts/build-image.sh in CI (that script
+# remains the local-build path; the buildx invocations below are its CI
+# equivalent). Pushes use the job's GITHUB_TOKEN (packages: write) via a
+# plain `docker login`; the packages are public, so hosts pull them
+# anonymously (kaguya deploys the toolserver with no credentials).
+#
+# sccache: there is no Garage/S3 backend any more, and no secret beyond
+# the default token. In the check job the disk cache lives in
+# $RUNNER_TEMP/sccache and is persisted between runs with actions/cache.
+# In the image build no SCCACHE_BUCKET build-arg is passed, so the
+# in-build sccache runs disk-mode in its /sccache cache mount; the
+# type=gha cache export persists that mount between runs. That pair
+# (actions/cache for the check job, type=gha for the build) replaces the
+# cluster-local Garage bucket. A cache that GitHub evicts only costs
+# time, never correctness.
+#
+# Layer cache: buildx's GitHub Actions cache (type=gha,mode=max)
+# replaces buildah's registry cache. Two differences matter. mode=max
+# (not min) is what also exports the Containerfile's cache mounts — the
+# /sccache disk cache and the crate registry — not just stage layers.
+# And buildah's form does not carry over: buildah took a plain UNTAGGED
+# repository for --cache-from/--cache-to and tagged each cached layer by
+# its hash there (run 17); type=gha needs no repository at all.
+#
+# Gate: `cargo check --workspace --all-targets --locked`. The tree does not
+# pass fmt --check or clippy -D warnings today (pre-existing), so neither is
+# a gate until the tree is clean.
+#
+# Tags: sha-<7> always; X.Y.Z on a vX.Y.Z tag; latest only on main.
+name: oci
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: oci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  IMAGE: ghcr.io/kessokunet/tsukuyomi
+  RUST_TOOLCHAIN: "1.100"
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: rust toolchain
+        run: |
+          set -euo pipefail
+          command -v rustup >/dev/null || curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs |
+            sh -s -- -y --profile minimal --default-toolchain "$RUST_TOOLCHAIN"
+          . "$HOME/.cargo/env"
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy
+          rustup default "$RUST_TOOLCHAIN"
+          rustc --version
+
+      - name: a cargo cache between runs
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
+
+      - name: sccache
+        run: |
+          set -euo pipefail
+          version=0.21.0
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl -fsSL "https://github.com/mozilla/sccache/releases/download/v$version/sccache-v$version-x86_64-unknown-linux-musl.tar.gz" |
+            tar xz --strip-components=1 -C "$RUNNER_TEMP/bin" "sccache-v$version-x86_64-unknown-linux-musl/sccache"
+          export PATH="$RUNNER_TEMP/bin:$PATH"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          sccache --version
+          {
+            echo "RUSTC_WRAPPER=sccache"
+            echo "SCCACHE_DIR=$RUNNER_TEMP/sccache"
+          } >> "$GITHUB_ENV"
+
+      - name: a sccache cache between runs
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/sccache
+          key: sccache-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: sccache-${{ runner.os }}-
+
+      - name: check
+        run: |
+          # A leftover server from an earlier job would otherwise accept
+          # our clients and stall them (run 35 died in `rustc -vV` waiting
+          # for server startup). None should be running in this job; stop
+          # any straggler.
+          sccache --stop-server >/dev/null 2>&1 || true
+          . "$HOME/.cargo/env"
+          cargo check --workspace --all-targets --locked
+
+      - name: sccache stats
+        if: always()
+        run: sccache --show-stats || true
+
+  image:
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: set up buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: log in to GHCR
+        run: echo "${{ github.token }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: Build and push the image
+        env:
+          PUSH_LATEST: ${{ github.ref == 'refs/heads/main' }}
+        run: |
+          set -euo pipefail
+          short=$(git rev-parse --short=7 HEAD)
+          long=$(git rev-parse HEAD)
+          version=""
+          tags="$IMAGE:sha-$short"
+          if [ "${GITHUB_REF_TYPE:-}" = tag ]; then
+            version=${GITHUB_REF_NAME#v}
+            tags="$tags $IMAGE:$version"
+          fi
+          if [ "$PUSH_LATEST" = "true" ]; then
+            tags="$tags $IMAGE:latest"
+            echo "Publishing $IMAGE:sha-$short and :latest"
+          else
+            echo "Publishing $IMAGE:sha-$short only: not main, so :latest stays where it is"
+          fi
+          tag_args=()
+          for tag in $tags; do
+            tag_args+=(--tag "$tag")
+          done
+          docker buildx build \
+            --file Containerfile \
+            --build-arg GIT_SHA="$long" \
+            --build-arg VERSION="$version" \
+            --cache-from type=gha \
+            --cache-to type=gha,mode=max \
+            "${tag_args[@]}" \
+            --push \
+            .
+          for tag in $tags; do
+            docker buildx imagetools inspect "$tag" >/dev/null
+            echo "verified $tag"
+          done
+
+      # The single-file toolserver artifact: derived from the image just
+      # pushed above (TOOLSERVER_IMAGE=$IMAGE:sha-$short, never :latest, so
+      # the artifact always matches this run's build) — no recompilation.
+      # Tags mirror the main image's; installed on hosts by
+      # scripts/deploy-toolserver.sh (see Containerfile.toolserver).
+      - name: Build and push the toolserver artifact
+        env:
+          PUSH_LATEST: ${{ github.ref == 'refs/heads/main' }}
+        run: |
+          set -euo pipefail
+          short=$(git rev-parse --short=7 HEAD)
+          long=$(git rev-parse HEAD)
+          version=""
+          artifact="${IMAGE}-toolserver"
+          tags="$artifact:sha-$short"
+          if [ "${GITHUB_REF_TYPE:-}" = tag ]; then
+            version=${GITHUB_REF_NAME#v}
+            tags="$tags $artifact:$version"
+          fi
+          if [ "$PUSH_LATEST" = "true" ]; then
+            tags="$tags $artifact:latest"
+            echo "Publishing $artifact:sha-$short and :latest"
+          else
+            echo "Publishing $artifact:sha-$short only: not main, so :latest stays where it is"
+          fi
+          tag_args=()
+          for tag in $tags; do
+            tag_args+=(--tag "$tag")
+          done
+          docker buildx build \
+            --file Containerfile.toolserver \
+            --build-arg TOOLSERVER_IMAGE="$IMAGE:sha-$short" \
+            --build-arg GIT_SHA="$long" \
+            --build-arg VERSION="$version" \
+            --cache-from type=gha \
+            --cache-to type=gha,mode=max \
+            "${tag_args[@]}" \
+            --push \
+            .
+          for tag in $tags; do
+            docker buildx imagetools inspect "$tag" >/dev/null
+            echo "verified $tag"
+          done

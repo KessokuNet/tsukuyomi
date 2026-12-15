@@ -7,10 +7,10 @@
 #
 # * **sccache** caches each crate's compiled output in its default cache mount
 #   (`--mount=type=cache,target=/sccache` in the Containerfile; `SCCACHE_DIR` defaults
-#   there). It persists in podman storage between builds. CI overrides the backend
-#   with S3 args instead (see below) — the mount is still there, the server just
-#   talks to Garage. Do not override SCCACHE_DIR at a bind mount: that is what made
-#   local builds diverge from CI.
+#   there). It persists in podman storage between builds. CI uses the same disk
+#   mount (persisted between runs by buildx's type=gha cache; see
+#   .github/workflows/oci.yml). Do not override SCCACHE_DIR at a bind mount: that
+#   is what made local builds diverge from CI.
 # * **the target directory** is bound from the host. A release build of this workspace is
 #   several gigabytes, and keeping it on the host means a container-size quota cannot kill the
 #   build partway through (which is exactly what happened once).
@@ -26,8 +26,9 @@
 # * **the layer cache** (`--cache-from`/`--cache-to`) keeps the stages themselves: the rust
 #   toolchain, the tools, and the sccache install. With
 #   `TSUKUYOMI_BUILD_CACHE_REF` set it is a
-#   registry cache, shared with CI and other machines; without it the local layer store is
-#   used, which already survives between builds on this host.
+#   registry cache, shared with other machines (CI uses buildx's type=gha cache
+#   instead); without it the local layer store is used, which already survives
+#   between builds on this host.
 #
 # The S3 cache is opt-in and needs both a bucket and a credentials file:
 #
