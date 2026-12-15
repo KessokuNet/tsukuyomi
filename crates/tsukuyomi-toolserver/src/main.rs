@@ -5,6 +5,7 @@
 //! tsukuyomi-toolserver --socket PATH        serve them on another socket
 //! tsukuyomi-toolserver --stdio              serve one client on stdin and stdout (for ssh)
 //! tsukuyomi-toolserver --config FILE        read the host's name and MCP servers from FILE
+//! tsukuyomi-toolserver mcp login NAME       authorize an oauth (authorization_code) MCP server in a browser
 //! ```
 //!
 //! In socket mode, `SIGWINCH` and `SIGHUP` re-read that config file and swap the host
@@ -17,7 +18,8 @@
 
 use std::path::{Path, PathBuf};
 
-use clap::Parser;
+use clap::{Parser, Subcommand};
+use stable_eyre::eyre::eyre;
 
 use tsukuyomi_toolserver::{Config, Registry, Server};
 
@@ -45,6 +47,39 @@ struct Arguments {
     /// Serve one client on stdin and stdout, for `ssh <host> tsukuyomi-toolserver --stdio`.
     #[arg(long)]
     stdio: bool,
+
+    /// An MCP administration command instead of serving (see `mcp login`).
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Administer the config's MCP servers.
+    Mcp(McpArgs),
+}
+
+#[derive(Debug, clap::Args)]
+struct McpArgs {
+    #[command(subcommand)]
+    action: McpAction,
+}
+
+#[derive(Debug, Subcommand)]
+enum McpAction {
+    /// Log in to one oauth MCP server: open its authorization URL in a
+    /// browser and store the issued credentials where its config names.
+    Login(LoginArgs),
+}
+
+#[derive(Debug, clap::Args)]
+struct LoginArgs {
+    /// The name of the MCP server in the config to authorize.
+    name: String,
+
+    /// A TOML settings file, instead of the top-level `--config` or the default path.
+    #[arg(long, short)]
+    config: Option<PathBuf>,
 }
 
 #[tokio::main]
@@ -52,6 +87,10 @@ async fn main() -> stable_eyre::Result<()> {
     stable_eyre::install()?;
     log();
     let arguments = Arguments::parse();
+
+    if let Some(command) = &arguments.command {
+        return mcp_command(&arguments, command).await;
+    }
 
     let config = match &arguments.config {
         Some(path) => Config::load(path)?,
@@ -104,6 +143,45 @@ async fn main() -> stable_eyre::Result<()> {
         .await;
     });
     server.serve_unix(&socket).await
+}
+
+/// One `mcp` administration command instead of serving: resolve the config
+/// exactly as startup would (the subcommand's `--config`, else the top-level
+/// `--config`, else the default path when it exists), find the named server
+/// in it, and run the command against it. `login` authorizes an
+/// `authorization_code` oauth server; `oauth::begin_login` refuses any
+/// server whose settings are not that.
+async fn mcp_command(arguments: &Arguments, command: &Command) -> stable_eyre::Result<()> {
+    let Command::Mcp(mcp) = command;
+    let McpAction::Login(login) = &mcp.action;
+    let config = match login.config.clone().or_else(|| arguments.config.clone()) {
+        Some(path) => Config::load(path)?,
+        None => match Config::default_path() {
+            Some(path) if path.exists() => Config::load(&path)?,
+            _ => Config::default(),
+        },
+    };
+    let server = config
+        .mcp
+        .iter()
+        .find(|server| server.name == login.name)
+        .ok_or_else(|| {
+            let available: Vec<&str> = config
+                .mcp
+                .iter()
+                .map(|server| server.name.as_str())
+                .collect();
+            eyre!(
+                "no mcp server named {} in the configuration; available: {}",
+                login.name,
+                if available.is_empty() {
+                    "(none)".to_string()
+                } else {
+                    available.join(", ")
+                }
+            )
+        })?;
+    tsukuyomi_toolserver::oauth::login(server).await
 }
 
 /// Watch for reload signals and re-read the configuration on each, until the process

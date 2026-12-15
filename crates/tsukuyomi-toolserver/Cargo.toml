@@ -20,12 +20,22 @@ base64 = "0.23"
 clap = { version = "4.6", features = ["derive"] }
 globset = "0.4"
 ignore = "0.4"
-rmcp = { version = "3.12", default-features = false, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest"] }
+rmcp = { version = "3.12", default-features = false, features = ["auth", "client", "transport-child-process", "transport-streamable-http-client-reqwest"] }
+# rmcp 3.12 is built on reqwest 0.13 while the workspace's own reqwest is 0.12:
+# distinct major versions, distinct `Client` types, and rmcp's auth client
+# must wrap rmcp's. Renamed so both can be direct dependencies; features
+# mirror rmcp's own dep spec (TLS comes from feature unification).
+rmcp-reqwest = { package = "reqwest", version = "0.13", default-features = false, features = ["json", "stream"] }
+async-trait.workspace = true
+futures.workspace = true
+http.workspace = true
+sse-stream = "0.2"
+url = "2"
 serde.workspace = true
 serde_json.workspace = true
 reqwest.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["io-std", "process", "signal", "time"] }
+tokio = { workspace = true, features = ["io-std", "io-util", "net", "process", "signal", "time"] }
 toml.workspace = true
 tsukuyomi-toolhost.workspace = true
 

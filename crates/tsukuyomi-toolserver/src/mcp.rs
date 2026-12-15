@@ -8,10 +8,17 @@
 //!
 //! The client is `rmcp`'s (`3.12`), which is the reference SDK and speaks the protocol's
 //! current revision, so a server this host starts is a server anything else can start too.
-//! Child-process servers (`command`, `args`, `env`) and streamable-HTTP endpoints (`url`,
-//! with a bearer token read from the variable or file the config names) are both wired
-//! through that client, and both are connected when the host starts: a server that will
-//! not connect is reported and left out of the catalog either way.
+//! Child-process servers (`command`, `args`, `env`) and streamable-HTTP endpoints (`url`)
+//! are both wired through that client, and both are connected when the host starts: a
+//! server that will not connect is reported and left out of the catalog either way.
+//!
+//! An HTTP endpoint is authorized one of three ways, never more than one: a bearer token
+//! read from the variable or file the config names, or OAuth ([`crate::oauth`]) — the
+//! `authorization_code` grant, logged in once with `tsk mcp auth` (the toolserver binary's
+//! `mcp login` alias) and refreshed from its
+//! `credentials_file`, or the `client_credentials` grant, exchanged directly and
+//! re-exchanged when rejected. Naming both a bearer token and oauth settings is refused
+//! in the config.
 //!
 //! ```toml
 //! [[mcp]]
@@ -23,6 +30,24 @@
 //! name = "exa"
 //! url = "https://mcp.exa.ai/mcp"
 //! bearer_token_env = "EXA_API_KEY"
+//!
+//! [[mcp]]
+//! name = "remote"
+//! url = "https://mcp.example.com/mcp"
+//!
+//! [mcp.oauth]
+//! grant = "authorization_code"
+//! credentials_file = "remote.credentials.json"
+//!
+//! [[mcp]]
+//! name = "service"
+//! url = "https://mcp.example.com/mcp"
+//!
+//! [mcp.oauth]
+//! grant = "client_credentials"
+//! client_id = "my-client"
+//! client_secret_env = "SERVICE_CLIENT_SECRET"
+//! scopes = ["mcp"]
 //! ```
 
 use std::sync::Arc;
@@ -36,7 +61,7 @@ use serde_json::{Map, Value};
 use stable_eyre::eyre::eyre;
 use tsukuyomi_core::ToolDef;
 
-use crate::config::{McpServerConfig, Transport};
+use crate::config::{McpServerConfig, OAuthGrant, Transport};
 use crate::tools::{RunFuture, Session, Tool, ToolError};
 
 /// The MCP servers one host runs, and their tools.
@@ -230,19 +255,44 @@ async fn connect_one(config: &McpServerConfig) -> stable_eyre::Result<Server> {
                 .map_err(|error| eyre!("{command} did not speak MCP: {error}"))?
         }
         Transport::Http { url } => {
-            // rmcp's streamable-HTTP client over reqwest: it owns the session,
-            // the JSON or SSE response to each POST, and the bearer token, which
-            // its `auth_header` sends as `Authorization: Bearer …` on every
-            // request. The token is read here, from the one place the config
-            // names, and goes no further than the transport config.
-            let mut transport_config = StreamableHttpClientTransportConfig::with_uri(url.clone());
-            if let Some(token) = config.bearer_token()? {
-                transport_config = transport_config.auth_header(token);
+            if let Some(oauth) = &config.oauth {
+                // OAuth endpoints are built by `oauth`: discovery, the stored
+                // or exchanged token, and (for client_credentials) renewal on
+                // rejection all live there. Errors flow back through eyre and
+                // are masked by `connect` before printing, like every other
+                // failure here.
+                match oauth.grant {
+                    OAuthGrant::AuthorizationCode => {
+                        let transport =
+                            crate::oauth::authorization_code_transport(config, &url).await?;
+                        ().serve(transport)
+                            .await
+                            .map_err(|error| eyre!("{url} did not speak MCP: {error}"))?
+                    }
+                    OAuthGrant::ClientCredentials => {
+                        let transport =
+                            crate::oauth::client_credentials_transport(config, &url).await?;
+                        ().serve(transport)
+                            .await
+                            .map_err(|error| eyre!("{url} did not speak MCP: {error}"))?
+                    }
+                }
+            } else {
+                // rmcp's streamable-HTTP client over reqwest: it owns the session,
+                // the JSON or SSE response to each POST, and the bearer token, which
+                // its `auth_header` sends as `Authorization: Bearer …` on every
+                // request. The token is read here, from the one place the config
+                // names, and goes no further than the transport config.
+                let mut transport_config =
+                    StreamableHttpClientTransportConfig::with_uri(url.clone());
+                if let Some(token) = config.bearer_token()? {
+                    transport_config = transport_config.auth_header(token);
+                }
+                let transport = StreamableHttpClientTransport::from_config(transport_config);
+                ().serve(transport)
+                    .await
+                    .map_err(|error| eyre!("{url} did not speak MCP: {error}"))?
             }
-            let transport = StreamableHttpClientTransport::from_config(transport_config);
-            ().serve(transport)
-                .await
-                .map_err(|error| eyre!("{url} did not speak MCP: {error}"))?
         }
     };
     let tools = running

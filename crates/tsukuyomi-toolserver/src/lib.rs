@@ -67,6 +67,7 @@ pub mod decode;
 pub mod env;
 pub mod mask;
 pub mod mcp;
+pub mod oauth;
 pub mod server;
 pub mod tools;
 

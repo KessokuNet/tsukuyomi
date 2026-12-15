@@ -35,7 +35,10 @@ cargo run -p tsk -- ask say hello         # one message (context $USER), answer 
 cargo run -p tsk -- steer <task-id> <words>  # a message to a running task, read at its next step boundary
 cargo run -p tsk -- trace                 # the bot's trace stream: TUI on a TTY, lines piped
 cargo run -p tsk -- acp                   # ACP on stdio for an editor, over A2A
+cargo run -p tsk -- mcp auth <name>       # authorize an OAuth MCP server on this host's toolserver (local: no bot contact)
 ```
+
+`mcp auth` is local where the rest of `tsk` is not: it runs on the toolserver's host, reads that host's toolserver config (`--config` to name one file, else the default `toolserver.toml`), opens the server's authorization URL in a browser, and writes the issued credentials file the toolserver reads (mode 0600) — then reload the toolserver (`kill -HUP` where it is systemd-managed, else restart) so it picks them up. On a host that deploys only the single-file toolserver binary, that binary's `mcp login <name>` alias does the same login.
 
 `--url`/`TSK_URL` (default `http://127.0.0.1:7420`) and `--token`/`TSK_TOKEN` say where the
 bot is; flags win over the environment. When the bot's `[a2a]` section names a bearer token,

@@ -9,7 +9,17 @@
 //!                            the latest episodes replay, then live tails
 //!                            (ratatui transcript on a TTY; `--raw` payloads)
 //! tsk acp                   speak ACP on stdin/stdout, over A2A (for an editor)
+//! tsk mcp auth NAME         authorize an oauth MCP server on this host's
+//!                            toolserver (LOCAL: no bot contact; reads this
+//!                            host's toolserver.toml, `--config` to name one)
 //! ```
+//!
+//! `mcp auth` is the exception above: it runs on the toolserver's own host,
+//! reads that host's toolserver configuration, and stores the issued
+//! credentials where the named server's `[mcp.oauth]` settings say — the
+//! daemon refreshes from there. It never contacts the bot. (A host with only
+//! the single-file toolserver binary uses its `mcp login NAME` alias for the
+//! same login.)
 //!
 //! The bot only serves this wire when its configuration says where to listen:
 //! `[a2a] listen` (or `TSUKUYOMI_A2A_LISTEN`). Without it there is nothing to
@@ -36,6 +46,7 @@
 
 mod acp;
 mod client;
+mod mcp;
 mod trace;
 mod trace_state;
 mod trace_tui;
@@ -168,30 +179,90 @@ enum Command {
         #[arg(long, env = "TSK_TURN_TIMEOUT", default_value_t = acp::DEFAULT_TURN_TIMEOUT_SECS)]
         turn_timeout: u64,
     },
+
+    /// Administer this host's MCP servers (LOCAL only: no bot contact).
+    ///
+    /// `mcp auth` runs the oauth login for one server in this host's
+    /// toolserver configuration and stores its credentials there; the
+    /// toolserver daemon picks them up on reload or restart.
+    Mcp {
+        #[command(subcommand)]
+        action: McpAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum McpAction {
+    /// Authorize an oauth (authorization_code) MCP server on this host:
+    /// open its authorization URL in a browser and store the issued
+    /// credentials where its `[mcp.oauth]` settings name.
+    Auth {
+        /// The name of the MCP server in the toolserver configuration.
+        name: String,
+
+        /// A toolserver TOML settings file, instead of the default path
+        /// (`$XDG_CONFIG_HOME/tsukuyomi/toolserver.toml`, else under
+        /// `~/.config`) when one is there.
+        #[arg(long, short)]
+        config: Option<std::path::PathBuf>,
+    },
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     stable_eyre::install()?;
     log();
-    let arguments = Arguments::parse();
-    let client =
-        Client::new(&arguments.url, arguments.token.clone()).map_err(|error| eyre!(error))?;
-    match arguments.command {
-        Command::Check { json } => check(&client, json).await,
-        Command::Ask { context, text } => ask(&client, context.as_deref(), &text.join(" ")).await,
-        Command::Steer { task, text } => steer(&client, &task, &text.join(" ")).await,
+    let Arguments {
+        url,
+        token,
+        command,
+    } = Arguments::parse();
+    // `mcp auth` is local — it never talks to the bot — so the A2A client is
+    // built only for the commands that need it, and a bot at an unusable
+    // `--url` cannot block an authorize on this host.
+    match command {
+        Command::Mcp { action } => {
+            let McpAction::Auth { name, config } = action;
+            mcp::auth(&name, config).await
+        }
+        Command::Check { json } => check(&bot_client(&url, &token)?, json).await,
+        Command::Ask { context, text } => {
+            ask(
+                &bot_client(&url, &token)?,
+                context.as_deref(),
+                &text.join(" "),
+            )
+            .await
+        }
+        Command::Steer { task, text } => {
+            steer(&bot_client(&url, &token)?, &task, &text.join(" ")).await
+        }
         Command::Trace {
             raw,
             tui,
             after,
             limit,
-        } => trace(&client, raw, tui, after.as_deref(), limit).await,
+        } => {
+            trace(
+                &bot_client(&url, &token)?,
+                raw,
+                tui,
+                after.as_deref(),
+                limit,
+            )
+            .await
+        }
         Command::Acp {
             context,
             turn_timeout,
-        } => acp(&client, context, turn_timeout).await,
+        } => acp(&bot_client(&url, &token)?, context, turn_timeout).await,
     }
+}
+
+/// The A2A client for a bot command, built only once the command is known
+/// to need one (see `main`).
+fn bot_client(url: &str, token: &Option<String>) -> Result<Client> {
+    Client::new(url, token.clone()).map_err(|error| eyre!(error))
 }
 
 /// Log to stderr, at `RUST_LOG`, or `info` when it says nothing.

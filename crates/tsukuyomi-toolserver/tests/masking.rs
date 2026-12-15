@@ -331,6 +331,7 @@ async fn an_mcp_result_is_masked_at_the_server() {
         url: None,
         bearer_token_env: None,
         bearer_token_file: None,
+        oauth: None,
     };
     let host = Arc::new(McpHost::connect(&[config]).await);
     let server = serve(&socket, Some(Registry::builtin().with_mcp(host))).await;

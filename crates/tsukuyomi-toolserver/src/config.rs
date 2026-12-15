@@ -23,6 +23,36 @@
 //! name = "exa"
 //! url = "https://mcp.exa.ai/mcp"
 //! bearer_token_env = "EXA_API_KEY"
+//!
+//! # An HTTP endpoint behind OAuth, authorization-code grant. One
+//! `tsk mcp auth <name>` on this host authorizes it in a browser (the toolserver
+//! binary's `mcp login <name>` alias does the same; a loopback
+//! redirect the login listens on, or a callback URL pasted back); the tokens it
+//! issues are kept in `credentials_file` (mode 0600), and the daemon refreshes
+//! them from there. A pre-registered `client_id`/`client_secret_*` may be named;
+//! without one the login registers a client dynamically.
+//! [[mcp]]
+//! name = "remote"
+//! url = "https://mcp.example.com/mcp"
+//!
+//! [mcp.oauth]
+//! grant = "authorization_code"
+//! credentials_file = "remote.credentials.json"
+//! # redirect_uri = "http://127.0.0.1:8765/callback"  # optional; a free loopback port is used when unset
+//!
+//! # An HTTP endpoint behind OAuth, client-credentials grant: a
+//! pre-registered client exchanges its secret (`client_secret_env` or
+//! `client_secret_file`, never written here) for a token with no browser, and
+//! re-exchanges it when the server rejects the old one.
+//! [[mcp]]
+//! name = "service"
+//! url = "https://mcp.example.com/mcp"
+//!
+//! [mcp.oauth]
+//! grant = "client_credentials"
+//! client_id = "my-client"
+//! client_secret_env = "SERVICE_CLIENT_SECRET"
+//! scopes = ["mcp"]
 //! ```
 
 use std::collections::BTreeMap;
@@ -68,6 +98,60 @@ pub struct McpServerConfig {
     /// server: the path, never the secret. At most one of this and
     /// `bearer_token_env` may be given.
     pub bearer_token_file: Option<PathBuf>,
+    /// OAuth settings for an HTTP (`url`) server, the `[mcp.oauth]` table. Absent
+    /// means the endpoint is called with no credentials, or with the bearer token
+    /// above — never both: naming a bearer token and oauth settings together is
+    /// refused by [`Self::transport`].
+    #[serde(default)]
+    pub oauth: Option<McpOAuthConfig>,
+}
+
+/// OAuth settings for one HTTP MCP server: the `[mcp.oauth]` table under its
+/// `[[mcp]]` entry. Client secrets are named where they live (`client_secret_env`
+/// or `client_secret_file`), never written here, exactly like bearer tokens.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpOAuthConfig {
+    /// Which flow obtains tokens: `authorization_code` (a browser login, renewed
+    /// with the refresh token it issues) or `client_credentials` (a
+    /// pre-registered client exchanging its secret, re-exchanged on expiry).
+    pub grant: OAuthGrant,
+    /// A pre-registered client id issued out of band by the authorization
+    /// server. Not a secret; without one, `authorization_code` login registers
+    /// a client dynamically, and `client_credentials` cannot run at all.
+    pub client_id: Option<String>,
+    /// The variable holding the oauth client secret. At most one of this and
+    /// `client_secret_file` may be given, and only together with `client_id`.
+    pub client_secret_env: Option<String>,
+    /// The file holding the oauth client secret: the path, never the secret.
+    /// At most one of this and `client_secret_env` may be given.
+    pub client_secret_file: Option<PathBuf>,
+    /// Where issued tokens are persisted as JSON, mode 0600: the credential
+    /// store `authorization_code` refreshes from (required for that grant).
+    /// For `client_credentials` it is optional — without it the exchanged
+    /// token lives only in memory; with it, the current token is kept there.
+    pub credentials_file: Option<PathBuf>,
+    /// The redirect URI the authorization server sends the browser back to,
+    /// for `authorization_code` login only. Unset, login listens on a free
+    /// loopback port; a loopback URI with an explicit port is listened on
+    /// exactly; any other URI is paste-only (the callback URL is pasted in).
+    pub redirect_uri: Option<String>,
+    /// The scopes to ask for. Empty lets the SDK select from the server's
+    /// discovered metadata.
+    #[serde(default)]
+    pub scopes: Vec<String>,
+}
+
+/// Which OAuth flow an HTTP MCP server authenticates with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OAuthGrant {
+    /// A browser login once (`tsk mcp auth`), then refresh-token renewal from
+    /// `credentials_file`.
+    AuthorizationCode,
+    /// A pre-registered client_id/secret exchanged directly, re-exchanged
+    /// whenever the server rejects the current token.
+    ClientCredentials,
 }
 
 impl Config {
@@ -96,6 +180,30 @@ impl Config {
                 .iter()
                 .filter_map(|server| server.bearer_token().ok().flatten()),
         );
+        // OAuth material is masked the same way: the client secret where one
+        // is readable, and the access/refresh tokens a credentials file
+        // currently holds — parsed leniently, values only (never logged),
+        // because a tool result quoting one must not leak it.
+        for server in &self.mcp {
+            if let Ok(Some(secret)) = server.oauth_client_secret() {
+                secrets.push(secret);
+            }
+            if let Some(oauth) = &server.oauth
+                && let Some(path) = &oauth.credentials_file
+                && let Ok(text) = std::fs::read_to_string(path)
+                && let Ok(value) = serde_json::from_str::<serde_json::Value>(&text)
+            {
+                for field in ["access_token", "refresh_token"] {
+                    if let Some(token) = value
+                        .pointer(&format!("/token_response/{field}"))
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|token| !token.is_empty())
+                    {
+                        secrets.push(token.to_string());
+                    }
+                }
+            }
+        }
         secrets
     }
 
@@ -116,6 +224,7 @@ impl McpServerConfig {
     /// refused rather than quietly ignored, as is naming both places a token is
     /// read from — a token comes from one place, so give one.
     pub fn transport(&self) -> stable_eyre::Result<Transport> {
+        self.validate_oauth()?;
         match (&self.command, &self.url) {
             (Some(command), None) => {
                 if self.bearer_token_env.is_some() || self.bearer_token_file.is_some() {
@@ -186,6 +295,123 @@ impl McpServerConfig {
                 if value.is_empty() {
                     stable_eyre::eyre::bail!(
                         "{owner} reads its bearer token from {}, and that file is empty",
+                        path.display()
+                    );
+                }
+                Ok(Some(value.to_string()))
+            }
+            (None, None) => Ok(None),
+        }
+    }
+
+    /// Whether this server's oauth settings are coherent, refused with the
+    /// server named. [`Self::transport`] calls this, so a configuration that
+    /// would connect the wrong way is refused before either transport is
+    /// built; `oauth::begin_login` calls it directly too.
+    ///
+    /// OAuth belongs to a `url` server, like a bearer token: naming it for a
+    /// child process, or naming both a bearer token and oauth settings, is
+    /// refused rather than quietly ignored — there is one way to authorize a
+    /// server, so give one.
+    pub fn validate_oauth(&self) -> stable_eyre::Result<()> {
+        let Some(oauth) = &self.oauth else {
+            return Ok(());
+        };
+        let owner = format!("mcp server {}", self.name);
+        if self.command.is_some() {
+            stable_eyre::eyre::bail!(
+                "{owner} starts a child process and names oauth settings; \
+                 oauth is for a url server, so give the oauth settings to one"
+            );
+        }
+        if self.bearer_token_env.is_some() || self.bearer_token_file.is_some() {
+            stable_eyre::eyre::bail!(
+                "{owner} names both a bearer token and oauth settings; \
+                 give one way to authorize the server"
+            );
+        }
+        if let (Some(variable), Some(path)) = (&oauth.client_secret_env, &oauth.client_secret_file)
+        {
+            stable_eyre::eyre::bail!(
+                "{owner} names both the oauth client secret variable {variable} and the file {}; \
+                 a secret comes from one place, so give one",
+                path.display()
+            );
+        }
+        if (oauth.client_secret_env.is_some() || oauth.client_secret_file.is_some())
+            && oauth.client_id.is_none()
+        {
+            stable_eyre::eyre::bail!(
+                "{owner} names an oauth client secret without a client_id; \
+                 give the client_id the secret belongs to"
+            );
+        }
+        match oauth.grant {
+            OAuthGrant::AuthorizationCode => {
+                if oauth.credentials_file.is_none() {
+                    stable_eyre::eyre::bail!(
+                        "{owner} uses the oauth authorization_code grant without a credentials_file; \
+                         name one (credentials_file) to store its tokens in"
+                    );
+                }
+            }
+            OAuthGrant::ClientCredentials => {
+                if oauth.client_id.is_none() {
+                    stable_eyre::eyre::bail!(
+                        "{owner} uses the oauth client_credentials grant without a client_id; \
+                         give the pre-registered client_id"
+                    );
+                }
+                if oauth.client_secret_env.is_none() && oauth.client_secret_file.is_none() {
+                    stable_eyre::eyre::bail!(
+                        "{owner} uses the oauth client_credentials grant without a client secret; \
+                         name one with client_secret_env or client_secret_file"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The oauth client secret this server authenticates with, read once from
+    /// the one place its oauth settings name, or `None` when they name none
+    /// (a public client, or no oauth settings at all).
+    ///
+    /// The value is a secret: it is returned only to the caller that builds
+    /// the OAuth client, and gathered into the masker's known values — never
+    /// logged, and never a field of this config.
+    pub fn oauth_client_secret(&self) -> stable_eyre::Result<Option<String>> {
+        let owner = format!("mcp server {}", self.name);
+        let Some(oauth) = &self.oauth else {
+            return Ok(None);
+        };
+        match (&oauth.client_secret_env, &oauth.client_secret_file) {
+            (Some(variable), Some(path)) => stable_eyre::eyre::bail!(
+                "{owner} names both the oauth client secret variable {variable} and the file {}; \
+                 a secret comes from one place, so give one",
+                path.display()
+            ),
+            (Some(variable), None) => {
+                let value = std::env::var(variable).unwrap_or_default();
+                let value = value.trim();
+                if value.is_empty() {
+                    stable_eyre::eyre::bail!(
+                        "{owner} reads its oauth client secret from the variable {variable}, and it is not set"
+                    );
+                }
+                Ok(Some(value.to_string()))
+            }
+            (None, Some(path)) => {
+                let text = std::fs::read_to_string(path).map_err(|error| {
+                    stable_eyre::eyre::eyre!(
+                        "{owner} reads its oauth client secret from {}: {error}",
+                        path.display()
+                    )
+                })?;
+                let value = text.trim();
+                if value.is_empty() {
+                    stable_eyre::eyre::bail!(
+                        "{owner} reads its oauth client secret from {}, and that file is empty",
                         path.display()
                     );
                 }

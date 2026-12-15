@@ -704,9 +704,20 @@ finish/drain policy rather than immediately throwing accepted calls away.
 
 Host-local MCP child-process servers are implemented. Their tools join the greeting as
 `<server>.<tool>`; failed connections are reported and omitted, leaving the built-ins usable.
-HTTP MCP endpoints can be written in the config but are explicitly not connected yet. The
-agent-side merging of several host catalogues, host-name prefixes and collision policy is
-still design work, not a feature proved by one host greeting.
+HTTP MCP endpoints are connected too, over rmcp's streamable-HTTP transport. An endpoint is
+authorized with a static bearer token named by env or file in the config, or with OAuth in
+its `[mcp.oauth]` table: the `authorization_code` grant, authorized once with
+`tsk mcp auth <name>` on the toolserver's host (the toolserver binary's own `mcp login
+<name>` alias does the same, for hosts that deploy only that binary; the browser returns
+to a loopback listener login opens, or the callback URL is pasted in when there is none),
+whose tokens persist mode 0600 in the configured `credentials_file` and are refreshed by
+the daemon; or the `client_credentials` grant for a pre-registered client, exchanged
+directly and re-exchanged automatically when the token expires or is rejected. A scope
+upgrade the server demands beyond the token's grant (a 403) surfaces as a connection or
+call error; the remedy is re-running `tsk mcp auth`. The agent-side merging of several
+host catalogues, host-name
+prefixes and collision policy is still design work, not a feature proved by one host
+greeting.
 
 Codemode is intended to let one JavaScript call orchestrate many tools through
 `tools.<name>(args)` and catalogue help, returning JSON and logs. Keep the earlier draft's

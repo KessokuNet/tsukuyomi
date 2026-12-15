@@ -13,8 +13,10 @@ path = "src/main.rs"
 
 [dependencies]
 # The ACP shim's protocol types and stdio transport, as in tsukuyomi-acp. The A2A side is
-# hand-rolled over reqwest on purpose (see src/client.rs): no a2a client crate, and no
-# tsukuyomi crate at all — `tsk` is a client of the wire, not part of the bot.
+# hand-rolled over reqwest on purpose (see src/client.rs): no a2a client crate — `tsk` is a
+# client of the wire, not part of the bot. The one tsukuyomi crate linked is the toolserver
+# library, and only for the LOCAL `tsk mcp auth` command (this host's toolserver config types
+# and its oauth login; see src/mcp.rs) — it never pulls the bot's store or loop in.
 agent-client-protocol = { version = "5.7.0", features = ["stdio"] }
 clap.workspace = true
 crossterm = { version = "0.29", features = ["event-stream"] }
@@ -26,6 +28,7 @@ stable-eyre.workspace = true
 tokio = { workspace = true, features = ["io-std", "signal"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
+tsukuyomi-toolserver = { path = "../tsukuyomi-toolserver" }
 
 [lints]
 workspace = true
