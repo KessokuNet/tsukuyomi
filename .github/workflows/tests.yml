@@ -1,0 +1,98 @@
+# Test CI: the workspace suite under nextest (.config/nextest.toml), on
+# pushes to main (and to kaguya/auto-recall-timeout, whose recall tests
+# were written without a build route to run them), on PRs to main, and by
+# hand via workflow_dispatch.
+#
+# Setup mirrors the check job in oci.yml: same runner, same pinned
+# toolchain, same cargo/sccache caches. The integration suites that need
+# a live SurrealDB print `SKIPPED` and pass without SURREALDB_AUTH; the
+# unit tests (including the recall timeout tests) run in full.
+name: tests
+
+on:
+  push:
+    branches:
+      - main
+      - kaguya/auto-recall-timeout
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUST_TOOLCHAIN: "1.100"
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: rust toolchain
+        run: |
+          set -euo pipefail
+          command -v rustup >/dev/null || curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs |
+            sh -s -- -y --profile minimal --default-toolchain "$RUST_TOOLCHAIN"
+          . "$HOME/.cargo/env"
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+          rustc --version
+
+      - name: a cargo cache between runs
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
+
+      - name: sccache
+        run: |
+          set -euo pipefail
+          version=0.21.0
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl -fsSL "https://github.com/mozilla/sccache/releases/download/v$version/sccache-v$version-x86_64-unknown-linux-musl.tar.gz" |
+            tar xz --strip-components=1 -C "$RUNNER_TEMP/bin" "sccache-v$version-x86_64-unknown-linux-musl/sccache"
+          export PATH="$RUNNER_TEMP/bin:$PATH"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          sccache --version
+          {
+            echo "RUSTC_WRAPPER=sccache"
+            echo "SCCACHE_DIR=$RUNNER_TEMP/sccache"
+          } >> "$GITHUB_ENV"
+
+      - name: a sccache cache between runs
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/sccache
+          key: sccache-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: sccache-${{ runner.os }}-
+
+      - name: install nextest
+        uses: taiki-e/install-action@nextest
+
+      - name: recall tests
+        run: |
+          . "$HOME/.cargo/env"
+          cargo nextest run --locked -p tsukuyomi recall
+
+      - name: workspace tests
+        run: |
+          sccache --stop-server >/dev/null 2>&1 || true
+          . "$HOME/.cargo/env"
+          cargo nextest run --locked --workspace
+
+      - name: sccache stats
+        if: always()
+        run: sccache --show-stats || true
