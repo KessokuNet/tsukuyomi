@@ -420,12 +420,13 @@ Recall is also what a turn starts with, as the auto-recall card does: before a r
 asks what the bot knows, not what it overheard: the conversation log is left out, so
 another channel's lines are never pushed into this one's prompt, while the `recall` tool
 still searches it, because the bot may ask what was said. The answer is served
-stale-while-revalidate: a turn never waits on it — it reads the section cached for its
-conversation at once, and a background search for this batch's question (bounded by 2.5 s,
-single-flight per conversation) replaces the cache when it lands, so in a continuing
-conversation the card is at most one turn stale. A first turn in a conversation goes
-without one and kicks off the fill; a store that is slow or down costs a background
-failure and a line at most, not the turn, and the previous card stands.
+stale-while-revalidate with a realtime deadline: a turn with a cached section reads it
+at once and kicks off a background refresh (single-flight per conversation); a turn with
+none waits for its search under a `tokio::select!` against
+`[memory].auto_recall_timeout_ms` (5 s by default) — a fast store injects hits the same
+turn, and on timeout the turn starts without hits while the search detaches, keeps
+running, and caches its result for the next turn. A store that is down costs a line at
+most and leaves the previous card standing.
 It is on unless `[memory].auto_recall` turns it off. The backstop on the other side is
 `[memory].extract`: a model named there reads each answered turn back and files the
 facts the bot did not save itself, one schema-constrained call (`extract.rs`), off by

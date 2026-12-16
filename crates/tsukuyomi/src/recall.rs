@@ -2,15 +2,18 @@
 //! into the prompt (the auto-recall card).
 //!
 //! A turn is a prompt, and what the store knows bears on it. The search is
-//! stale-while-revalidate: each conversation keeps the last section computed for it, a turn
-//! returns that section at once — never waiting on an embedding or the store — and a
-//! background refresh for this turn's question replaces it when it lands, so in a continuing
-//! conversation the cache is at most one turn stale. A first turn in a context (or a batch
-//! with nothing to ask about) goes without a section and still kicks off the fill, so the
-//! next turn has one. The manual `recall` tool is separate and stays inline: the model can
-//! still ask now, mid-turn, when it wants memory now. A refresh that fails — embedder,
-//! store, or the [`WAIT`] bound inside the refresh — is logged at the complaint cadence
-//! below and leaves the previous entry in place.
+//! stale-while-revalidate with a hard deadline on the turn path: each conversation keeps
+//! the last section computed for it, a turn with a cached section returns it at once —
+//! never waiting on an embedding or the store — and a background refresh for this turn's
+//! question replaces it when it lands. A turn with no cached section waits for its own
+//! search up to the deadline ([`DEFAULT_TIMEOUT`], `[memory].auto_recall_timeout_ms`
+//! in config): on timeout the turn starts without hits, but the search is NOT
+//! cancelled — it detaches, keeps running in the background, and caches its result
+//! when it lands, so the next turn is served instantly (stale-but-present beats
+//! nothing). The manual `recall` tool is separate and stays inline: the model can
+//! still ask now, mid-turn, when it wants memory now. A refresh that fails — embedder
+//! or store — is logged at the complaint cadence below and leaves the previous entry
+//! in place.
 //!
 //! The question is the batch itself: the last few things people said, not who they are. A
 //! batch with nothing to ask about — a greeting, an acknowledgement, a command — asks
@@ -30,11 +33,13 @@ use crate::channels::{ContextId, Message};
 use crate::embed::Embed;
 use crate::text::cut;
 
-/// How long a background refresh waits for its search before giving up and keeping the old
-/// entry, the `RECALL_MS` bound: about twice a healthy recall (an embedding over the
-/// network, then the queries), and small enough that a hung embedder cannot hold the
-/// single-flight slot for long. It no longer gates the turn.
-const WAIT: Duration = Duration::from_millis(2_500);
+/// How long a turn with no cached section waits for its own auto-recall search
+/// before starting without hits: the realtime deadline, `tokio::select!`-ed
+/// against the search in [`Recall::section_async`]. 5s (cappy's design): about
+/// twice a healthy embedding+search, small enough that a hung store cannot
+/// hold every turn. Configurable via `[memory].auto_recall_timeout_ms`.
+/// On timeout the search detaches and caches its result for the next turn.
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 /// How many memories the section carries: enough to prompt, few enough to read before the
 /// question.
 const FACTS: usize = 6;
@@ -126,6 +131,9 @@ type Cache = Arc<Mutex<HashMap<ContextId, Slot>>>;
 /// that turn kicks off the refresh that replaces it, so age alone buys nothing.
 pub struct Recall {
     search: Arc<dyn Search>,
+    /// How long a turn with no cached section waits for its search before
+    /// starting without hits (the search itself detaches and caches).
+    timeout: Duration,
     cache: Cache,
     /// When the store last failed to answer, so a dead store is one line a minute.
     complained: Arc<Mutex<Option<Instant>>>,
@@ -137,12 +145,30 @@ pub struct Recall {
 impl Recall {
     /// The recall `memories` serves, embedded by `embedder` when there is one.
     pub fn new(memories: Memories, embedder: Option<Arc<dyn Embed>>) -> Self {
-        Self::with_search(Arc::new(StoreSearch { memories, embedder }))
+        Self::new_with_timeout(memories, embedder, DEFAULT_TIMEOUT)
+    }
+
+    /// The recall `memories` serves, with a turn-path deadline of `timeout`
+    /// (`[memory].auto_recall_timeout_ms`, resolved in config).
+    pub fn new_with_timeout(
+        memories: Memories,
+        embedder: Option<Arc<dyn Embed>>,
+        timeout: Duration,
+    ) -> Self {
+        Self::with_search_timeout(
+            Arc::new(StoreSearch { memories, embedder }),
+            timeout,
+        )
     }
 
     fn with_search(search: Arc<dyn Search>) -> Self {
+        Self::with_search_timeout(search, DEFAULT_TIMEOUT)
+    }
+
+    fn with_search_timeout(search: Arc<dyn Search>, timeout: Duration) -> Self {
         Self {
             search,
+            timeout,
             cache: Arc::new(Mutex::new(HashMap::new())),
             complained: Arc::new(Mutex::new(None)),
             landed: Arc::new(Notify::new()),
@@ -168,35 +194,7 @@ impl Recall {
         let question = question(arrivals)?;
         let span = tracing::Span::current();
         span.record("question", question.as_str());
-        // Reserve the single-flight slot and read the cached section under one lock, so
-        // a second turn either sees the slot taken or takes it itself — never both.
-        let (cached, generation) = {
-            let mut slots = locked(&self.cache);
-            let slot = slots.entry(context.clone()).or_default();
-            let (cached, answered, age) = match &slot.cached {
-                Some(entry) => (
-                    entry.section.clone(),
-                    Some(entry.question.clone()),
-                    Some(entry.at.elapsed()),
-                ),
-                None => (None, None, None),
-            };
-            if let Some(answered) = &answered {
-                span.record("cached_question", answered.as_str());
-            }
-            if let Some(age) = age {
-                span.record("cached_age_ms", age.as_millis() as u64);
-            }
-            let generation = match slot.in_flight {
-                Some(_) => None,
-                None => {
-                    slot.generation += 1;
-                    slot.in_flight = Some(slot.generation);
-                    Some(slot.generation)
-                }
-            };
-            (cached, generation)
-        };
+        let (cached, _has_entry, generation) = self.take_slot(context, &span);
         if let Some(generation) = generation {
             tokio::spawn(refresh(
                 Arc::clone(&self.search),
@@ -206,13 +204,129 @@ impl Recall {
                 context.clone(),
                 question,
                 generation,
+                self.timeout,
             ));
+        }
+        if cached.is_some() {
+            tracing::info!(%context, "auto-recall: serving cached section");
         }
         cached
     }
+
+    /// Read the cached section under one lock and reserve the single-flight
+    /// slot for a refresh of this turn's question, so a second turn either
+    /// sees the slot taken or takes it itself — never both. Returns the cached
+    /// section, whether an entry exists at all (an entry whose search found
+    /// nothing has a `None` section and must not be mistaken for no cache),
+    /// and the reserved generation, if this caller took the slot.
+    fn take_slot(
+        &self,
+        context: &ContextId,
+        span: &tracing::Span,
+    ) -> (Option<String>, bool, Option<u64>) {
+        let mut slots = locked(&self.cache);
+        let slot = slots.entry(context.clone()).or_default();
+        let (cached, has_entry, answered, age) = match &slot.cached {
+            Some(entry) => (
+                entry.section.clone(),
+                true,
+                Some(entry.question.clone()),
+                Some(entry.at.elapsed()),
+            ),
+            None => (None, false, None, None),
+        };
+        if let Some(answered) = &answered {
+            span.record("cached_question", answered.as_str());
+        }
+        if let Some(age) = age {
+            span.record("cached_age_ms", age.as_millis() as u64);
+        }
+        let generation = match slot.in_flight {
+            Some(_) => None,
+            None => {
+                slot.generation += 1;
+                slot.in_flight = Some(slot.generation);
+                Some(slot.generation)
+            }
+        };
+        (cached, has_entry, generation)
+    }
+
+    /// The section for a turn, awaited: the realtime path `Agent::turn` uses.
+    ///
+    /// With a cached section, it is served at once and a background refresh
+    /// is kicked off. With none, the search runs under a `tokio::select!`
+    /// against [`Recall::timeout`] (default 5s, config
+    /// `[memory].auto_recall_timeout_ms`): a fast store injects hits this
+    /// turn; on timeout the turn starts without hits, but the search is not
+    /// cancelled — it detaches, keeps running, and caches its result when it
+    /// lands, so the next turn is served instantly. A search already in
+    /// flight (detached by an earlier timed-out turn) is not duplicated:
+    /// this turn goes without and the flight's landing serves the next.
+    pub async fn section_async(
+        &self,
+        context: &ContextId,
+        arrivals: &[Message],
+    ) -> Option<String> {
+        let question = question(arrivals)?;
+        let span = tracing::Span::current();
+        span.record("question", question.as_str());
+        let (cached, has_entry, generation) = self.take_slot(context, &span);
+        if has_entry {
+            if cached.is_some() {
+                tracing::info!(%context, "auto-recall: serving cached section");
+            }
+            if let Some(generation) = generation {
+                tokio::spawn(refresh(
+                    Arc::clone(&self.search),
+                    Arc::clone(&self.cache),
+                    Arc::clone(&self.complained),
+                    Arc::clone(&self.landed),
+                    context.clone(),
+                    question,
+                    generation,
+                    self.timeout,
+                ));
+            }
+            return cached;
+        }
+        let Some(generation) = generation else {
+            // A detached search is already in flight for this context; the
+            // turn goes without rather than waiting or duplicating it.
+            return None;
+        };
+        // Spawn the search so it survives this turn: the turn selects
+        // between its result channel and the deadline, and dropping the
+        // receiver (deadline wins) does not cancel the spawned task — it
+        // lands in the cache whenever the store answers.
+        let (tx, mut rx) = tokio::sync::oneshot::channel::<Option<String>>();
+        tokio::spawn(detached_search(
+            Arc::clone(&self.search),
+            Arc::clone(&self.cache),
+            Arc::clone(&self.complained),
+            Arc::clone(&self.landed),
+            context.clone(),
+            question.clone(),
+            generation,
+            tx,
+        ));
+        tokio::select! {
+            biased;
+            result = &mut rx => result.ok().flatten(),
+            _ = tokio::time::sleep(self.timeout) => {
+                tracing::warn!(
+                    %context,
+                    timeout_ms = self.timeout.as_millis() as u64,
+                    question = %question,
+                    "auto-recall timed out: turn proceeds without hits; search continues in background and will cache its result",
+                );
+                None
+            }
+        }
+    }
 }
 
-/// One background refresh: the search for `question`, bounded by [`WAIT`], whose answer
+/// One background refresh: the search for `question`, bounded by `timeout`, whose answer
 /// replaces `context`'s cache entry when it lands. A failure is complained about at the
 /// usual cadence and leaves the previous entry in place; it never reaches a turn.
 #[tracing::instrument(
@@ -229,10 +343,11 @@ async fn refresh(
     context: ContextId,
     question: String,
     generation: u64,
+    timeout: Duration,
 ) {
     let span = tracing::Span::current();
     span.record("question", question.as_str());
-    match tokio::time::timeout(WAIT, search.search(&question)).await {
+    match tokio::time::timeout(timeout, search.search(&question)).await {
         Ok(Ok(hits)) => {
             span.record("hits", hits.len());
             land(&cache, &context, generation, &question, section(&hits));
@@ -251,10 +366,55 @@ async fn refresh(
                 &complained,
                 &format!(
                     "the store did not answer the turn's recall in {} ms",
-                    WAIT.as_millis()
+                    timeout.as_millis()
                 ),
                 None,
             );
+        }
+    }
+    landed.notify_waiters();
+}
+
+/// The detached search behind a turn that timed out: unbounded, because the
+/// turn has already been released — abandoning it would throw away a result
+/// the next turn can use for free. It lands in the cache (and notifies) when
+/// the store answers, and only then offers its section on `tx`; if the turn
+/// already timed out and dropped the receiver, the send simply fails and
+/// the cached entry is the delivery. A failure abandons the slot and is
+/// complained about at the usual cadence, exactly as a refresh's is.
+#[tracing::instrument(
+    name = "recall.detached",
+    level = "debug",
+    skip_all,
+    fields(question = tracing::field::Empty, hits = tracing::field::Empty)
+)]
+async fn detached_search(
+    search: Arc<dyn Search>,
+    cache: Cache,
+    complained: Arc<Mutex<Option<Instant>>>,
+    landed: Arc<Notify>,
+    context: ContextId,
+    question: String,
+    generation: u64,
+    tx: tokio::sync::oneshot::Sender<Option<String>>,
+) {
+    let span = tracing::Span::current();
+    span.record("question", question.as_str());
+    match search.search(&question).await {
+        Ok(hits) => {
+            span.record("hits", hits.len());
+            let text = section(&hits);
+            land(&cache, &context, generation, &question, text.clone());
+            let _ = tx.send(text);
+        }
+        Err(error) => {
+            abandon(&cache, &context, generation);
+            complain(
+                &complained,
+                "the store failed the turn's recall",
+                Some(&error),
+            );
+            let _ = tx.send(None);
         }
     }
     landed.notify_waiters();
@@ -287,6 +447,7 @@ fn land(cache: &Cache, context: &ContextId, generation: u64, question: &str, tex
         at: Instant::now(),
         generation,
     });
+    tracing::info!(%context, generation, "auto-recall: cached section stored");
 }
 
 /// A refresh gave up: free the single-flight slot (only its own), keep the old entry.
@@ -738,6 +899,77 @@ mod tests {
                 .expect("the retried section")
                 .contains("bramble")
         );
+    }
+
+    #[tokio::test]
+    async fn a_fast_store_injects_hits_the_same_turn() {
+        // Regression pin (cappy's realtime deadline): with no cached section
+        // a fast search is awaited under the deadline and its hits go into
+        // this turn, not the next one.
+        let (entered_tx, _entered_rx) = oneshot::channel();
+        let step = Step {
+            entered: entered_tx,
+            gate: None,
+            outcome: Ok(vec![hit(
+                "memory:aaa",
+                "Cappy deploys from the release branch.",
+                0.83,
+            )]),
+        };
+        let fake = FakeSearch::scripted(vec![step]);
+        let recall = Recall::with_search_timeout(fake, Duration::from_secs(5));
+        let section = recall
+            .section_async(
+                &context(),
+                &[Message::say("can we ship the deploy from the release branch?")],
+            )
+            .await
+            .expect("a fast store answers this turn");
+        assert!(section.contains("release branch"), "{section}");
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_turn_detaches_and_the_next_turn_is_served_from_cache() {
+        // Regression pin (cappy's realtime deadline): a store slower than
+        // the deadline costs this turn its hits, not its start — the search
+        // keeps running detached, caches when it lands, and the next turn
+        // is served instantly from that cache.
+        let (first_step, first_entered, first_release) = gated(Ok(vec![hit(
+            "memory:aaa",
+            "Cappy deploys from the release branch.",
+            0.83,
+        )]));
+        let (second_step, _second_entered, second_release) = gated(Ok(vec![hit(
+            "memory:bbb",
+            "The staging host is a box named bramble.",
+            0.81,
+        )]));
+        let fake = FakeSearch::scripted(vec![first_step, second_step]);
+        let recall = Recall::with_search_timeout(fake.clone(), Duration::from_millis(50));
+        let context = context();
+        let batch = [Message::say(
+            "can we ship the deploy from the release branch?",
+        )];
+
+        // The deadline wins: no hits this turn, and no cancellation either.
+        assert_eq!(recall.section_async(&context, &batch).await, None);
+        first_entered.await.expect("the detached search started");
+        assert_eq!(cached(&recall, &context), None, "still gated, still empty");
+
+        // The store eventually answers: the detached search caches it.
+        let landed = recall.landed.notified();
+        tokio::pin!(landed);
+        landed.as_mut().enable();
+        let _ = first_release.send(());
+        landed.await;
+        let first = cached(&recall, &context).expect("the detached search cached its result");
+
+        // The next turn is served that cache at once, while its own refresh
+        // is still gated in the background.
+        let served = recall.section_async(&context, &batch).await.expect("cached");
+        assert_eq!(served, first);
+        assert!(served.contains("release branch"), "{served}");
+        let _ = second_release.send(());
     }
 
     #[test]

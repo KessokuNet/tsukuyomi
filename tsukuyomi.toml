@@ -91,8 +91,10 @@ url = "nats://127.0.0.1:4222"
 #
 # auto_recall puts the memories a message brings up into the turn's prompt, as background
 # with their scores, so the bot starts out knowing what it already knew. On unless set to
-# false. A store that is slow costs a turn 2.5 s at most, and one that fails costs a line in
-# the log.
+# false. A turn with no cached section waits at most auto_recall_timeout_ms (5000 by
+# default) for its search; on timeout the turn starts without hits but the search keeps
+# running in the background and caches its result for the next turn. A store that fails
+# costs a line in the log.
 #
 # extract names a model — "main", a [profiles.*], or "off" (the default) — that reads each
 # answered turn back and files the facts the bot did not save itself. It is a backstop for
@@ -101,6 +103,7 @@ url = "nats://127.0.0.1:4222"
 #
 # [memory]
 # auto_recall = true
+# auto_recall_timeout_ms = 5000
 # extract = "off"                   # or "main", or a [profiles.<name>]
 
 # --- published artifact URLs ----------------------------------------------------

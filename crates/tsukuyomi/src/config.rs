@@ -520,6 +520,11 @@ struct Memory {
     /// does. On unless turned off.
     #[serde(default = "yes")]
     auto_recall: bool,
+    /// How long a turn with no cached auto-recall section waits for its search
+    /// before starting without hits, in milliseconds. On timeout the search
+    /// detaches and caches its result for the next turn. Unset: 5s
+    /// ([`crate::recall::DEFAULT_TIMEOUT`]). Zero is refused.
+    auto_recall_timeout_ms: Option<u64>,
     /// `main`, a `[profiles.<name>]`, or `off`: the model a background sweep uses to read the
     /// transcript back for facts the bot did not save itself. Off unless named.
     extract: Option<String>,
@@ -573,6 +578,7 @@ impl Default for Memory {
     fn default() -> Self {
         Self {
             auto_recall: true,
+            auto_recall_timeout_ms: None,
             extract: None,
             extract_every: None,
         }
@@ -584,6 +590,9 @@ impl Default for Memory {
 pub struct MemorySetting<'a> {
     /// Whether a turn is given what the store says bears on it.
     pub auto_recall: bool,
+    /// How long a turn waits for an uncached auto-recall search before
+    /// starting without hits (the search detaches and caches).
+    pub auto_recall_timeout: std::time::Duration,
     /// What reads the transcript back.
     pub extract: ExtractSetting<'a>,
     /// How often it looks at what is new.
@@ -992,8 +1001,14 @@ impl Config {
         if every.is_zero() {
             bail!("`[memory].extract_every` must be longer than zero");
         }
+        let auto_recall_timeout = match self.memory.auto_recall_timeout_ms {
+            None => crate::recall::DEFAULT_TIMEOUT,
+            Some(0) => bail!("`[memory].auto_recall_timeout_ms` must be longer than zero"),
+            Some(ms) => std::time::Duration::from_millis(ms),
+        };
         Ok(MemorySetting {
             auto_recall: self.memory.auto_recall,
+            auto_recall_timeout,
             extract,
             every,
         })
@@ -2050,6 +2065,10 @@ mod tests {
         let bare = config(&file(""));
         let default = bare.memory().unwrap();
         assert!(default.auto_recall);
+        assert_eq!(
+            default.auto_recall_timeout,
+            std::time::Duration::from_secs(5)
+        );
         assert_eq!(default.extract, ExtractSetting::Off);
 
         let plain = config(&file("[memory]\nauto_recall = false\nextract = \"off\"\n"));
@@ -2076,6 +2095,20 @@ mod tests {
             config(&file("[memory]\nextract = \"nobody\"\n"))
                 .memory()
                 .is_err()
+        );
+
+        let timed = config(&file("[memory]\nauto_recall_timeout_ms = 1234\n"))
+            .memory()
+            .unwrap();
+        assert_eq!(
+            timed.auto_recall_timeout,
+            std::time::Duration::from_millis(1234)
+        );
+        assert!(
+            config(&file("[memory]\nauto_recall_timeout_ms = 0\n"))
+                .memory()
+                .is_err(),
+            "a zero auto-recall deadline is refused, not believed"
         );
     }
 

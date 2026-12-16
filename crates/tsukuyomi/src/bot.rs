@@ -376,9 +376,14 @@ async fn run_bot(
     if memory.auto_recall {
         tracing::info!(
             meaning = embedder.is_some(),
+            timeout_ms = memory.auto_recall_timeout.as_millis() as u64,
             "each turn is given what the store says bears on it"
         );
-        agent = agent.with_recall(Recall::new(memories.clone(), embedder.clone()));
+        agent = agent.with_recall(Recall::new_with_timeout(
+            memories.clone(),
+            embedder.clone(),
+            memory.auto_recall_timeout,
+        ));
     }
     let extractor = extractor(config, &model, &memories, &written)?;
     // The poster built beside the tools above: the same record-before-send

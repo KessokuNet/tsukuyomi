@@ -35,8 +35,8 @@
 //! floor is the assumption being relied on.
 //!
 //! A store that cannot answer costs the turn its rules, not its answer:
-//! the read waits at most [`WAIT`] (the same bound as auto-recall) and is
-//! logged, throttled to one line a minute, never failing the turn.
+//! the read waits at most [`WAIT`] and is logged, throttled to one line a
+//! minute, never failing the turn.
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -48,9 +48,9 @@ use tsukuyomi_store::{Memories, Rule};
 /// rules block is capped and the oldest rules go first (see the module docs).
 pub const FLOOR: u64 = 32_768;
 
-/// How long a turn waits for its rules before going without them, as the
-/// auto-recall `WAIT`: long enough for one indexed read, short enough that a
-/// silent store cannot hold every answer, every turn.
+/// How long a turn waits for its rules before going without them:
+/// long enough for one indexed read, short enough that a silent store
+/// cannot hold every answer, every turn.
 const WAIT: Duration = Duration::from_millis(2_500);
 
 /// Between two complaints about a store that cannot answer: one line a minute.
