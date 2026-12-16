@@ -189,7 +189,8 @@ the default keeps half of itself rather than none.
 * **`soft`**: walks tool results oldest first, replaces a payload with a marker, and **stops as
 soon as the conversation fits** — a conversation over the line by a little loses a little. It
 never touches the newest three results, because those are what the turn in flight is working
-from.
+from. The manual pass (`soft_forced`) skips the fit threshold: `/compact mode:soft` replaces
+every trimmable old result with a marker even when the projection already fits the window.
 * **The marker** says the tool, the byte count, and that the content is gone. It deliberately
 **does not suggest calling the tool again**: some tools can be re-run and some cannot — a `send`
 would send twice — and this module has no business knowing which is which. The agent has the
@@ -221,14 +222,15 @@ summarize the span before a kept tail, records the summary, and seeds the turn f
   standing: the turn runs on it, and `Outcome::summary_error` says why.
 * **The manual trigger**: `Driver::compact`, reached from `POST /v1/responses/compact`
   through the hub (`Hub::compact` → the agent → the driver). It refuses while a turn is
-  in flight, folds nothing when everything fits in the kept tail, and answers a
-  Responses-shaped body whose output carries the `compaction` item. Resumed runs are
-  never compacted, exactly as with soft: the history a run started with stands until
-  the next turn. Discord's admin-only `/compact` reaches the same method for the
-  invoking channel — `mode:soft` instead runs `Driver::compact_soft`, this soft pass
-  asked for on demand and reported, still recording nothing — answering ephemerally
-  in place and waking nobody. Beside both, a silent background sweep
-  (`compaction.rs`) summary-compacts stale conversations between turns on its own
+  in flight and is forced: a conversation whose remaining span already fits the kept
+  tail is still summarized down to its newest kept message (`plan_forced`), and it
+  answers a Responses-shaped body whose output carries the `compaction` item. Resumed
+  runs are never compacted, exactly as with soft: the history a run started with stands
+  until the next turn. Discord's admin-only `/compact` reaches the same method for the
+  invoking channel — `mode:soft` instead runs `Driver::compact_soft`, the forced soft
+  pass (`soft_forced`) asked for on demand and reported, still recording nothing —
+  answering ephemerally in place and waking nobody. Beside both, a silent background
+  sweep (`compaction.rs`) summary-compacts stale conversations between turns on its own
   clock: nothing is posted anywhere, busy conversations are skipped, and task
   transcripts are never swept.
 

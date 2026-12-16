@@ -529,10 +529,11 @@ impl Gate {
 
 impl Turns for Agent {
     /// Compact between turns, with the bot's own model and window: the same
-    /// summarizer an automatic compaction uses, asked now. With no window
-    /// configured the kept tail still bounds the span — about
+    /// summarizer an automatic compaction uses, asked now and forced. With no
+    /// window configured the kept tail still bounds the span — about
     /// [`tsukuyomi_core::compact::DEFAULT_KEEP_RECENT_TOKENS`] tokens stay
-    /// verbatim — and the summarization input is fitted only by the cut.
+    /// verbatim — and a conversation that already fits that tail is still
+    /// summarized down to its newest kept message.
     async fn compact(&self, context: &ContextId) -> Result<Compacted, CompactError> {
         let budget = self
             .budget
@@ -551,7 +552,7 @@ impl Turns for Agent {
                     ),
                     None => tracing::info!(
                         %context,
-                        "compaction on request found nothing to summarize"
+                        "compaction on request found no span to summarize"
                     ),
                 }
                 Ok(compacted)
@@ -562,8 +563,9 @@ impl Turns for Agent {
     }
 
     /// Soft-compact between turns with no model call: run the ephemeral
-    /// soft pass over the projection and report it (see
-    /// [`Turns::compact_soft`]). Same budget, same refusals as `compact`.
+    /// forced soft pass over the projection and report it (see
+    /// [`Turns::compact_soft`]). It trims every trimmable old tool result even
+    /// when the conversation fits the window; same refusals as `compact`.
     async fn compact_soft(
         &self,
         context: &ContextId,

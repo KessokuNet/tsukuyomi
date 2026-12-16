@@ -1589,15 +1589,17 @@ async fn cancel_response(
 /// carrying the summary text and the span it replaced, so a client can see
 /// what was folded away and continue with `previous_response_id` set to this
 /// response. The summary is recorded server-side (0022) and the next turn
-/// reads summary + recent entries; the transcript itself is untouched.
+/// reads summary + recent entries; the transcript itself is untouched. This
+/// is a manual trigger, so it is forced: a conversation that already fits the
+/// kept tail is still summarized down to its newest kept message.
 ///
 /// The conversation is named as a Responses request names it — `conversation`,
 /// else `previous_response_id`, else `prompt_cache_key` — and there is no
 /// stateless variant: a body carrying only `input` history is refused by
 /// name, because this endpoint compacts the server-side conversation, which
-/// a client replaying its own copy cannot rewrite. A conversation nothing
-/// was summarized from (everything fits in the kept tail) answers completed
-/// with an empty output, and `compacted: false`.
+/// a client replaying its own copy cannot rewrite. A conversation with no
+/// span to summarize (a single message, or no cut that can head the kept
+/// tail) answers completed with an empty output, and `compacted: false`.
 async fn compact(State(state): State<Arc<Openai>>, body: Bytes) -> Response {
     let served = async {
         let body = object(&body)?;

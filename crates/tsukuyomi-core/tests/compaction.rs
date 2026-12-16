@@ -384,6 +384,7 @@ async fn a_manual_compaction_records_a_summary_a_fresh_handle_resumes_from() {
         .await
         .expect("the compaction");
     let summary = compacted.summary.clone().expect("something was summarized");
+    let first_through = summary.through;
     assert!(compacted.after < compacted.before);
     assert_eq!(compacted.after, summary.after);
 
@@ -394,14 +395,50 @@ async fn a_manual_compaction_records_a_summary_a_fresh_handle_resumes_from() {
     assert_eq!(stored.summary, Some(summary));
     assert_eq!(stored.messages, whole, "the transcript never moved");
 
-    // Nothing left beyond the kept tail: a second manual compaction folds the
-    // span since the first summary — and with this tail there is none.
+    // A manual compaction is forced: a second call folds the tail the first
+    // kept, starting where the first stopped.
     let again = Driver::new(&model, &NoTools, &fresh)
         .compact(CONVERSATION, &tight())
         .await
         .expect("the second compaction");
-    assert!(again.summary.is_none(), "{again:?}");
-    assert_eq!(again.before, again.after);
+    let second = again.summary.expect("the kept tail is folded too");
+    assert_eq!(second.from, first_through);
+    assert!(second.through > second.from);
+}
+
+#[tokio::test]
+async fn manual_compaction_forces_a_fold_that_fits() {
+    let scratch = tempfile::tempdir().expect("a scratch directory");
+    let store = FileRunStore::new(scratch.path().join("store"));
+    let whole = long_transcript();
+    store
+        .save(CONVERSATION, TurnState::finished(&whole))
+        .await
+        .expect("the conversation is stored");
+
+    let roomy = ContextBudget::new(1_000_000)
+        .with_reserve(0)
+        .with_keep_recent_tokens(1_000_000);
+    let model = Summarizing::new(false);
+    let compacted = Driver::new(&model, &NoTools, &store)
+        .compact(CONVERSATION, &roomy)
+        .await
+        .expect("the forced summary");
+    let summary = compacted.summary.expect("forced even though everything fits");
+    assert_eq!(summary.from, 0);
+    assert!(summary.through > 0 && summary.through < whole.len());
+
+    let tool_messages = transcript();
+    store
+        .save("soft", TurnState::finished(&tool_messages))
+        .await
+        .expect("the tool conversation is stored");
+    let soft = Driver::new(&Remembers::default(), &NoTools, &store)
+        .compact_soft("soft", &ContextBudget::new(1_000_000).with_reserve(0))
+        .await
+        .expect("the forced soft pass");
+    assert_eq!(soft.results, EXCHANGES - 3, "every trimmable old result went");
+    assert!(soft.after < soft.before);
 }
 
 #[tokio::test]

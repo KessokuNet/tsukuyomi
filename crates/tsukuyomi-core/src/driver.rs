@@ -143,8 +143,8 @@ pub struct Outcome {
 /// What a manual compaction ([`Driver::compact`]) did.
 #[derive(Debug, Clone)]
 pub struct Compacted {
-    /// The summary recorded, or `None` when there was nothing to summarize:
-    /// everything already fits in the kept tail.
+    /// The summary recorded, or `None` when there was no span to summarize (a
+    /// single message, or no cut that can head the kept tail).
     pub summary: Option<Summary>,
     /// The estimate of the projected context before, in tokens.
     pub before: u64,
@@ -156,18 +156,18 @@ pub struct Compacted {
 }
 
 /// What a manual soft compaction ([`Driver::compact_soft`]) did: one
-/// ephemeral [`compact::soft`] pass over the projection, reported. Nothing
-/// was recorded — soft stays a derived projection, so the next turn derives
-/// the same trimming from the same transcript while the conversation is over
-/// its budget, and reads the payloads whole again once it fits.
+/// ephemeral [`compact::soft_forced`] pass over the projection, reported.
+/// Nothing was recorded — soft stays a derived projection, so the next turn
+/// derives the same trimming from the same transcript while the conversation
+/// is over its budget, and reads the payloads whole again once it fits.
 #[derive(Debug, Clone, Copy)]
 pub struct SoftCompacted {
     /// How many tool results the pass replaced with a marker.
     pub results: usize,
     /// The estimate of the projected context before, in tokens.
     pub before: u64,
-    /// The estimate after, in tokens: the same as `before` when the
-    /// conversation already fitted and nothing was trimmed.
+    /// The estimate after, in tokens: the same as `before` when nothing was
+    /// trimmable.
     pub after: u64,
 }
 
@@ -291,13 +291,13 @@ impl<'a> Driver<'a> {
     /// Compact `conversation` now: summarize the span before the kept tail and
     /// record it, so the next drive reads summary + recent entries.
     ///
-    /// The manual trigger beside the automatic one in [`Driver::drive`]: it
-    /// runs whether or not the context currently fits, because the caller asked
-    /// — but it still summarizes nothing when everything already fits in the
-    /// kept tail. A conversation with a run in flight is refused: compaction
-    /// happens between turns, never across one. The transcript is not written
-    /// here at all, so nothing is lost or reordered however the call ends: a
-    /// failed summary is an error and the old context stands untouched.
+    /// The manual trigger beside the automatic one in [`Driver::drive`]: it is
+    /// forced, because the caller asked — even a conversation that fits the kept
+    /// tail is summarized, keeping only the newest cut's tail verbatim. A
+    /// conversation with a run in flight is refused: compaction happens between
+    /// turns, never across one. The transcript is not written here at all, so
+    /// nothing is lost or reordered however the call ends: a failed summary is
+    /// an error and the old context stands untouched.
     pub async fn compact(
         &self,
         conversation: &str,
@@ -314,7 +314,7 @@ impl<'a> Driver<'a> {
             stored.summary.as_ref(),
         ));
         match self
-            .summarize_new(&stored.messages, stored.summary.as_ref(), budget)
+            .summarize_new(&stored.messages, stored.summary.as_ref(), budget, true)
             .await?
         {
             None => Ok(Compacted {
@@ -336,12 +336,12 @@ impl<'a> Driver<'a> {
         }
     }
 
-    /// Soft-compact `conversation` now: run the ephemeral soft pass
-    /// ([`compact::soft`]) over its projection and report what it did —
-    /// oldest tool results replaced with markers until the projected
-    /// context fits `budget`, newest `keep_recent` kept, failures never
-    /// trimmed. No model call, no summary, and nothing recorded: the
-    /// transcript is not written here at all (it is only read), so this is
+    /// Soft-compact `conversation` now: run the ephemeral forced soft pass
+    /// ([`compact::soft_forced`]) over its projection and report what it did —
+    /// every trimmable old tool result replaced with a marker even when the
+    /// projected context already fits `budget`, newest `keep_recent` kept,
+    /// failures never trimmed. No model call, no summary, and nothing recorded:
+    /// the transcript is not written here at all (it is only read), so this is
     /// the pass a turn applies before it starts, asked for on demand and
     /// answered with its [`Trimmed`] numbers. A conversation with a run in
     /// flight is refused exactly as in [`Driver::compact`].
@@ -357,7 +357,7 @@ impl<'a> Driver<'a> {
             });
         }
         let mut projected = compact::projected(&stored.messages, stored.summary.as_ref());
-        let trimmed = compact::soft(&mut projected, budget);
+        let trimmed = compact::soft_forced(&mut projected, budget);
         Ok(SoftCompacted {
             results: trimmed.results,
             before: trimmed.before,
@@ -373,8 +373,14 @@ impl<'a> Driver<'a> {
         messages: &[Message],
         previous: Option<&Summary>,
         budget: &compact::ContextBudget,
+        force: bool,
     ) -> Result<Option<(Summary, Usage)>> {
-        let Some(plan) = compact::plan(messages, previous, budget.keep_recent_tokens) else {
+        let planned = if force {
+            compact::plan_forced(messages, previous, budget.keep_recent_tokens)
+        } else {
+            compact::plan(messages, previous, budget.keep_recent_tokens)
+        };
+        let Some(plan) = planned else {
             return Ok(None);
         };
         let before = compact::estimate(&compact::projected(messages, previous));
@@ -538,7 +544,7 @@ impl<'a> Driver<'a> {
                 let (recorded, failed) = if needs_summary {
                     let budget = budget.expect("checked by needs_summary");
                     match self
-                        .summarize_new(&history, summary.as_ref(), &budget)
+                        .summarize_new(&history, summary.as_ref(), &budget, false)
                         .await
                     {
                         Ok(Some((new, _usage))) => {

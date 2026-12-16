@@ -1526,8 +1526,8 @@ async fn soft_and_report(wire: &Wire, target: &str) -> String {
 }
 
 /// A summary compaction's outcome as the admin reads it in the deferred
-/// reply: tokens before and after with the summary recorded, nothing yet to
-/// fold, or why not — busy and failed shared with [`soft_report`] through
+/// reply: tokens before and after with the summary recorded, no span to fold,
+/// or why not — busy and failed shared with [`soft_report`] through
 /// [`refusal_report`].
 fn compact_report(outcome: &Result<tsukuyomi_core::Compacted, CompactError>) -> String {
     match outcome {
@@ -1537,7 +1537,7 @@ fn compact_report(outcome: &Result<tsukuyomi_core::Compacted, CompactError>) -> 
             compacted.before, compacted.after
         ),
         Ok(compacted) => format!(
-            "Nothing to compact yet: everything here already fits in the kept tail \
+            "Nothing to compact: this conversation has no span to fold into a summary \
              (~{} tokens).",
             compacted.before
         ),
@@ -1547,7 +1547,7 @@ fn compact_report(outcome: &Result<tsukuyomi_core::Compacted, CompactError>) -> 
 
 /// A soft compaction's outcome as the admin reads it: how many tool results
 /// the pass trimmed and the projected tokens around them, or — honestly,
-/// when the conversation already fits — that nothing had to be trimmed.
+/// when none can be trimmed — that every result is recent, a failure or short.
 fn soft_report(outcome: &Result<tsukuyomi_core::SoftCompacted, CompactError>) -> String {
     match outcome {
         Ok(soft) if soft.results > 0 => format!(
@@ -1560,8 +1560,8 @@ fn soft_report(outcome: &Result<tsukuyomi_core::SoftCompacted, CompactError>) ->
             soft.after
         ),
         Ok(soft) => format!(
-            "Nothing to trim: this conversation already fits (~{} tokens), so every tool \
-             result still reads whole.",
+            "Nothing to trim: no old tool result can be replaced (~{} tokens); every result \
+             is recent, a failure, or already short.",
             soft.before
         ),
         Err(error) => refusal_report(error),
@@ -2514,7 +2514,7 @@ mod tests {
         assert!(report.contains("30000"), "{report}");
         assert!(report.contains("summary"), "{report}");
         let report = compact_report(&Ok(nothing(12_000)));
-        assert!(report.contains("Nothing to compact yet"), "{report}");
+        assert!(report.contains("Nothing to compact"), "{report}");
         assert!(report.contains("12000"), "{report}");
         let report = soft_report(&Ok(SoftCompacted {
             results: 4,
@@ -2530,7 +2530,7 @@ mod tests {
             after: 9_000,
         }));
         assert!(report.contains("Nothing to trim"), "{report}");
-        assert!(report.contains("already fits"), "{report}");
+        assert!(report.contains("no old tool result"), "{report}");
         let busy = compact_report(&Err(CompactError::Busy("in flight".to_string())));
         assert!(busy.contains("in flight"), "{busy}");
         assert!(busy.contains("when it ends"), "{busy}");

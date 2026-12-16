@@ -73,6 +73,14 @@ impl Model for OfflineModel {
             request.chat_history.len(),
             has_tool_result(&request)
         );
+        let preamble = request
+            .chat_history
+            .first()
+            .map(|message| serde_json::to_string(&**message).unwrap_or_default())
+            .unwrap_or_default();
+        if preamble.contains("context summarization") {
+            return Ok(ModelReply::text("SUMMARY: offline summary"));
+        }
         if has_tool_result(&request) {
             Ok(ModelReply::text(ANSWER).with_usage(Usage::default()))
         } else {

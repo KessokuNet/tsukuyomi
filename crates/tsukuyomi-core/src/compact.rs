@@ -167,10 +167,25 @@ pub fn estimate(messages: &[Message]) -> u64 {
 /// [`Trimmed`] that still does not fit after this: summary compaction is the next step, and it
 /// is not this module's.
 pub fn soft(messages: &mut [Message], budget: &ContextBudget) -> Trimmed {
+    soft_with(messages, budget, false)
+}
+
+/// The forced soft pass: replace every trimmable old tool result with a marker,
+/// even when `messages` already fits `budget`.
+///
+/// This is the manual trigger's pass — a caller who asked for compaction gets the
+/// fold they asked for rather than "already fits". The protections are the same as
+/// [`soft`]: the newest [`keep_recent`](ContextBudget::keep_recent) results,
+/// failures, and results no bigger than their marker stay whole.
+pub fn soft_forced(messages: &mut [Message], budget: &ContextBudget) -> Trimmed {
+    soft_with(messages, budget, true)
+}
+
+fn soft_with(messages: &mut [Message], budget: &ContextBudget, force: bool) -> Trimmed {
     let total = bytes(messages);
     let before = tokens(total);
     let limit = budget.limit();
-    if before <= limit {
+    if !force && before <= limit {
         return Trimmed {
             before,
             after: before,
@@ -181,7 +196,7 @@ pub fn soft(messages: &mut [Message], budget: &ContextBudget) -> Trimmed {
     let mut remaining = total;
     let mut trimmed = 0;
     for (message, part) in trimmable(messages, budget.keep_recent) {
-        if tokens(remaining) <= limit {
+        if !force && tokens(remaining) <= limit {
             break;
         }
         let Some(saved) = substitute(&mut messages[message], part) else {
@@ -240,6 +255,27 @@ pub struct Plan {
 
 /// Plan a summary over `messages`, given the summary already in force.
 pub fn plan(messages: &[Message], previous: Option<&Summary>, keep_tokens: u64) -> Option<Plan> {
+    plan_with(messages, previous, keep_tokens, false)
+}
+
+/// The forced plan: like [`plan`], but a conversation whose whole remaining
+/// span already fits `keep_tokens` still gets a cut — the newest message that
+/// can head the kept tail stays verbatim and everything before it is summarized,
+/// so a manual "compact now" folds something away even on a short conversation.
+pub fn plan_forced(
+    messages: &[Message],
+    previous: Option<&Summary>,
+    keep_tokens: u64,
+) -> Option<Plan> {
+    plan_with(messages, previous, keep_tokens, true)
+}
+
+fn plan_with(
+    messages: &[Message],
+    previous: Option<&Summary>,
+    keep_tokens: u64,
+    force: bool,
+) -> Option<Plan> {
     let from = previous.map_or(0, |summary| summary.through.min(messages.len()));
     if from + 1 >= messages.len() {
         return None;
@@ -256,9 +292,15 @@ pub fn plan(messages: &[Message], previous: Option<&Summary>, keep_tokens: u64) 
     for index in (0..messages.len()).rev() {
         tail[index] = tail[index + 1] + tokens(bytes_of(&messages[index]));
     }
-    // Everything from `from` already fits the kept tail: nothing to summarize.
+    // Everything from `from` already fits the kept tail: nothing to summarize
+    // unless the caller forced it, in which case keep only the newest cut's
+    // tail so the summary has a real span to fold.
     if tail[from] <= keep_tokens {
-        return None;
+        if !force {
+            return None;
+        }
+        let through = valid.pop().expect("not empty");
+        return Some(Plan { from, through });
     }
     // The earliest cut whose kept tail fits the keep budget summarizes the most
     // while still keeping about `keep_tokens` verbatim. When not even the last
@@ -594,6 +636,18 @@ mod tests {
     }
 
     #[test]
+    fn a_forced_soft_pass_trims_a_conversation_that_fits() {
+        let mut messages = conversation(6, 2_000);
+        let budget = roomy(&messages);
+        let trimmed = soft_forced(&mut messages, &budget);
+
+        assert_eq!(trimmed.results, 6 - DEFAULT_KEEP_RECENT);
+        assert!(trimmed.after < trimmed.before);
+        assert!(payload(&messages[1]).starts_with("[read returned"));
+        assert_eq!(whole(&messages), DEFAULT_KEEP_RECENT);
+    }
+
+    #[test]
     fn the_oldest_results_go_first() {
         let mut messages = conversation(6, 2_000);
         let trimmed = soft(&mut messages, &ContextBudget::new(1).with_reserve(0));
@@ -752,6 +806,14 @@ mod tests {
         let messages = conversation(2, 100);
         assert!(plan(&messages, None, DEFAULT_KEEP_RECENT_TOKENS).is_none());
         assert!(plan(&messages, Some(&summary(messages.len())), 1).is_none());
+
+        // Forced, the same conversation gets a real span to fold while the
+        // newest cut's tail still stands verbatim.
+        let forced =
+            plan_forced(&messages, None, DEFAULT_KEEP_RECENT_TOKENS).expect("a forced plan");
+        assert_eq!(forced.from, 0);
+        assert!(forced.through > forced.from && forced.through < messages.len());
+        assert!(plan_forced(&messages, Some(&summary(messages.len())), 1).is_none());
     }
 
     #[test]

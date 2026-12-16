@@ -157,16 +157,16 @@ async fn a_conversation_and_its_responses_survive_a_listener_restart() {
     let data = items["data"].as_array().expect("items");
     assert!(!data.is_empty(), "the conversation's items stand: {items}");
 
-    // Compact runs a real compaction for the conversation: this one is far
-    // below the kept tail, so nothing is folded away — answered completed
-    // with an empty output, never the old 501.
+    // Compact is a manual trigger, so it is forced: even this short
+    // conversation is summarized rather than refusing for fitting the kept
+    // tail, and the response carries the compaction item.
     let (status, compact) = call(&second, "POST", "/v1/responses/compact", Some(json!({
         "model": "tsukuyomi",
         "conversation": conversation,
     }))).await;
     assert_eq!(status, 200, "{compact}");
     assert_eq!(compact["status"], "completed", "{compact}");
-    assert_eq!(compact["output"], json!([]), "{compact}");
+    assert_eq!(compact["output"][0]["type"], "compaction", "{compact}");
 
     let (status, deleted) = call(&second, "DELETE", &format!("/v1/responses/{response_id}"), None).await;
     assert_eq!(status, 200, "{deleted}");
