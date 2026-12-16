@@ -602,7 +602,11 @@ sees the same picture. Discord is where a chat image's bytes come from: fetched 
 while the attachment's signed CDN URL is fresh (concurrent across one message's attachments,
 a per-fetch timeout, streamed and stopped at the same inline bound), degrading to its URL part
 with a warning on any fetch failure, empty or oversize answer; non-image attachments are never
-fetched. A URI image part from another surface is unchanged — the provider reads that URL. The judge that gates an overheard batch never sees pixels: it reads
+fetched. A URI image part from another surface is unchanged — the provider reads that URL unless it
+reports it cannot fetch it: a `media_url_origin_error` (a dead or expired origin — a Discord
+CDN URL gone stale in the replayed history, say) drops URL-sourced image parts to a text
+placeholder naming the URL and retries the request, so one dead URL never fails the turn; every
+other image rejection still fails through the turn-error path. The judge that gates an overheard batch never sees pixels: it reads
 names and types only. A surface's working sign (Discord's typing) follows the same boundary: an
 addressed arrival shows it from the arrival, an overheard one only from the gate's wake — the
 agent asks the surface once, when it wakes a batch nobody addressed to it, and holds the sign for

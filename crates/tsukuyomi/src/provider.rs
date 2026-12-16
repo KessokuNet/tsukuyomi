@@ -15,6 +15,12 @@
 //! OpenAI's legacy `/completions` (`openai_completions`) is a wire rig does not speak, so a
 //! profile that names it is refused with that reason rather than sent somewhere else.
 //!
+//! A provider that cannot fetch a media URL at an image part is ignored rather than fatal: a
+//! URL-sourced image whose origin is gone (a dead or expired CDN link in the replayed history)
+//! would otherwise refuse every later call the same way and wedge the conversation forever, so
+//! those parts degrade to a text placeholder naming the URL and the request is retried without
+//! them ([`drop_url_media`]). Every other provider failure still fails the call.
+//!
 //! Both paths are rig's: [`Model::complete`] is [`DynModel::call`], and [`Model::stream`] is
 //! [`DynModel::stream`] — the same wire with the provider's own streaming, whose fragments are
 //! handed on as they are read and whose fold ([`Streamed::finish`](rig_core::streaming::Streamed::finish))
@@ -23,6 +29,7 @@
 use async_trait::async_trait;
 use futures::StreamExt;
 use rig_core::DynModel;
+use rig_core::completion::message::{DocumentSourceKind, Message as RigMessage, UserContent};
 use rig_core::completion::{AssistantContent, CompletionRequest, CompletionResponse};
 use rig_core::error::ProviderError;
 use rig_core::operation::Completion;
@@ -30,11 +37,12 @@ use rig_core::providers::anthropic::AnthropicConfig;
 use rig_core::providers::openai::OpenAIConfig;
 use rig_core::streaming::{Item, PartKind, StreamEvent};
 use stable_eyre::eyre::{Result, bail};
+use std::sync::Arc;
 use tsukuyomi_core::{Delta, Model, ModelReply, Sink};
 
-use crate::config::{ApiType, Resolved};
 #[cfg(test)]
 use crate::config::ProfileKind;
+use crate::config::{ApiType, Resolved};
 use rig_core::completion::Reasoning;
 
 /// A model served by a provider rig has a client for.
@@ -98,34 +106,86 @@ impl Provider {
 #[async_trait]
 impl Model for Provider {
     async fn complete(&self, request: CompletionRequest) -> tsukuyomi_core::Result<ModelReply> {
-        let response = self
-            .model
-            .call(self.options(request))
-            .await
-            .map_err(failed)?;
-        Ok(reply(response))
+        let mut request = self.options(request);
+        loop {
+            match self.model.call(request.clone()).await {
+                Ok(response) => return Ok(reply(response)),
+                Err(error) => {
+                    if !self.retry_without_dead_media(&mut request, &error) {
+                        return Err(failed(error));
+                    }
+                }
+            }
+        }
     }
 
     /// rig's stream of the same call: each fragment is handed on as it is read, and rig's own
     /// fold of the stream — the response a complete call would have returned — is the reply.
+    ///
+    /// A refusal of a media URL is retried without those parts only before any fragment was
+    /// handed on; after one, restarting would show the watcher a second beginning, so the
+    /// failure propagates instead.
     async fn stream(
         &self,
         request: CompletionRequest,
         deltas: Sink<'_>,
     ) -> tsukuyomi_core::Result<ModelReply> {
-        let mut stream = self.model.stream(self.options(request)).map_err(failed)?;
-        while let Some(item) = stream.next().await {
-            if let Some(delta) = delta(item.map_err(failed)?) {
-                deltas(delta);
+        let mut request = self.options(request);
+        loop {
+            let mut sent = false;
+            match self.stream_once(request.clone(), deltas, &mut sent).await {
+                Ok(settled) => return Ok(settled),
+                Err(error) => {
+                    if sent || !self.retry_without_dead_media(&mut request, &error) {
+                        return Err(failed(error));
+                    }
+                }
             }
         }
-        Ok(reply(stream.finish().await.map_err(failed)?))
     }
 }
 
 /// A provider's failure as the loop's.
 fn failed(error: ProviderError) -> tsukuyomi_core::Error {
     tsukuyomi_core::Error::Model(error.to_string())
+}
+
+/// Whether `error` is a provider reporting that it could not fetch a media URL at an image
+/// part: Eri's `media_url_origin_error` (the code opencode-go-eri answers with when its media
+/// proxy cannot download a part), or any provider phrasing it as a failed media download. Both
+/// the error's own text and the preserved response body are read; these strings appear only in
+/// that refusal, so matching them cannot misfire on an unrelated failure.
+fn dead_media_url(error: &ProviderError) -> bool {
+    let text = error.to_string();
+    let body = error.provider_response_body().unwrap_or_default();
+    [text.as_str(), body].iter().any(|text| {
+        text.contains("media_url_origin_error") || text.contains("failed to download media")
+    })
+}
+
+/// `request` with every URL-sourced image part in its history replaced by a text placeholder
+/// naming the URL, and how many were replaced. Inline (base64 or raw) images keep their place
+/// — only a part the provider fetches itself can be dead at the origin — and text, tool results
+/// and assistant messages are untouched. The placeholder keeps the shape compaction already
+/// uses for an image it will not carry (`[image: …]`).
+fn drop_url_media(request: &mut CompletionRequest) -> usize {
+    let mut dropped = 0;
+    for message in &mut request.chat_history {
+        if let RigMessage::User { content } = Arc::make_mut(message) {
+            for part in content {
+                let UserContent::Image(image) = part else {
+                    continue;
+                };
+                let DocumentSourceKind::Url(url) = &image.data else {
+                    continue;
+                };
+                let unavailable = format!("[image: {url} (unavailable)]");
+                *part = UserContent::text(unavailable);
+                dropped += 1;
+            }
+        }
+    }
+    dropped
 }
 
 /// One item of rig's stream as a fragment, when it is one: text, reasoning, a call opening,
@@ -170,6 +230,53 @@ impl Provider {
             request.options.reasoning = self.reasoning;
         }
         request
+    }
+
+    /// `request` stripped of its URL-sourced image parts and ready to retry, when `error` is a
+    /// provider refusing a media URL it could not fetch and a part was dropped. Anything else
+    /// — another failure, or the same refusal again with nothing left to drop — is `false`, and
+    /// the caller fails the call as it always has. Stripping is all-at-once, so this succeeds
+    /// at most once per request and the retry loop terminates.
+    ///
+    /// The dropped URLs are never logged: they are signed CDN links.
+    fn retry_without_dead_media(
+        &self,
+        request: &mut CompletionRequest,
+        error: &ProviderError,
+    ) -> bool {
+        if !dead_media_url(error) {
+            return false;
+        }
+        let dropped = drop_url_media(request);
+        if dropped == 0 {
+            return false;
+        }
+        tracing::warn!(
+            provider = %self.name,
+            dropped,
+            "the provider could not fetch a media URL; its image parts became text and the request is retried"
+        );
+        true
+    }
+
+    /// One streaming attempt: rig's stream of `request`, each fragment handed to `deltas` as
+    /// it is read, settling as rig's own fold. `sent` records whether a fragment went out, so
+    /// the caller knows whether a refusal may still be retried from the beginning. The error
+    /// stays rig's, untranslated, for the caller to judge.
+    async fn stream_once(
+        &self,
+        request: CompletionRequest,
+        deltas: Sink<'_>,
+        sent: &mut bool,
+    ) -> std::result::Result<ModelReply, ProviderError> {
+        let mut stream = self.model.stream(request)?;
+        while let Some(item) = stream.next().await {
+            if let Some(fragment) = delta(item?) {
+                *sent = true;
+                deltas(fragment);
+            }
+        }
+        Ok(reply(stream.finish().await?))
     }
 }
 
@@ -312,5 +419,87 @@ mod tests {
             provider.options(own).options.reasoning,
             Some(Reasoning::Off)
         );
+    }
+
+    /// Regression for the 2026-12-16 wedge in `discord:#1472557069511950390` (kaguya@bocchi):
+    /// a dead Discord CDN URL persisted in the replayed history made opencode-go-eri refuse
+    /// every call with `media_url_origin_error`, failing the turn identically forever. The
+    /// refusal is recognized by Eri's code and by the failed-download phrasing; an unrelated
+    /// failure is not either.
+    #[test]
+    fn a_provider_that_cannot_fetch_a_media_url_is_recognized() {
+        let refused = ProviderError::Response(
+            r#"{"model":"muse-ember-1.1-free","error":{"code":"media_url_origin_error","message":"opencode-go-eri: failed to download media at input[88].content[1]: origin returned HTTP 404 (HTTP 400, media_url_origin_error)","param":null,"type":"invalid_request_error"}}"#
+                .to_string(),
+        );
+        assert!(dead_media_url(&refused), "{refused}");
+        assert!(dead_media_url(&ProviderError::Response(
+            "failed to download media at input[2].content[0]".to_string()
+        )));
+        assert!(!dead_media_url(&ProviderError::Response(
+            "provider exploded".to_string()
+        )));
+    }
+
+    /// The same wedge, at the strip: the dead URL image in an earlier message becomes a text
+    /// placeholder naming the URL, so the retry carries no part the provider must fetch; an
+    /// inline image in the prompt is untouched; and a second pass finds nothing left to drop
+    /// — which is what makes the retry loop terminate.
+    #[test]
+    fn a_url_image_becomes_a_text_placeholder_and_an_inline_one_is_untouched() {
+        use rig_core::completion::message::{Image, ImageMediaType};
+
+        let mut request = CompletionRequest::new(RigMessage::User {
+            content: vec![
+                UserContent::text("what is this?"),
+                UserContent::Image(Image {
+                    data: DocumentSourceKind::base64("aGk="),
+                    media_type: Some(ImageMediaType::JPEG),
+                    detail: None,
+                    native: None,
+                }),
+            ],
+        })
+        .messages([RigMessage::User {
+            content: vec![
+                UserContent::text("look"),
+                UserContent::Image(Image {
+                    data: DocumentSourceKind::url("https://example.invalid/x.png"),
+                    media_type: Some(ImageMediaType::PNG),
+                    detail: None,
+                    native: None,
+                }),
+            ],
+        }]);
+
+        assert_eq!(drop_url_media(&mut request), 1);
+        assert_eq!(
+            drop_url_media(&mut request),
+            0,
+            "a stripped request stays stripped"
+        );
+
+        let mut placeholder = false;
+        let mut inline = false;
+        for message in &request.chat_history {
+            let RigMessage::User { content } = message.as_ref() else {
+                continue;
+            };
+            for part in content {
+                match part {
+                    UserContent::Image(image) => {
+                        assert_eq!(image.data, DocumentSourceKind::base64("aGk="));
+                        inline = true;
+                    }
+                    UserContent::Text(text) => {
+                        placeholder |=
+                            text.text == "[image: https://example.invalid/x.png (unavailable)]";
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(placeholder, "the dead URL is named in text, not fetched");
+        assert!(inline, "the inline image rides as it was");
     }
 }
