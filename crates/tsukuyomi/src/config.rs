@@ -2097,9 +2097,8 @@ mod tests {
                 .is_err()
         );
 
-        let timed = config(&file("[memory]\nauto_recall_timeout_ms = 1234\n"))
-            .memory()
-            .unwrap();
+        let timed_config = config(&file("[memory]\nauto_recall_timeout_ms = 1234\n"));
+        let timed = timed_config.memory().unwrap();
         assert_eq!(
             timed.auto_recall_timeout,
             std::time::Duration::from_millis(1234)
