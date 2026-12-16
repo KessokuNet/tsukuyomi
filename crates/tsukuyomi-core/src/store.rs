@@ -47,6 +47,11 @@ pub struct TurnState<'a> {
     /// (a run holds its own transcript, and writing it here too would double it when the
     /// run ends).
     pub messages: &'a [Message],
+    /// Why this save ends in failure, when it ends that way: the run above is
+    /// cleared exactly as [`TurnState::finished`] clears it, but the store
+    /// records the ending as a failure carrying this text instead of a clean
+    /// finish. `None` for a save that is in flight or finished.
+    pub error: Option<&'a str>,
 }
 
 impl<'a> TurnState<'a> {
@@ -55,6 +60,7 @@ impl<'a> TurnState<'a> {
         Self {
             run: Some(run),
             messages,
+            error: None,
         }
     }
 
@@ -63,6 +69,20 @@ impl<'a> TurnState<'a> {
         Self {
             run: None,
             messages,
+            error: None,
+        }
+    }
+
+    /// A save that ends a turn in failure: the run cleared and `messages`
+    /// kept, exactly as [`TurnState::finished`], but recorded as failed with
+    /// `error` as the reason — so a turn whose model call was refused does
+    /// not stay in flight, replaying the same refusal into every later turn
+    /// of the conversation.
+    pub fn failed(messages: &'a [Message], error: &'a str) -> Self {
+        Self {
+            run: None,
+            messages,
+            error: Some(error),
         }
     }
 }
@@ -137,6 +157,12 @@ struct FileContents {
     /// summaries existed have none, and read back as none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     summary: Option<Summary>,
+    /// Why the last turn ended in failure, when it did: written by a
+    /// [`TurnState::failed`] save, cleared by the next save that is not one.
+    /// Loaded by nobody — the run it belonged to is gone — it is the file
+    /// store's record of how the turn ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
 }
 
 impl FileRunStore {
@@ -196,6 +222,7 @@ impl RunStore for FileRunStore {
             },
             messages: state.messages.to_vec(),
             summary,
+            error: state.error.map(str::to_string),
         };
         self.write(conversation, &contents)
     }

@@ -377,3 +377,93 @@ async fn a_cancelled_drive_clears_its_checkpoint_and_ends_without_the_turn() {
         "the partial turn is not appended to the transcript"
     );
 }
+
+/// Refuses its first call the way a provider refuses a request it cannot
+/// fetch the media for (2026-12-16: a 400 `media_url_origin_error` on a dead
+/// Discord CDN URL in the history), then answers like any model.
+struct RefusesTheFirstCall {
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait]
+impl Model for RefusesTheFirstCall {
+    async fn complete(&self, _request: CompletionRequest) -> tsukuyomi_core::Result<ModelReply> {
+        if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            return Err(Error::Model(
+                "provider 400: media_url_origin_error: failed to download media: \
+                 origin returned HTTP 404"
+                    .to_string(),
+            ));
+        }
+        Ok(ModelReply::text("recovered"))
+    }
+}
+
+#[tokio::test]
+async fn a_refused_model_call_settles_the_run_and_the_next_turn_starts() {
+    let scratch = tempfile::tempdir().expect("a scratch directory");
+    let store = FileRunStore::new(scratch.path().join("store"));
+    let model = RefusesTheFirstCall {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let driver = Driver::new(&model, &Say, &store);
+
+    // The refusal reaches the caller as the model's error, typed as it was.
+    let refused = driver
+        .drive(CONVERSATION, &config(), "go", Stop::AtDone)
+        .await
+        .expect_err("a refused first call fails the drive");
+    assert!(
+        matches!(&refused, Error::Model(why) if why.contains("media_url_origin_error")),
+        "the caller sees the provider's refusal, not a store error: {refused:?}"
+    );
+
+    // The boundary save put a checkpoint on disk before that call; the drive
+    // settled it instead of leaving it in flight to replay the same refusal
+    // into every later turn. The partial turn is not appended, exactly as a
+    // cancel leaves the transcript, and the failure is on the record.
+    let stored = store.load(CONVERSATION).await.expect("a read");
+    assert!(stored.run.is_none(), "no run is left in flight");
+    assert!(
+        stored.messages.is_empty(),
+        "the partial turn is not appended to the transcript"
+    );
+    let on_disk = std::fs::read_to_string(store.path(CONVERSATION)).expect("the store file");
+    assert!(
+        on_disk.contains("media_url_origin_error"),
+        "the settled failure carries the refusal: {on_disk}"
+    );
+
+    // And the conversation is free: the next turn starts a fresh run rather
+    // than resuming the refused one, and finishes.
+    let second = driver
+        .drive(CONVERSATION, &config(), "are you there?", Stop::AtDone)
+        .await
+        .expect("the next turn starts");
+    assert!(!second.resumed, "a fresh run, not the settled one resumed");
+    assert_eq!(second.status, Status::Done);
+    assert_eq!(
+        second.response.expect("done").output(),
+        "recovered",
+        "the model that refused once answers the next turn"
+    );
+}
+
+#[tokio::test]
+async fn a_refused_streamed_call_settles_the_run_too() {
+    let scratch = tempfile::tempdir().expect("a scratch directory");
+    let store = FileRunStore::new(scratch.path().join("store"));
+    let model = RefusesTheFirstCall {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    };
+    // Watched, the drive streams — the other arm of the model step, and the
+    // one the 2026-12-16 wedge came through.
+    let sink = |_fragment: tsukuyomi_core::Fragment| {};
+    let refused = Driver::new(&model, &Say, &store)
+        .with_events(&sink)
+        .drive(CONVERSATION, &config(), "go", Stop::AtDone)
+        .await;
+    assert!(refused.is_err(), "a refused streamed call fails the drive");
+    let stored = store.load(CONVERSATION).await.expect("a read");
+    assert!(stored.run.is_none(), "no run is left in flight");
+}

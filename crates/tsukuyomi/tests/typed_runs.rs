@@ -141,3 +141,60 @@ async fn a_turn_checkpointed_on_one_connection_finishes_on_another() {
     assert_eq!(unchanged.len(), entries.len(), "and nothing was written");
 
 }
+
+/// The settle a refused model call lands with (2026-12-16): a run left in
+/// flight, then saved failed, is `failed` with the refusal on its row — not
+/// `done`, not still holding the conversation. The driver side of the pair
+/// (a model's refusal settling exactly this way) is pinned in
+/// `tsukuyomi-core`'s boundary tests; this pins what the row says.
+#[tokio::test]
+async fn a_failed_save_settles_the_run_failed_with_its_error() {
+    let Some(config) = address() else {
+        println!("typed_runs: SKIPPED — no SURREALDB_AUTH/SURREAL_AUTH in the environment");
+        return;
+    };
+    let db = client(&config).await;
+    db.query(format!("REMOVE DATABASE IF EXISTS {DATABASE};"))
+        .await
+        .and_then(|response| response.check())
+        .expect("removing the scratch database");
+    schema::bootstrap(&db, DATABASE).await.expect("a database");
+    schema::sync(&db).await.expect("applying the schema");
+
+    let scratch = tempfile::tempdir().expect("a scratch directory");
+    let log = scratch.path().join("tools.log");
+    let first = drive(&config, &log, Stop::AfterFirstToolBatch).await;
+    assert!(first.response.is_none(), "the first half stops in flight");
+
+    let store = TypedRunStore::new(client(&config).await);
+    let stored = store.load(CONVERSATION).await.expect("the conversation");
+    assert!(stored.run.is_some(), "a checkpoint is in flight");
+    store
+        .save(
+            CONVERSATION,
+            TurnState::failed(
+                &stored.messages,
+                "the model failed: provider 400: media_url_origin_error",
+            ),
+        )
+        .await
+        .expect("the failed save");
+
+    let runs: Vec<Run> = rows(&db, "SELECT * FROM run").await;
+    assert_eq!(runs.len(), 1, "the settled run is the same row");
+    assert_eq!(runs[0].state, RunState::Failed);
+    assert!(
+        runs[0]
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("media_url_origin_error")),
+        "the refusal is on the row: {:?}",
+        runs[0].error
+    );
+    assert!(runs[0].open.is_none(), "a failed run no longer holds the conversation");
+    assert!(runs[0].checkpoint.is_none(), "and no longer keeps a checkpoint");
+    assert!(runs[0].ended_at.is_some(), "and says when it ended");
+
+    let after = store.load(CONVERSATION).await.expect("the conversation");
+    assert!(after.run.is_none(), "nothing is left in flight for the next turn");
+}

@@ -48,6 +48,14 @@
 //! be resumed into the same refusal, and the typed error is returned for the caller to
 //! surface or settle by its own lights.
 //!
+//! A model call that fails ends a drive the same way, recorded as a failure: the
+//! checkpoint the boundary save wrote is cleared, the partial turn is abandoned, and
+//! the error is returned. Left in flight, that checkpoint would replay the identical
+//! refused call at the head of every later turn in the conversation — the wedge of
+//! 2026-12-16, where one dead media URL in the history refused every call and the run
+//! stayed in flight forever. A crash still resumes from the last saved boundary; only
+//! a failure the model itself answered settles.
+//!
 //! A run that stops anywhere else resumes from the last saved boundary. rig re-issues the
 //! model call (safe: it costs tokens), never a tool that already ran (not safe: it is a
 //! side effect) — and because the save is per call, that holds inside a batch too: a
@@ -613,11 +621,35 @@ impl<'a> Driver<'a> {
                 Step::Model { turn: _, request } => {
                     model_calls += 1;
                     let reply = match self.events {
-                        None => self.model.complete(*request).await?,
+                        None => self.model.complete(*request).await,
                         Some(events) => {
                             let call = model_calls;
                             let sink = move |delta| events(Fragment { call, delta });
-                            self.model.stream(*request, &sink).await?
+                            self.model.stream(*request, &sink).await
+                        }
+                    };
+                    let reply = match reply {
+                        Ok(reply) => reply,
+                        Err(error) => {
+                            // The model refused the call (a provider 400, a dead
+                            // media URL in the history it was handed): settle the
+                            // run failed rather than leave it in flight. The
+                            // boundary save above put a checkpoint on disk before
+                            // this call, and a resumed drive re-issues the identical
+                            // call into the identical refusal — every later turn in
+                            // this conversation would fail the same way, forever,
+                            // with the run holding its one slot (the 2026-12-16
+                            // wedge). The partial turn is abandoned exactly as a
+                            // cancel abandons it, the conversation stands as it was
+                            // before the turn, and the typed error still reaches
+                            // the caller. A crash between saves is the other case
+                            // and still resumes: nothing was refused, nothing
+                            // settled.
+                            let why = error.to_string();
+                            self.store
+                                .save(conversation, TurnState::failed(&history, &why))
+                                .await?;
+                            return Err(error);
                         }
                     };
                     match run.accept(reply)? {

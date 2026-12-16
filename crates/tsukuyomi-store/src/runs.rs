@@ -234,6 +234,7 @@ impl<C: Connection> RunStore for TypedRunStore<C> {
             .map(|(seq, message)| entry_of(message, seq as i64, conversation.clone(), run.clone()))
             .collect::<Result<Vec<Entry>>>()?;
         let finished = state.run.is_none();
+        let failure = state.error.map(str::to_string);
         let checkpoint = state
             .run
             .map(|checkpoint| checkpoint.to_json())
@@ -270,12 +271,26 @@ impl<C: Connection> RunStore for TypedRunStore<C> {
                 }
                 // The end of a turn: the run is done, which clears `open` and so frees the
                 // conversation for the next one. Its checkpoint is not needed any more.
-                (None, true) => {
-                    tx.run(
-                        "UPDATE $r SET state = 'done', checkpoint = NONE, \
-                         ended_at = time::now(), updated_at = time::now()",
-                    );
-                }
+                // A failure ends it the same way but says so: state `failed` and the
+                // error the model call was refused with, on the row the schema has
+                // carried since 0002 — a settled failure a reader can tell from a
+                // clean finish, instead of a run left in flight holding the
+                // conversation (2026-12-16).
+                (None, true) => match failure {
+                    Some(error) => {
+                        tx.bind("error", error);
+                        tx.run(
+                            "UPDATE $r SET state = 'failed', checkpoint = NONE, error = $error, \
+                             ended_at = time::now(), updated_at = time::now()",
+                        );
+                    }
+                    None => {
+                        tx.run(
+                            "UPDATE $r SET state = 'done', checkpoint = NONE, \
+                             ended_at = time::now(), updated_at = time::now()",
+                        );
+                    }
+                },
                 (None, false) => {}
             }
             if !entries.is_empty() {
