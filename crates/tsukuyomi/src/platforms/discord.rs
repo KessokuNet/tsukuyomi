@@ -16,7 +16,11 @@
 //!
 //! What is heard of a person's message is its content (the bot's own mention dropped) and the
 //! words of its rich embeds after it — title, description and each field as `name: value` —
-//! so a link preview or a card posted with no words of its own is still heard. An **edit** is
+//! so a link preview or a card posted with no words of its own is still heard. A forwarded
+//! message's snapshot is heard too: its content and rich embeds are wrapped in a block quote
+//! (`> ` on every line) after the message's own words, and its attachments are enriched as the
+//! message's own are (images fetched inline). A bot's message is never heard, forwarded or not.
+//! An **edit** is
 //! a new arrival of the same person, keyed by its edit time (`#<channel>/<message>@<edited>`),
 //! so the judge does not reuse the original's verdict and a redelivered update is not a second
 //! turn. An update that is no edit — a link preview arriving is the usual one — is nobody
@@ -129,8 +133,9 @@ use twilight_model::application::interaction::application_command::{
     CommandDataOption, CommandOptionValue,
 };
 use twilight_model::application::interaction::{Interaction, InteractionData, InteractionType};
+use twilight_model::channel::Attachment as DiscordAttachment;
 use twilight_model::channel::Message as DiscordMessage;
-use twilight_model::channel::message::{AllowedMentions, Embed, MentionType};
+use twilight_model::channel::message::{AllowedMentions, Embed, MentionType, MessageSnapshot};
 use twilight_model::http::attachment::Attachment;
 use twilight_model::id::Id;
 use twilight_model::id::marker::{
@@ -2160,59 +2165,21 @@ fn is_image(mime_type: Option<&str>) -> bool {
     })
 }
 
-/// What a person's message says, and whether it was meant for the bot; `None` for a bot's
-/// message, or one that says nothing (no words, no embed words and no attachment).
-///
-/// The words are the text `addressed` keeps with the words of its rich embeds
-/// after it ([`embed_text`]), so a message that is only an embed is heard too; whether it
-/// was meant for the bot is still only DM or mention, never the embed. Each
-/// attachment carries its resolved media type — Discord's `content_type`, or
-/// its filename's extension when Discord gives none — and becomes a file part:
-/// an image's bytes are fetched now, through `images`, while its signed URL is
-/// fresh, and ride inline within [`MAX_INLINE_FILE_BYTES`] (concurrent across
-/// the one message's attachments, each fetch bounded by
-/// [`IMAGE_FETCH_TIMEOUT`]); a fetch that fails, times out, answers empty, or
-/// passes the bound degrades to the URL part with a warning naming the
-/// attachment — the arrival itself never fails for a fetch. Every other file
-/// is never fetched and is told to the turn by name at its URL, as before.
-async fn heard(
-    message: &DiscordMessage,
-    me: Id<UserMarker>,
+/// The file parts for one list of attachments, in order: an image's bytes are
+/// fetched now (concurrently across the list, each bounded by
+/// [`IMAGE_FETCH_TIMEOUT`]) and ride inline within [`MAX_INLINE_FILE_BYTES`],
+/// degrading to its URL part with a warning on any failure, timeout, empty or
+/// oversize answer; every other file is never fetched and rides as its URL
+/// part by name. `heard` calls this for a message's own attachments and for
+/// each forwarded snapshot's, so both are enriched alike.
+async fn attachment_parts(
+    attachments: &[DiscordAttachment],
     images: &dyn ImageFetcher,
-) -> Option<(Vec<Part>, bool)> {
-    if message.author.bot {
-        return None;
-    }
-    let direct = message.guild_id.is_none();
-    let mentioned = message.mentions.iter().any(|mention| mention.id == me);
-    let mut parts = Vec::new();
-    let mut is_addressed = direct || mentioned;
-    let mut text = addressed(
-        &message.content,
-        message.author.bot,
-        direct,
-        mentioned,
-        &me.to_string(),
-    )
-    .map(|(text, was_addressed)| {
-        is_addressed = was_addressed;
-        text
-    });
-    let embeds = embed_text(&message.embeds);
-    if !embeds.is_empty() {
-        text = Some(match text {
-            Some(text) => format!("{text}\n\n{embeds}"),
-            None => embeds,
-        });
-    }
-    if let Some(text) = text {
-        parts.push(Part::text(text));
-    }
+) -> Vec<Part> {
     // Each attachment's resolved type, in order: Discord's `content_type`
     // when it gives one (a stated non-image wins over an image name, exactly
     // as the turn reads the part), else its filename's extension.
-    let media_types: Vec<Option<String>> = message
-        .attachments
+    let media_types: Vec<Option<String>> = attachments
         .iter()
         .map(|attachment| {
             attachment
@@ -2225,12 +2192,12 @@ async fn heard(
     // not serialize the rest, and every fetch is bounded by the timeout even
     // if the fetcher itself is slow to answer.
     let mut jobs: Vec<(usize, &str)> = Vec::new();
-    for (index, attachment) in message.attachments.iter().enumerate() {
+    for (index, attachment) in attachments.iter().enumerate() {
         if is_image(media_types[index].as_deref()) {
             jobs.push((index, attachment.url.as_str()));
         }
     }
-    let mut fetched: Vec<Option<Result<Vec<u8>, String>>> = vec![None; message.attachments.len()];
+    let mut fetched: Vec<Option<Result<Vec<u8>, String>>> = vec![None; attachments.len()];
     for (index, result) in futures::future::join_all(jobs.iter().map(|(index, url)| async move {
         let result = match tokio::time::timeout(IMAGE_FETCH_TIMEOUT, images.fetch_image(url)).await
         {
@@ -2246,9 +2213,8 @@ async fn heard(
     {
         fetched[index] = Some(result);
     }
-    for ((attachment, mime_type), fetched) in
-        message.attachments.iter().zip(&media_types).zip(fetched)
-    {
+    let mut parts = Vec::with_capacity(attachments.len());
+    for ((attachment, mime_type), fetched) in attachments.iter().zip(&media_types).zip(fetched) {
         let uri_part = || {
             Part::file_uri(
                 attachment.url.clone(),
@@ -2284,6 +2250,101 @@ async fn heard(
             attachment.id.to_string().into(),
         );
         parts.push(part);
+    }
+    parts
+}
+
+/// `text` as a block quote: every line prefixed with `> `, a blank line kept
+/// as a bare `>` so no trailing whitespace is emitted.
+fn quoted(text: &str) -> String {
+    text.lines()
+        .map(|line| {
+            if line.is_empty() {
+                ">".to_string()
+            } else {
+                format!("> {line}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The words of a forwarded snapshot, block-quoted: its content (the bot's
+/// own mention dropped) and its rich embeds after it, empty pieces dropped.
+fn snapshot_text(snapshot: &MessageSnapshot, me: &str) -> String {
+    let content = without_mention(&snapshot.message.content, me);
+    let embeds = embed_text(&snapshot.message.embeds);
+    let text = match (content.is_empty(), embeds.is_empty()) {
+        (true, true) => return String::new(),
+        (true, false) => embeds,
+        (false, true) => content,
+        (false, false) => format!("{content}\n\n{embeds}"),
+    };
+    quoted(&text)
+}
+
+/// What a person's message says, and whether it was meant for the bot; `None` for a bot's
+/// message, or one that says nothing (no words, no embed words and no attachment).
+///
+/// The words are the text `addressed` keeps with the words of its rich embeds
+/// after it ([`embed_text`]), so a message that is only an embed is heard too; a
+/// forwarded message's snapshots follow in block quotes ([`snapshot_text`]). Whether it
+/// was meant for the bot is still only DM or mention, never the embed or a forward.
+/// Each attachment — the message's own and each snapshot's — carries its resolved
+/// media type (Discord's `content_type`, or its filename's extension when Discord
+/// gives none) and becomes a file part as [`attachment_parts`] describes: an image's
+/// bytes are fetched now, through `images`, while its signed URL is fresh, and ride
+/// inline within [`MAX_INLINE_FILE_BYTES`]; a fetch that fails, times out, answers
+/// empty, or passes the bound degrades to the URL part with a warning naming the
+/// attachment — the arrival itself never fails for a fetch. Every other file is
+/// never fetched and is told to the turn by name at its URL, as before.
+async fn heard(
+    message: &DiscordMessage,
+    me: Id<UserMarker>,
+    images: &dyn ImageFetcher,
+) -> Option<(Vec<Part>, bool)> {
+    if message.author.bot {
+        return None;
+    }
+    let direct = message.guild_id.is_none();
+    let mentioned = message.mentions.iter().any(|mention| mention.id == me);
+    let mut parts = Vec::new();
+    let mut is_addressed = direct || mentioned;
+    let me = me.to_string();
+    let mut text = addressed(&message.content, message.author.bot, direct, mentioned, &me).map(
+        |(text, was_addressed)| {
+            is_addressed = was_addressed;
+            text
+        },
+    );
+    let embeds = embed_text(&message.embeds);
+    if !embeds.is_empty() {
+        text = Some(match text {
+            Some(text) => format!("{text}\n\n{embeds}"),
+            None => embeds,
+        });
+    }
+    // A forwarded message's snapshots are heard after the forwarding
+    // message's own words, quoted so the reader can tell what was forwarded.
+    let forwarded: Vec<String> = message
+        .message_snapshots
+        .iter()
+        .map(|snapshot| snapshot_text(snapshot, &me))
+        .filter(|text| !text.is_empty())
+        .collect();
+    if !forwarded.is_empty() {
+        let forwarded = forwarded.join("\n\n");
+        text = Some(match text {
+            Some(text) => format!("{text}\n\n{forwarded}"),
+            None => forwarded,
+        });
+    }
+    if let Some(text) = text {
+        parts.push(Part::text(text));
+    }
+    parts.extend(attachment_parts(&message.attachments, images).await);
+    for snapshot in &message.message_snapshots {
+        parts.extend(attachment_parts(&snapshot.message.attachments, images).await);
     }
     (!parts.is_empty()).then_some((parts, is_addressed))
 }
@@ -2377,6 +2438,15 @@ fn updated_arrival(message: &DiscordMessage, seen: &mut Seen) -> Option<Updated>
     })
 }
 
+/// `content` without a mention of `me` (either form), trimmed.
+fn without_mention(content: &str, me: &str) -> String {
+    content
+        .replace(&format!("<@{me}>"), "")
+        .replace(&format!("<@!{me}>"), "")
+        .trim()
+        .to_string()
+}
+
 /// The cheap rules, on plain values: a bot is never heard; a DM and a mention of `me` are
 /// meant for the bot, and the mention itself is not part of what was said; anything else in
 /// a channel is overheard, for the judge.
@@ -2390,11 +2460,8 @@ fn addressed(
     if from_a_bot {
         return None;
     }
-    let text = content
-        .replace(&format!("<@{me}>"), "")
-        .replace(&format!("<@!{me}>"), "");
-    let text = text.trim();
-    (!text.is_empty()).then(|| (text.to_string(), direct || mentioned))
+    let text = without_mention(content, me);
+    (!text.is_empty()).then(|| (text, direct || mentioned))
 }
 
 /// `text` in pieces of at most `limit` characters, broken at a line when one is in reach.
@@ -3208,6 +3275,79 @@ mod tests {
         let rich = embed("rich", Some("Title"), None, &[]);
         let message = discord_message(true, "", vec![rich], None);
         assert!(heard(&message, me, &FakeImages::nothing()).await.is_none());
+    }
+
+    /// A forwarded message's snapshot is heard as block-quoted words after the
+    /// forwarding message's own (which is usually empty), and its attachments
+    /// are enriched like the message's own: an image fetched inline with its
+    /// metadata intact, a non-image left at its URL.
+    #[tokio::test]
+    async fn a_forwarded_snapshot_is_heard_quoted_with_its_attachments_enriched() {
+        let me: Id<UserMarker> = Id::new(1);
+        let mut message = discord_message(false, "", vec![], None);
+        let snapshot: MessageSnapshot = serde_json::from_value(json!({
+            "message": {
+                "attachments": [
+                    {
+                        "id": "11",
+                        "filename": "cat.png",
+                        "url": "https://cdn.invalid/cat.png",
+                        "proxy_url": "https://cdn.invalid/cat.png",
+                        "size": 3,
+                        "content_type": "image/png"
+                    },
+                    {
+                        "id": "12",
+                        "filename": "notes.txt",
+                        "url": "https://cdn.invalid/notes.txt",
+                        "proxy_url": "https://cdn.invalid/notes.txt",
+                        "size": 3,
+                        "content_type": "text/plain"
+                    }
+                ],
+                "components": [],
+                "content": "first line\nsecond line",
+                "edited_timestamp": null,
+                "embeds": [{
+                    "type": "rich",
+                    "title": "Title",
+                    "description": "Desc"
+                }],
+                "mentions": [],
+                "mention_roles": [],
+                "sticker_items": [],
+                "timestamp": "2024-01-01T00:00:00.000000+00:00",
+                "type": 0
+            }
+        }))
+        .expect("the fixture decodes as a snapshot");
+        message.message_snapshots.push(snapshot);
+        let images = FakeImages::answering(HashMap::from([(
+            "https://cdn.invalid/cat.png".to_string(),
+            Ok(b"png".to_vec()),
+        )]));
+        let (parts, addressed) = heard(&message, me, &images).await.expect("heard");
+        assert_eq!(
+            text_of(&parts),
+            "> first line\n> second line\n>\n> Title\n>\n> Desc"
+        );
+        assert!(!addressed, "a forward does not address the bot by itself");
+        let image = file_of(&parts[1]);
+        assert_eq!(image.name.as_deref(), Some("cat.png"));
+        assert_eq!(image.mime_type.as_deref(), Some("image/png"));
+        assert_eq!(image.source, FileSource::Bytes(b"png".to_vec()));
+        assert_eq!(
+            parts[1].metadata["discord_attachment_id"].as_str(),
+            Some("11")
+        );
+        let notes = file_of(&parts[2]);
+        assert_eq!(notes.name.as_deref(), Some("notes.txt"));
+        assert_eq!(notes.mime_type.as_deref(), Some("text/plain"));
+        assert_eq!(
+            notes.source,
+            FileSource::Uri("https://cdn.invalid/notes.txt".to_string())
+        );
+        assert_eq!(images.calls(), vec!["https://cdn.invalid/cat.png"]);
     }
 
     /// Regression (prod 2026-12-14): a Discord image reached the model as its
