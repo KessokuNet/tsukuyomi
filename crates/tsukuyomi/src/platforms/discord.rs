@@ -11,15 +11,20 @@
 //! message**, a **mention** (of the bot, or of a role it has) and a click on the bot's own
 //! component are addressed to it, and wake it. Every other person's message in a channel the
 //! bot can see is sent too, marked overheard, and the agent's gate decides it
-//! ([`crate::judge`]). A bot's own messages, and every other bot's, are never read — an
-//! embed-only message from a bot is as unread as its words, embed text included.
+//! ([`crate::judge`]). A bot's own top-level messages, and every other bot's, are never read —
+//! an embed-only message from a bot is as unread as its words, embed text included.
 //!
 //! What is heard of a person's message is its content (the bot's own mention dropped) and the
 //! words of its rich embeds after it — title, description and each field as `name: value` —
-//! so a link preview or a card posted with no words of its own is still heard. A forwarded
-//! message's snapshot is heard too: its content and rich embeds are wrapped in a block quote
-//! (`> ` on every line) after the message's own words, and its attachments are enriched as the
-//! message's own are (images fetched inline). A bot's message is never heard, forwarded or not.
+//! so a link preview or a card posted with no words of its own is still heard. A reply's
+//! referenced message is heard before the reply's own words: its content and rich embeds are
+//! wrapped in a block quote (`> ` on every line) attributed to its author on the first line,
+//! and its attachments are enriched as the message's own are (images fetched inline); a bot's
+//! referenced message is quoted too, replying to the bot being the main case — never-heard
+//! bots are about top-level messages. A forwarded message's snapshot is heard too: its
+//! content and rich embeds are wrapped in a block quote after the message's own words, and
+//! its attachments are enriched as the message's own are. A bot's top-level message is never
+//! heard, forwarded or not.
 //! An **edit** is
 //! a new arrival of the same person, keyed by its edit time (`#<channel>/<message>@<edited>`),
 //! so the judge does not reuse the original's verdict and a redelivered update is not a second
@@ -135,12 +140,15 @@ use twilight_model::application::interaction::application_command::{
 use twilight_model::application::interaction::{Interaction, InteractionData, InteractionType};
 use twilight_model::channel::Attachment as DiscordAttachment;
 use twilight_model::channel::Message as DiscordMessage;
-use twilight_model::channel::message::{AllowedMentions, Embed, MentionType, MessageSnapshot};
+use twilight_model::channel::message::{
+    AllowedMentions, Embed, MentionType, MessageReferenceType, MessageSnapshot,
+};
 use twilight_model::http::attachment::Attachment;
 use twilight_model::id::Id;
 use twilight_model::id::marker::{
     ApplicationMarker, ChannelMarker, GuildMarker, MessageMarker, RoleMarker, UserMarker,
 };
+use twilight_model::user::User;
 
 use super::{Error, FormSource, Platform, Seen, Stop, incoming, incoming_text, stopped};
 use crate::agent::{WakeGuard, WakeHook};
@@ -2269,6 +2277,45 @@ fn quoted(text: &str) -> String {
         .join("\n")
 }
 
+/// A referenced author's display name for a reply quote's first line: the global
+/// name else the username, trimmed with whitespace collapsed to single spaces;
+/// empty when neither says anything.
+fn display_name(author: &User) -> String {
+    let name = author.global_name.as_deref().unwrap_or(&author.name);
+    name.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The words of the message a reply answers, block-quoted and attributed to its
+/// author on the first line: its content (the bot's own mention dropped) and its
+/// rich embeds after it, joined as a snapshot's words are; `String::new()` when
+/// it says nothing. One level only — what it answered is not chased.
+fn reply_quote(referenced: &DiscordMessage, me: &str) -> String {
+    let content = without_mention(&referenced.content, me);
+    let embeds = embed_text(&referenced.embeds);
+    let text = match (content.is_empty(), embeds.is_empty()) {
+        (true, true) => return String::new(),
+        (true, false) => embeds,
+        (false, true) => content,
+        (false, false) => format!("{content}\n\n{embeds}"),
+    };
+    let display = display_name(&referenced.author);
+    if display.is_empty() {
+        return quoted(&text);
+    }
+    let mut lines = text.lines();
+    let first = lines.next().unwrap_or_default();
+    let mut quoted_text = format!("> {display}: {first}");
+    for line in lines {
+        quoted_text.push('\n');
+        if line.is_empty() {
+            quoted_text.push('>');
+        } else {
+            quoted_text.push_str(&format!("> {line}"));
+        }
+    }
+    quoted_text
+}
+
 /// The words of a forwarded snapshot, block-quoted: its content (the bot's
 /// own mention dropped) and its rich embeds after it, empty pieces dropped.
 fn snapshot_text(snapshot: &MessageSnapshot, me: &str) -> String {
@@ -2288,9 +2335,12 @@ fn snapshot_text(snapshot: &MessageSnapshot, me: &str) -> String {
 ///
 /// The words are the text `addressed` keeps with the words of its rich embeds
 /// after it ([`embed_text`]), so a message that is only an embed is heard too; a
-/// forwarded message's snapshots follow in block quotes ([`snapshot_text`]). Whether it
-/// was meant for the bot is still only DM or mention, never the embed or a forward.
-/// Each attachment — the message's own and each snapshot's — carries its resolved
+/// reply's referenced message comes first in a block quote ([`reply_quote`]), a
+/// forwarded message's snapshots follow in block quotes ([`snapshot_text`]). Whether
+/// it was meant for the bot is still only DM or mention, never the embed, a reply's
+/// quote or a forward.
+/// Each attachment — the message's own, a referenced message's and each snapshot's
+/// — carries its resolved
 /// media type (Discord's `content_type`, or its filename's extension when Discord
 /// gives none) and becomes a file part as [`attachment_parts`] describes: an image's
 /// bytes are fetched now, through `images`, while its signed URL is fresh, and ride
@@ -2324,25 +2374,41 @@ async fn heard(
             None => embeds,
         });
     }
-    // A forwarded message's snapshots are heard after the forwarding
-    // message's own words, quoted so the reader can tell what was forwarded.
+    // A reply's referenced message is heard before the reply's own words,
+    // quoted and attributed, so the reader can tell what was answered; a
+    // forward's snapshots are heard after them instead.
+    let is_reply = message
+        .reference
+        .as_ref()
+        .is_none_or(|reference| reference.kind == MessageReferenceType::Default);
+    let reply = is_reply
+        .then(|| message.referenced_message.as_deref())
+        .flatten()
+        .map(|referenced| reply_quote(referenced, &me))
+        .filter(|text| !text.is_empty());
     let forwarded: Vec<String> = message
         .message_snapshots
         .iter()
         .map(|snapshot| snapshot_text(snapshot, &me))
         .filter(|text| !text.is_empty())
         .collect();
-    if !forwarded.is_empty() {
-        let forwarded = forwarded.join("\n\n");
-        text = Some(match text {
-            Some(text) => format!("{text}\n\n{forwarded}"),
-            None => forwarded,
-        });
+    let mut pieces: Vec<String> = Vec::new();
+    if let Some(reply) = reply {
+        pieces.push(reply);
     }
     if let Some(text) = text {
-        parts.push(Part::text(text));
+        pieces.push(text);
+    }
+    if !forwarded.is_empty() {
+        pieces.push(forwarded.join("\n\n"));
+    }
+    if !pieces.is_empty() {
+        parts.push(Part::text(pieces.join("\n\n")));
     }
     parts.extend(attachment_parts(&message.attachments, images).await);
+    if is_reply && let Some(referenced) = message.referenced_message.as_deref() {
+        parts.extend(attachment_parts(&referenced.attachments, images).await);
+    }
     for snapshot in &message.message_snapshots {
         parts.extend(attachment_parts(&snapshot.message.attachments, images).await);
     }
@@ -3275,6 +3341,81 @@ mod tests {
         let rich = embed("rich", Some("Title"), None, &[]);
         let message = discord_message(true, "", vec![rich], None);
         assert!(heard(&message, me, &FakeImages::nothing()).await.is_none());
+    }
+
+    fn replying_to(
+        mut message: DiscordMessage,
+        referenced: DiscordMessage,
+        kind: Option<MessageReferenceType>,
+    ) -> DiscordMessage {
+        use twilight_model::channel::message::MessageReference;
+        message.reference = kind.map(|kind| MessageReference {
+            channel_id: None,
+            fail_if_not_exists: None,
+            guild_id: None,
+            kind,
+            message_id: None,
+        });
+        message.referenced_message = Some(Box::new(referenced));
+        message
+    }
+
+    /// A reply is heard with the message it answers quoted before its own
+    /// words, attributed to that message's author, its attachments enriched
+    /// like the message's own. A bot's message is quoted when it is the one
+    /// answered, while a forward's reference is not a reply at all.
+    #[tokio::test]
+    async fn a_reply_is_heard_quoted_before_its_own_words_with_its_attachments_enriched() {
+        let me: Id<UserMarker> = Id::new(1);
+        let rich = embed("rich", Some("Title"), Some("Desc"), &[("k", "v")]);
+        let mut answered = discord_message(false, "first line\nsecond line", vec![rich], None);
+        answered.author.global_name = Some("Ada Lovelace".to_string());
+        with_attachment(
+            &mut answered,
+            "cat.png",
+            Some("image/png"),
+            "https://cdn.invalid/cat.png",
+        );
+        let own = discord_message(false, "my answer", vec![], None);
+        let message = replying_to(own, answered, Some(MessageReferenceType::Default));
+        let images = FakeImages::answering(HashMap::from([(
+            "https://cdn.invalid/cat.png".to_string(),
+            Ok(b"png".to_vec()),
+        )]));
+        let (parts, addressed) = heard(&message, me, &images).await.expect("heard");
+        assert_eq!(
+            text_of(&parts),
+            "> Ada Lovelace: first line\n> second line\n>\n> Title\n>\n> Desc\n>\n> k: v\n\nmy answer"
+        );
+        assert!(!addressed, "answering a person does not address the bot");
+        let image = file_of(&parts[1]);
+        assert_eq!(image.name.as_deref(), Some("cat.png"));
+        assert_eq!(image.mime_type.as_deref(), Some("image/png"));
+        assert_eq!(image.source, FileSource::Bytes(b"png".to_vec()));
+        assert_eq!(
+            parts[1].metadata["discord_attachment_id"].as_str(),
+            Some("11")
+        );
+        assert_eq!(images.calls(), vec!["https://cdn.invalid/cat.png"]);
+
+        // Replying to the bot itself still quotes it, without addressing it.
+        let mut bot_said = discord_message(true, "here is the thing", vec![], None);
+        bot_said.author.id = me;
+        bot_said.author.global_name = Some("Tsukuyomi".to_string());
+        let own = discord_message(false, "thanks", vec![], None);
+        let message = replying_to(own, bot_said, Some(MessageReferenceType::Default));
+        let (parts, addressed) = heard(&message, me, &images).await.expect("heard");
+        assert_eq!(text_of(&parts), "> Tsukuyomi: here is the thing\n\nthanks");
+        assert!(!addressed, "a reply to the bot is not a mention of it");
+
+        // A forward's reference points at a snapshot, never a reply quote.
+        let answered = discord_message(false, "first line", vec![], None);
+        let own = discord_message(false, "forwarding", vec![], None);
+        let message = replying_to(own, answered, Some(MessageReferenceType::Forward));
+        let (parts, addressed) = heard(&message, me, &images).await.expect("heard");
+        assert_eq!(text_of(&parts), "forwarding");
+        assert!(!addressed);
+        assert_eq!(images.calls(), vec!["https://cdn.invalid/cat.png"]);
     }
 
     /// A forwarded message's snapshot is heard as block-quoted words after the
