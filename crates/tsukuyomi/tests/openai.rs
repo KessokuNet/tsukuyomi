@@ -344,12 +344,12 @@ async fn a_response_answers_with_its_items_and_a_later_one_continues_it() {
     assert_eq!(first["object"], "response");
     assert_eq!(first["status"], "completed");
     let output = first["output"].as_array().expect("output items");
-    let call = output
-        .iter()
-        .find(|item| item["type"] == "function_call")
-        .expect("the agent's own call, shown");
-    assert_eq!(call["name"], "tsukuyomi__note");
-    assert_eq!(call["namespace"], "tsukuyomi");
+    // The agent's own call is not the client's to run, so it is not an output
+    // item: a client runs every function_call it is shown.
+    assert!(
+        output.iter().all(|item| item["type"] != "function_call"),
+        "no call of the agent's own: {output:?}"
+    );
     let message = output.last().expect("an item");
     assert_eq!(message["type"], "message");
     assert_eq!(message["content"][0]["text"], ANSWER);
@@ -412,7 +412,14 @@ async fn a_streamed_response_is_named_numbered_events_that_add_up_to_the_answer(
     for (index, (_, data)) in events.iter().enumerate() {
         assert_eq!(data["sequence_number"], json!(index), "numbered in order");
     }
-    assert!(names.contains(&"response.function_call_arguments.delta"));
+    // The agent's own call is not the client's to run, so the stream has no
+    // function-call events for it: a client would execute what it saw.
+    assert!(
+        !names
+            .iter()
+            .any(|name| name.starts_with("response.function_call_arguments")),
+        "no call of the agent's own: {names:?}"
+    );
 
     let text: String = events
         .iter()

@@ -32,16 +32,14 @@
 //! The tools are the agent's own, and a client may bring its own on either
 //! wire: Responses declares them flat (`{"type": "function", "name": …}`),
 //! Chat Completions under `function` (`{"type": "function", "function": …}`).
-//! The agent's calls stream as they are written — on Responses as
-//! `function_call` items named `tsukuyomi__<tool>` in the `tsukuyomi` namespace, so a client
-//! that matches calls against its own registry cannot mistake one for its own; Chat Completions
-//! has one place for a call, `tool_calls`, and only the client's go there: a call the client
-//! must not run would be run.
 //! A client's tools are advertised to the model under a
 //! `client__` prefix the client never sees, and answered by the client, never by the agent's
 //! host: when the model calls one, the turn stops at that call — checkpointed with it still
 //! open — and the response carries the call under the client's own name (`function_call` on
-//! Responses, a `tool_calls` entry on Chat Completions). The client's next request answers it
+//! Responses, a `tool_calls` entry on Chat Completions). The agent's own calls are not the
+//! client's to run, so neither wire shows them: a client that sees a `function_call` runs it,
+//! whatever namespace it is tagged with. They stay in the conversation, the trace and the A2A
+//! stream. The client's next request answers the call it was given
 //! with a `function_call_output` (Responses) or a `tool` message (Chat Completions), which
 //! resumes the checkpointed run and is read by the model as any tool's result. A call is
 //! written only once its id is known: both clients key the answer by it, and an item announced
@@ -97,7 +95,7 @@ const LONGEST_KEY: usize = 200;
 /// How many responses `previous_response_id` can still find.
 const REMEMBERED_RESPONSES: usize = 1024;
 
-/// The namespace a call of the agent's own is shown under on the Responses wire.
+/// The owner the model is listed under on both wires' `/v1/models`.
 const OWN: &str = "tsukuyomi";
 
 /// The prefix a client's own tool is advertised to the model under: the
@@ -618,6 +616,7 @@ fn tokens(text_chars: usize) -> u64 {
 }
 
 /// One frame of a stream: an SSE event's name, when the wire names its events, and its data.
+#[derive(Debug)]
 struct Frame {
     event: Option<&'static str>,
     data: String,
@@ -2006,7 +2005,8 @@ struct ResponseWriter {
     calls: Vec<((usize, usize), WritingCall)>,
     error: Option<Value>,
     /// The client's own tools as the model calls them (`client__<name>`):
-    /// shown on this wire under the client's bare name, with no namespace.
+    /// shown on this wire under the client's bare name. The agent's calls are
+    /// not the client's to run and are left out.
     client_tools: HashSet<String>,
     /// The tools as the client declared them, echoed in every shape.
     tools_wire: Value,
@@ -2219,16 +2219,12 @@ impl ResponseWriter {
         self.client_tools.contains(name)
     }
 
-    /// A call's name as this wire shows it: the client's own under its bare
-    /// name, the agent's under its namespace.
-    fn shown_name(&self, name: &str) -> String {
-        if self.is_client(name) {
-            name.strip_prefix(&format!("{CLIENT}__"))
-                .unwrap_or(name)
-                .to_string()
-        } else {
-            format!("{OWN}__{name}")
-        }
+    /// A client call's name as this wire shows it: the bare name the client
+    /// declared, never the [`CLIENT`] prefix it is advertised under.
+    fn shown_name(name: &str) -> String {
+        name.strip_prefix(&format!("{CLIENT}__"))
+            .unwrap_or(name)
+            .to_string()
     }
 
     /// Write a call in full, as the events that build its item.
@@ -2252,18 +2248,14 @@ impl ResponseWriter {
             .unwrap_or_default();
         let mut frames = self.close();
         let index = self.output.len();
-        let shown = self.shown_name(name);
-        let mut item = json!({
+        let item = json!({
             "id": Self::item_id("fc"),
             "type": "function_call",
             "status": "in_progress",
             "call_id": call_id.unwrap_or_default(),
-            "name": shown,
+            "name": Self::shown_name(name),
             "arguments": "",
         });
-        if !self.is_client(name) {
-            item["namespace"] = json!(OWN);
-        }
         let item_id = item["id"].clone();
         self.output.push(item.clone());
         frames.push(self.event(
@@ -2334,11 +2326,15 @@ impl Writer for ResponseWriter {
                 ..
             } => self.reasoning(text),
             TurnEvent::Chunk {
-                artifact: ArtifactKind::ToolCall { call, part, .. },
+                artifact: ArtifactKind::ToolCall { call, part, name },
                 text: piece,
                 last: false,
                 ..
             } => {
+                // The agent's own call: no place on this wire the client would run.
+                if !self.is_client(&name) {
+                    return Vec::new();
+                }
                 writing(&mut self.calls, (call, part)).grow(&piece);
                 Vec::new()
             }
@@ -2348,7 +2344,12 @@ impl Writer for ResponseWriter {
                 last: true,
                 call_id,
                 ..
-            } => self.write_call((call, part), &name, arguments, call_id),
+            } => {
+                if !self.is_client(&name) {
+                    return Vec::new();
+                }
+                self.write_call((call, part), &name, arguments, call_id)
+            }
             // The terminal events say nothing mid-stream; `end` writes them.
             _ => Vec::new(),
         }
@@ -2622,13 +2623,16 @@ mod tests {
     /// once its id is known.
     #[test]
     fn a_calls_item_is_announced_with_its_call_id() {
-        let mut writer = sample_writer(HashSet::new(), Arc::new(AtomicBool::new(false)));
-        let early = call_event(&mut writer, "say", "{\"q\":", false, None);
+        let mut writer = sample_writer(
+            HashSet::from(["client__lookup".to_string()]),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let early = call_event(&mut writer, "client__lookup", "{\"q\":", false, None);
         assert!(
             early.is_empty(),
             "nothing is announced before the id is known"
         );
-        let frames = call_event(&mut writer, "say", "{\"q\": 1}", true, Some("call_1"));
+        let frames = call_event(&mut writer, "client__lookup", "{\"q\": 1}", true, Some("call_1"));
         let added = frames
             .iter()
             .find(|frame| frame.event == Some("response.output_item.added"))
@@ -2652,9 +2656,9 @@ mod tests {
     }
 
     #[test]
-    fn a_clients_call_is_shown_under_its_own_name_and_an_own_call_under_ours() {
-        // The round-trip shape a client runs its tool from: its bare name,
-        // the call id it answers by, and no namespace to mistake for ours.
+    fn only_the_clients_call_is_on_the_responses_wire() {
+        // The round-trip shape a client runs its tool from: its bare name and
+        // the call id it answers by.
         let mut client = sample_writer(
             HashSet::from(["client__lookup".to_string()]),
             Arc::new(AtomicBool::new(false)),
@@ -2665,15 +2669,19 @@ mod tests {
         assert_eq!(item["type"], "function_call");
         assert_eq!(item["name"], "lookup");
         assert_eq!(item["call_id"], "call_1");
-        assert!(item.get("namespace").is_none(), "not the agent's call: {item}");
         assert_eq!(body["tools"][0]["name"], "lookup", "tools echo as declared");
 
+        // The agent's own call is not the client's to run: a client runs every
+        // function_call it is shown, so it is not shown (Zed, 2026-12-22).
         let mut own = sample_writer(HashSet::new(), Arc::new(AtomicBool::new(false)));
-        called(&mut own, "say", "call_2");
-        let body = own.body().expect("a response shape");
-        let item = &body["output"][0];
-        assert_eq!(item["name"], "tsukuyomi__say");
-        assert_eq!(item["namespace"], "tsukuyomi");
+        let frames = call_event(&mut own, "bash", "{}", true, Some("call_2"));
+        assert!(frames.is_empty(), "not on the wire: {frames:?}");
+        assert!(
+            own.body().expect("a response shape")["output"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
