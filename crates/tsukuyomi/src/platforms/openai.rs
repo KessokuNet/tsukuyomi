@@ -29,17 +29,23 @@
 //!
 //! # What is the agent's, and what is not here
 //!
-//! The tools are the agent's own, and a Responses client may bring its own.
+//! The tools are the agent's own, and a client may bring its own on either
+//! wire: Responses declares them flat (`{"type": "function", "name": …}`),
+//! Chat Completions under `function` (`{"type": "function", "function": …}`).
 //! The agent's calls stream as they are written — on Responses as
 //! `function_call` items named `tsukuyomi__<tool>` in the `tsukuyomi` namespace, so a client
 //! that matches calls against its own registry cannot mistake one for its own; Chat Completions
-//! has no place for a call the client must not run, and leaves them out.
-//! A client's tools on Responses are advertised to the model under a
+//! has one place for a call, `tool_calls`, and only the client's go there: a call the client
+//! must not run would be run.
+//! A client's tools are advertised to the model under a
 //! `client__` prefix the client never sees, and answered by the client, never by the agent's
 //! host: when the model calls one, the turn stops at that call — checkpointed with it still
-//! open — and the response carries the `function_call` item under the client's own name. The
-//! client's next request answers it with a `function_call_output`, which resumes the
-//! checkpointed run and is read by the model as any tool's result. `DELETE /v1/responses/{id}`
+//! open — and the response carries the call under the client's own name (`function_call` on
+//! Responses, a `tool_calls` entry on Chat Completions). The client's next request answers it
+//! with a `function_call_output` (Responses) or a `tool` message (Chat Completions), which
+//! resumes the checkpointed run and is read by the model as any tool's result. A call is
+//! written only once its id is known: both clients key the answer by it, and an item announced
+//! with an empty id is answered with one. `DELETE /v1/responses/{id}`
 //! (and `POST /v1/responses/{id}/cancel`) on a response still in progress cancels its turn:
 //! the run stops at its next boundary and the row settles `cancelled` instead of deleting.
 //! Conversations and sessions (`/v1/conversations`, `/v1/sessions`)
@@ -451,26 +457,29 @@ fn object(body: &Bytes) -> Result<Map<String, Value>, Refusal> {
     }
 }
 
-/// A client's own tools are not run here: say so, rather than let the model believe it has
-/// tools that will never answer.
+/// A request carrying tools a conversation cannot use: say so, rather than let them be
+/// silently dropped. Compaction runs no tools at all.
 fn refuse_tools(body: &Map<String, Value>) -> Result<(), Refusal> {
     match body.get("tools") {
         None | Some(Value::Null) => Ok(()),
         Some(Value::Array(tools)) if tools.is_empty() => Ok(()),
         Some(_) => Err(Refusal::invalid(
-            "this endpoint runs the agent's own tools; a client's tools are not supported yet. \
-             Send the request without \"tools\".",
+            "compaction runs no tools. Send the request without \"tools\".",
             "tools",
         )
         .code("client_tools_unsupported")),
     }
 }
 
-/// A Responses client's own tools, as the model is offered them: validated
-/// function tools under the [`CLIENT`] prefix, beside the agent's own and
-/// answered by the client alone. `tool_choice: "none"` offers nothing, as
-/// the client asked. Anything that is not a plain function tool — a custom
-/// tool, a namespace — is refused by name rather than half-advertised.
+/// A client's own tools, as the model is offered them: validated function
+/// tools under the [`CLIENT`] prefix, beside the agent's own and answered by
+/// the client alone. Both declarations are read: Responses' flat
+/// `{"type": "function", "name": …}` and Chat Completions'
+/// `{"type": "function", "function": {"name": …}}`, so a client that
+/// mixes the two shapes is understood rather than half-served.
+/// `tool_choice: "none"` offers nothing, as the client asked. Anything that
+/// is not a plain function tool — a custom tool, a namespace, a hosted tool
+/// like web search — is refused by name rather than half-advertised.
 fn parse_client_tools(body: &Map<String, Value>) -> Result<Vec<ToolDef>, Refusal> {
     if body.get("tool_choice").and_then(Value::as_str) == Some("none") {
         return Ok(Vec::new());
@@ -488,26 +497,33 @@ fn parse_client_tools(body: &Map<String, Value>) -> Result<Vec<ToolDef>, Refusal
     let mut tools: Vec<ToolDef> = Vec::with_capacity(list.len());
     for tool in list {
         let kind = tool.get("type").and_then(Value::as_str);
-        let name = match kind {
-            None | Some("function") => tool.get("name").and_then(Value::as_str),
-            Some(other) => {
-                return Err(Refusal::invalid(
-                    format!(
-                        "a tool of type {other:?} is not supported: this endpoint \
-                         reads function tools"
-                    ),
-                    "tools",
-                )
-                .code("client_tools_unsupported"));
-            }
+        if !matches!(kind, None | Some("function")) {
+            return Err(Refusal::invalid(
+                format!(
+                    "a tool of type {:?} is not supported: this endpoint reads function tools",
+                    kind.unwrap_or_default()
+                ),
+                "tools",
+            )
+            .code("client_tools_unsupported"));
+        }
+        // Chat Completions nests the declaration under `function`; Responses
+        // spells it on the tool itself. Read whichever is there.
+        let declared = match tool.get("function") {
+            Some(function @ Value::Object(_)) => function,
+            _ => tool,
         };
-        let Some(name) = name.filter(|name| !name.trim().is_empty()) else {
+        let Some(name) = declared
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|name| !name.trim().is_empty())
+        else {
             return Err(Refusal::invalid(
                 "every tool names itself with a non-empty \"name\"",
                 "tools",
             ));
         };
-        let parameters = match tool.get("parameters") {
+        let parameters = match declared.get("parameters") {
             None | Some(Value::Null) => json!({ "type": "object", "properties": {} }),
             Some(parameters @ Value::Object(_)) => parameters.clone(),
             Some(_) => {
@@ -519,7 +535,8 @@ fn parse_client_tools(body: &Map<String, Value>) -> Result<Vec<ToolDef>, Refusal
         };
         let tool = ToolDef::new(
             format!("{CLIENT}__{name}"),
-            tool.get("description")
+            declared
+                .get("description")
                 .and_then(Value::as_str)
                 .unwrap_or_default(),
             parameters,
@@ -781,18 +798,8 @@ fn streamed<W: Writer>(
     response
 }
 
-/// The request's frames, streamed or written whole as it asked.
-async fn answer<W: Writer>(
-    state: &Openai,
-    writer: W,
-    key: &str,
-    text: String,
-    stream: bool,
-) -> Result<Response, Refusal> {
-    answer_settled(state, writer, key, text, stream, None, Vec::new(), Vec::new()).await
-}
-
-/// [`answer`], settling a durable response row when the turn settles.
+/// The request's frames, streamed or written whole as it asked, settling a
+/// durable response row when the turn settles.
 async fn answer_settled<W: Writer>(
     state: &Openai,
     writer: W,
@@ -823,10 +830,14 @@ struct ChatRequest {
     include_usage: bool,
     /// Every character the client sent, for the usage it is told.
     sent: usize,
+    /// The client's own tools, prefixed as the model is offered them.
+    tools: Vec<ToolDef>,
+    /// Results answering calls an earlier turn presented, by call id.
+    answers: Vec<(String, String)>,
 }
 
 fn parse_chat(body: &Map<String, Value>, headers: &HeaderMap) -> Result<ChatRequest, Refusal> {
-    refuse_tools(body)?;
+    let tools = parse_client_tools(body)?;
     let Some(Value::Array(raw)) = body.get("messages") else {
         return Err(Refusal::invalid(
             "\"messages\" is a non-empty list",
@@ -839,7 +850,13 @@ fn parse_chat(body: &Map<String, Value>, headers: &HeaderMap) -> Result<ChatRequ
             "messages",
         ));
     }
+    // The turn's text and the answers to earlier calls, position by position:
+    // a `tool` message is an answer, and only the ones after the last assistant
+    // message are this request's (an older exchange is already the
+    // conversation's).
     let mut messages = Vec::with_capacity(raw.len());
+    let mut answers_at: Vec<(usize, String, String)> = Vec::new();
+    let mut sent = 0;
     for message in raw {
         let role = message.get("role").and_then(Value::as_str).unwrap_or("");
         if !matches!(role, "system" | "developer" | "user" | "assistant" | "tool") {
@@ -848,28 +865,57 @@ fn parse_chat(body: &Map<String, Value>, headers: &HeaderMap) -> Result<ChatRequ
                 "messages",
             ));
         }
-        messages.push((role, content(message.get("content"), "messages")?));
+        let text = content(message.get("content"), "messages")?;
+        sent += text.chars().count();
+        if role == "tool" {
+            let call_id = message
+                .get("tool_call_id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.trim().is_empty())
+                .ok_or_else(|| {
+                    Refusal::invalid(
+                        "a `tool` message names the call it answers with \"tool_call_id\"",
+                        "messages",
+                    )
+                })?;
+            answers_at.push((messages.len(), call_id.to_string(), text));
+            messages.push((role, String::new()));
+        } else {
+            // A call's arguments are what the client sent, too.
+            if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
+                for call in calls {
+                    if let Some(arguments) = call
+                        .get("function")
+                        .and_then(|function| function.get("arguments"))
+                        .and_then(Value::as_str)
+                    {
+                        sent += arguments.chars().count();
+                    }
+                }
+            }
+            messages.push((role, text));
+        }
     }
-    let sent = messages.iter().map(|(_, text)| text.chars().count()).sum();
 
     let last_assistant = messages.iter().rposition(|(role, _)| *role == "assistant");
-    let fresh = &messages[last_assistant.map_or(0, |index| index + 1)..];
-    if fresh.iter().any(|(role, _)| *role == "tool") {
-        return Err(Refusal::invalid(
-            "a `tool` message answers a client's tool call, and this endpoint runs no client \
-             tools",
-            "messages",
-        )
-        .code("client_tools_unsupported"));
-    }
+    let start = last_assistant.map_or(0, |index| index + 1);
+    let fresh = &messages[start..];
+    let answers: Vec<(String, String)> = answers_at
+        .into_iter()
+        .filter(|(at, _, _)| *at >= start)
+        .map(|(_, id, output)| (id, output))
+        .collect();
     let said: Vec<&str> = fresh
         .iter()
         .filter(|(role, text)| *role == "user" && !text.trim().is_empty())
         .map(|(_, text)| text.as_str())
         .collect();
-    if said.is_empty() {
+    // A request that only answers earlier calls adds no user message and
+    // needs none: the checkpointed run it resumes is what the answers are for.
+    if said.is_empty() && answers.is_empty() {
         return Err(Refusal::invalid(
-            "\"messages\" adds nothing after the last assistant message: it needs a user message",
+            "\"messages\" adds nothing after the last assistant message: it needs a user \
+             message or the results of the calls an earlier turn presented",
             "messages",
         ));
     }
@@ -925,6 +971,8 @@ fn parse_chat(body: &Map<String, Value>, headers: &HeaderMap) -> Result<ChatRequ
         stream,
         include_usage,
         sent,
+        tools,
+        answers,
     })
 }
 
@@ -933,6 +981,8 @@ async fn chat(State(state): State<Arc<Openai>>, headers: HeaderMap, body: Bytes)
         let body = object(&body)?;
         state.check_model(&body)?;
         let request = parse_chat(&body, &headers)?;
+        let client_tools: HashSet<String> =
+            request.tools.iter().map(|tool| tool.name.clone()).collect();
         let writer = ChatWriter {
             id: format!("chatcmpl-{}", crate::id()),
             model: state.model.clone(),
@@ -942,13 +992,64 @@ async fn chat(State(state): State<Arc<Openai>>, headers: HeaderMap, body: Bytes)
             text: String::new(),
             reasoning: String::new(),
             failed: None,
+            client_tools,
+            calls: Vec::new(),
+            tool_calls: Vec::new(),
         };
-        answer(&state, writer, &request.key, request.text, request.stream).await
+        answer_settled(
+            &state,
+            writer,
+            &request.key,
+            request.text,
+            request.stream,
+            None,
+            request.tools,
+            request.answers,
+        )
+        .await
     };
     served.await.unwrap_or_else(IntoResponse::into_response)
 }
 
-/// A chat completion being written: `content` and `reasoning_content`, as chunks or whole.
+/// A tool call being written: the tool's name as the model calls it, and
+/// the argument text so far.
+///
+/// Held until the call is written in full, because only its last fragment
+/// carries the call id, and both wires' clients key the tool result by that
+/// id: an item announced with an empty one is answered with an empty one.
+#[derive(Default)]
+struct WritingCall {
+    arguments: String,
+    /// The argument fragments as the model wrote them, for a wire that
+    /// streams them.
+    pieces: Vec<String>,
+}
+
+impl WritingCall {
+    /// Take one more argument fragment.
+    fn grow(&mut self, piece: &str) {
+        self.arguments.push_str(piece);
+        self.pieces.push(piece.to_string());
+    }
+}
+
+/// The call `key` in `calls`, opened if it is not there yet.
+fn writing(
+    calls: &mut Vec<((usize, usize), WritingCall)>,
+    key: (usize, usize),
+) -> &mut WritingCall {
+    let at = match calls.iter().position(|(seen, _)| *seen == key) {
+        Some(at) => at,
+        None => {
+            calls.push((key, WritingCall::default()));
+            calls.len() - 1
+        }
+    };
+    &mut calls[at].1
+}
+
+/// A chat completion being written: `content` and `reasoning_content`, as chunks or whole,
+/// and the client's tool calls as `tool_calls`.
 struct ChatWriter {
     id: String,
     model: String,
@@ -958,6 +1059,13 @@ struct ChatWriter {
     text: String,
     reasoning: String,
     failed: Option<String>,
+    /// The client's own tools as the model calls them (`client__<name>`): the
+    /// only calls this wire shows, since the agent's are not the client's to run.
+    client_tools: HashSet<String>,
+    /// Calls being written, by `(model call, part)`.
+    calls: Vec<((usize, usize), WritingCall)>,
+    /// The calls written so far, as `tool_calls` entries.
+    tool_calls: Vec<Value>,
 }
 
 impl ChatWriter {
@@ -973,12 +1081,29 @@ impl ChatWriter {
 
     fn usage(&self) -> Value {
         let prompt = tokens(self.sent);
-        let completion = tokens(self.text.chars().count() + self.reasoning.chars().count());
+        let arguments: usize = self
+            .tool_calls
+            .iter()
+            .filter_map(|call| call["function"]["arguments"].as_str())
+            .map(|arguments| arguments.chars().count())
+            .sum();
+        let completion =
+            tokens(self.text.chars().count() + self.reasoning.chars().count() + arguments);
         json!({
             "prompt_tokens": prompt,
             "completion_tokens": completion,
             "total_tokens": prompt + completion,
         })
+    }
+
+    /// The finish reason: a turn that stopped on a call the client runs is
+    /// `tool_calls`; anything that reached its answer is `stop`.
+    fn finish(&self) -> &'static str {
+        if self.tool_calls.is_empty() {
+            "stop"
+        } else {
+            "tool_calls"
+        }
     }
 
     /// `text`, as the next piece of the content. A chunk that does not
@@ -1015,7 +1140,54 @@ impl Writer for ChatWriter {
                 self.reasoning.push_str(&text);
                 vec![self.chunk(json!({ "reasoning_content": text }), None)]
             }
-            // The agent's own calls: no place on this wire a client would not try to run.
+            TurnEvent::Chunk {
+                artifact: ArtifactKind::ToolCall { call, part, name },
+                text,
+                last,
+                call_id,
+                ..
+            } => {
+                if !self.client_tools.contains(&name) {
+                    // The agent's own call: no place on this wire a client would not
+                    // try to run. The terminal events say nothing here; `end` writes them.
+                    return Vec::new();
+                }
+                if !last {
+                    writing(&mut self.calls, (call, part)).grow(&text);
+                    return Vec::new();
+                }
+                let buffered = self
+                    .calls
+                    .iter()
+                    .position(|(seen, _)| *seen == (call, part))
+                    .map(|at| self.calls.remove(at).1)
+                    .unwrap_or_default();
+                let arguments = if text.is_empty() {
+                    buffered.arguments
+                } else {
+                    text
+                };
+                let shown = name
+                    .strip_prefix(&format!("{CLIENT}__"))
+                    .unwrap_or(&name)
+                    .to_string();
+                let id = call_id.unwrap_or_default();
+                self.tool_calls.push(json!({
+                    "id": id.clone(),
+                    "type": "function",
+                    "function": { "name": shown.clone(), "arguments": arguments.clone() },
+                }));
+                let index = self.tool_calls.len() - 1;
+                vec![self.chunk(
+                    json!({ "tool_calls": [{
+                        "index": index,
+                        "id": id,
+                        "type": "function",
+                        "function": { "name": shown, "arguments": arguments },
+                    }] }),
+                    None,
+                )]
+            }
             // The terminal events say nothing here; `end` writes them.
             _ => Vec::new(),
         }
@@ -1029,7 +1201,7 @@ impl Writer for ChatWriter {
                 if self.text.is_empty() && !answer.text.is_empty() {
                     frames.extend(self.say(false, answer.text.clone()));
                 }
-                frames.push(self.chunk(json!({}), Some("stop")));
+                frames.push(self.chunk(json!({}), Some(self.finish())));
                 if self.include_usage {
                     frames.push(Frame::data(&json!({
                         "id": self.id,
@@ -1064,7 +1236,16 @@ impl Writer for ChatWriter {
         if let Some(reason) = &self.failed {
             return Err(Refusal::server(reason.clone()));
         }
-        let mut message = json!({ "role": "assistant", "content": self.text });
+        // OpenAI's own shape when a turn only called tools: no content, not "".
+        let content = if self.text.is_empty() && !self.tool_calls.is_empty() {
+            Value::Null
+        } else {
+            json!(self.text)
+        };
+        let mut message = json!({ "role": "assistant", "content": content });
+        if !self.tool_calls.is_empty() {
+            message["tool_calls"] = json!(self.tool_calls);
+        }
         if !self.reasoning.is_empty() {
             message["reasoning_content"] = json!(self.reasoning);
         }
@@ -1073,7 +1254,7 @@ impl Writer for ChatWriter {
             "object": "chat.completion",
             "created": self.created,
             "model": self.model,
-            "choices": [{ "index": 0, "message": message, "logprobs": null, "finish_reason": "stop" }],
+            "choices": [{ "index": 0, "message": message, "logprobs": null, "finish_reason": self.finish() }],
             "usage": self.usage(),
         }))
     }
@@ -1110,15 +1291,22 @@ async fn parse_responses(
         .get("tools")
         .cloned()
         .unwrap_or_else(|| json!([]));
-    let mut answers: Vec<(String, String)> = Vec::new();
+    let mut answers_at: Vec<(usize, String, String)> = Vec::new();
     let mut items: Vec<(String, String)> = Vec::new();
+    // Where the assistant last spoke on this wire, counting every item (its
+    // calls too, which are not messages): what came after it is this
+    // request's, and an older exchange replayed in the input is not.
+    let mut last_assistant = None;
     match body.get("input") {
         Some(Value::String(text)) => items.push(("user".to_string(), text.clone())),
         Some(Value::Array(list)) => {
-            for item in list {
+            for (at, item) in list.iter().enumerate() {
                 match item.get("type").and_then(Value::as_str) {
                     None | Some("message") => {
                         let role = item.get("role").and_then(Value::as_str).unwrap_or("user");
+                        if role == "assistant" {
+                            last_assistant = Some(at);
+                        }
                         items.push((role.to_string(), content(item.get("content"), "input")?));
                     }
                     Some("function_call_output") => {
@@ -1133,10 +1321,12 @@ async fn parse_responses(
                                     "input",
                                 )
                             })?;
-                        answers.push((call_id.to_string(), tool_output_text(item)?));
+                        answers_at.push((at, call_id.to_string(), tool_output_text(item)?));
                     }
                     // What a client replays of an earlier response — its reasoning, the
-                    // agent's own calls — is already the conversation's.
+                    // agent's own calls — is already the conversation's; it still marks
+                    // where the assistant spoke last.
+                    Some("function_call" | "reasoning") => last_assistant = Some(at),
                     Some(_) => {}
                 }
             }
@@ -1148,7 +1338,19 @@ async fn parse_responses(
             ));
         }
     }
-    let sent = items.iter().map(|(_, text)| text.chars().count()).sum();
+    let answers: Vec<(String, String)> = answers_at
+        .into_iter()
+        .filter(|(at, _, _)| last_assistant.is_none_or(|last| *at > last))
+        .map(|(_, id, output)| (id, output))
+        .collect();
+    let sent = items
+        .iter()
+        .map(|(_, text)| text.chars().count())
+        .sum::<usize>()
+        + answers
+            .iter()
+            .map(|(_, text)| text.chars().count())
+            .sum::<usize>();
 
     let conversation = match body.get("conversation") {
         None | Some(Value::Null) => None,
@@ -1799,8 +2001,9 @@ struct ResponseWriter {
     status: &'static str,
     output: Vec<Value>,
     open: Option<Open>,
-    /// The agent's calls being written: `(model call, part)` and their item's index.
-    calls: Vec<((usize, usize), usize)>,
+    /// The agent's and the client's calls being written: `(model call, part)`
+    /// and the arguments so far, held until the call is written in full.
+    calls: Vec<((usize, usize), WritingCall)>,
     error: Option<Value>,
     /// The client's own tools as the model calls them (`client__<name>`):
     /// shown on this wire under the client's bare name, with no namespace.
@@ -2028,32 +2231,83 @@ impl ResponseWriter {
         }
     }
 
-    /// The item a call of the agent's is written into, opened if this is its first fragment.
-    fn call_item(&mut self, key: (usize, usize), name: &str, frames: &mut Vec<Frame>) -> usize {
-        if let Some((_, index)) = self.calls.iter().find(|(seen, _)| *seen == key) {
-            return *index;
-        }
-        frames.extend(self.close());
+    /// Write a call in full, as the events that build its item.
+    ///
+    /// The item is announced only now, and not at the call's first fragment:
+    /// its id arrives with its last one, and a client keys the tool result by
+    /// that id. An item announced with an empty `call_id` is answered with an
+    /// empty one, and that answer can never meet the call.
+    fn write_call(
+        &mut self,
+        key: (usize, usize),
+        name: &str,
+        arguments: String,
+        call_id: Option<String>,
+    ) -> Vec<Frame> {
+        let buffered = self
+            .calls
+            .iter()
+            .position(|(seen, _)| *seen == key)
+            .map(|at| self.calls.remove(at).1)
+            .unwrap_or_default();
+        let mut frames = self.close();
         let index = self.output.len();
         let shown = self.shown_name(name);
         let mut item = json!({
             "id": Self::item_id("fc"),
             "type": "function_call",
             "status": "in_progress",
-            "call_id": "",
+            "call_id": call_id.unwrap_or_default(),
             "name": shown,
             "arguments": "",
         });
         if !self.is_client(name) {
             item["namespace"] = json!(OWN);
         }
+        let item_id = item["id"].clone();
         self.output.push(item.clone());
-        self.calls.push((key, index));
         frames.push(self.event(
             "response.output_item.added",
             json!({ "output_index": index, "item": item }),
         ));
-        index
+        if buffered.pieces.is_empty() {
+            if !arguments.is_empty() {
+                frames.push(self.argument_delta(index, &item_id, &arguments));
+            }
+        } else {
+            for piece in &buffered.pieces {
+                frames.push(self.argument_delta(index, &item_id, piece));
+            }
+            // The fragments a client accumulates must add up to the call's
+            // text; a provider that streamed less than it settled is made
+            // whole here rather than left short.
+            let streamed: String = buffered.pieces.concat();
+            if let Some(rest) = arguments.strip_prefix(&streamed)
+                && !rest.is_empty()
+            {
+                frames.push(self.argument_delta(index, &item_id, rest));
+            }
+        }
+        self.output[index]["arguments"] = json!(arguments);
+        self.output[index]["status"] = json!("completed");
+        let item = self.output[index].clone();
+        frames.push(self.event(
+            "response.function_call_arguments.done",
+            json!({ "item_id": item_id, "output_index": index, "arguments": arguments }),
+        ));
+        frames.push(self.event(
+            "response.output_item.done",
+            json!({ "output_index": index, "item": item }),
+        ));
+        frames
+    }
+
+    /// One argument fragment of the call at `index`.
+    fn argument_delta(&mut self, index: usize, item_id: &Value, delta: &str) -> Frame {
+        self.event(
+            "response.function_call_arguments.delta",
+            json!({ "item_id": item_id, "output_index": index, "delta": delta }),
+        )
     }
 }
 
@@ -2080,24 +2334,13 @@ impl Writer for ResponseWriter {
                 ..
             } => self.reasoning(text),
             TurnEvent::Chunk {
-                artifact: ArtifactKind::ToolCall { call, part, name },
+                artifact: ArtifactKind::ToolCall { call, part, .. },
                 text: piece,
                 last: false,
                 ..
             } => {
-                let mut frames = Vec::new();
-                let index = self.call_item((call, part), &name, &mut frames);
-                let so_far = self.output[index]["arguments"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_string();
-                self.output[index]["arguments"] = json!(so_far + &piece);
-                let item_id = self.output[index]["id"].clone();
-                frames.push(self.event(
-                    "response.function_call_arguments.delta",
-                    json!({ "item_id": item_id, "output_index": index, "delta": piece }),
-                ));
-                frames
+                writing(&mut self.calls, (call, part)).grow(&piece);
+                Vec::new()
             }
             TurnEvent::Chunk {
                 artifact: ArtifactKind::ToolCall { call, part, name },
@@ -2105,28 +2348,7 @@ impl Writer for ResponseWriter {
                 last: true,
                 call_id,
                 ..
-            } => {
-                let mut frames = Vec::new();
-                let index = self.call_item((call, part), &name, &mut frames);
-                self.calls.retain(|(seen, _)| *seen != (call, part));
-                let shown = self.shown_name(&name);
-                let item = &mut self.output[index];
-                item["call_id"] = json!(call_id.unwrap_or_default());
-                item["name"] = json!(shown);
-                item["arguments"] = json!(arguments);
-                item["status"] = json!("completed");
-                let item = item.clone();
-                let item_id = item["id"].clone();
-                frames.push(self.event(
-                    "response.function_call_arguments.done",
-                    json!({ "item_id": item_id, "output_index": index, "arguments": arguments }),
-                ));
-                frames.push(self.event(
-                    "response.output_item.done",
-                    json!({ "output_index": index, "item": item }),
-                ));
-                frames
-            }
+            } => self.write_call((call, part), &name, arguments, call_id),
             // The terminal events say nothing mid-stream; `end` writes them.
             _ => Vec::new(),
         }
@@ -2259,11 +2481,51 @@ mod tests {
     }
 
     #[test]
-    fn a_clients_tools_are_refused_by_name() {
-        let tools = json!({ "messages": [{ "role": "user", "content": "hi" }],
-                            "tools": [{ "type": "function", "function": { "name": "x" } }] });
-        let refused = parse_chat(&body(tools), &HeaderMap::new()).unwrap_err();
-        assert_eq!(refused.code, Some("client_tools_unsupported"));
+    fn a_chat_request_reads_client_tools_and_tool_answers() {
+        let round_trip = json!({
+            "messages": [
+                { "role": "user", "content": "look it up" },
+                { "role": "assistant", "content": null, "tool_calls": [
+                    { "id": "call_1", "type": "function",
+                      "function": { "name": "lookup", "arguments": "{\"q\": 1}" } }] },
+                { "role": "tool", "tool_call_id": "call_1", "content": "found" },
+            ],
+            // The nested declaration Chat Completions uses.
+            "tools": [{ "type": "function",
+                        "function": { "name": "lookup",
+                                      "parameters": { "type": "object" } } }],
+        });
+        let parsed = parse_chat(&body(round_trip), &HeaderMap::new()).expect("a tool round trip");
+        assert_eq!(parsed.tools[0].name, "client__lookup");
+        assert_eq!(
+            parsed.answers,
+            [("call_1".to_string(), "found".to_string())]
+        );
+        assert_eq!(parsed.text, "", "an answer is not chat text");
+
+        // A finished exchange in the replayed history is not this request's
+        // answer: it was consumed by the turn that ran it.
+        let later = json!({ "messages": [
+            { "role": "user", "content": "look it up" },
+            { "role": "assistant", "content": null, "tool_calls": [
+                { "id": "call_1", "type": "function",
+                  "function": { "name": "lookup", "arguments": "{}" } }] },
+            { "role": "tool", "tool_call_id": "call_1", "content": "found" },
+            { "role": "assistant", "content": "it was found" },
+            { "role": "user", "content": "thanks" },
+        ]});
+        let parsed = parse_chat(&body(later), &HeaderMap::new()).expect("a replay");
+        assert!(parsed.answers.is_empty(), "old answers stay in the history");
+        assert_eq!(parsed.text, "thanks");
+
+        let unnamed = json!({ "messages": [
+            { "role": "assistant", "content": "hi" },
+            { "role": "tool", "content": "found" },
+        ]});
+        assert!(
+            parse_chat(&body(unnamed), &HeaderMap::new()).is_err(),
+            "a tool message names its call"
+        );
     }
 
     #[test]
@@ -2277,12 +2539,24 @@ mod tests {
         assert_eq!(offered[0].name, "client__lookup");
         assert_eq!(offered[0].description, "look it up");
 
+        // Chat Completions nests the declaration; the same tool is read there.
+        let nested = parse_client_tools(&body(json!({
+            "tools": [{ "type": "function",
+                        "function": { "name": "lookup", "description": "look it up" } }],
+        })))
+        .expect("a nested function tool");
+        assert_eq!(nested[0].name, "client__lookup");
+        assert_eq!(nested[0].description, "look it up");
+
         let none = parse_client_tools(&body(json!({
             "tool_choice": "none",
             "tools": [{ "type": "function", "name": "lookup" }],
         })))
         .expect("tool_choice none still parses");
-        assert!(none.is_empty(), "a client that chose none is offered nothing");
+        assert!(
+            none.is_empty(),
+            "a client that chose none is offered nothing"
+        );
 
         let custom = parse_client_tools(&body(json!({
             "tools": [{ "type": "custom", "name": "lookup" }],
@@ -2311,19 +2585,70 @@ mod tests {
         }
     }
 
-    fn called(writer: &mut ResponseWriter, name: &str, call_id: &str) {
-        let frames = <ResponseWriter as Writer>::event(writer, TurnEvent::Chunk {
-            artifact: ArtifactKind::ToolCall {
-                call: 1,
-                part: 0,
-                name: name.to_string(),
+    /// One argument chunk of the call at part 0, through the Responses writer.
+    fn call_event(
+        writer: &mut ResponseWriter,
+        name: &str,
+        text: &str,
+        last: bool,
+        call_id: Option<&str>,
+    ) -> Vec<Frame> {
+        <ResponseWriter as Writer>::event(
+            writer,
+            TurnEvent::Chunk {
+                artifact: ArtifactKind::ToolCall {
+                    call: 1,
+                    part: 0,
+                    name: name.to_string(),
+                },
+                text: text.to_string(),
+                append: false,
+                last,
+                call_id: call_id.map(str::to_string),
             },
-            text: "{\"q\": 1}".to_string(),
-            append: false,
-            last: true,
-            call_id: Some(call_id.to_string()),
-        });
+        )
+    }
+
+    fn called(writer: &mut ResponseWriter, name: &str, call_id: &str) {
+        let frames = call_event(writer, name, "{\"q\": 1}", true, Some(call_id));
         assert!(!frames.is_empty(), "the call is written to the wire");
+    }
+
+    /// Regression (Zed, 2026-12-21): a function call's
+    /// `response.output_item.added` carried `call_id: ""`, because the id
+    /// only arrives with the call's last fragment. Zed keys its tool result by
+    /// the added item's id and never updates it, so it answered with an empty
+    /// `call_id` and the whole next request was refused. The item is announced
+    /// once its id is known.
+    #[test]
+    fn a_calls_item_is_announced_with_its_call_id() {
+        let mut writer = sample_writer(HashSet::new(), Arc::new(AtomicBool::new(false)));
+        let early = call_event(&mut writer, "say", "{\"q\":", false, None);
+        assert!(
+            early.is_empty(),
+            "nothing is announced before the id is known"
+        );
+        let frames = call_event(&mut writer, "say", "{\"q\": 1}", true, Some("call_1"));
+        let added = frames
+            .iter()
+            .find(|frame| frame.event == Some("response.output_item.added"))
+            .expect("the item is announced");
+        let data: Value = serde_json::from_str(&added.data).expect("a JSON event");
+        assert_eq!(data["item"]["call_id"], "call_1");
+        assert_eq!(data["item"]["arguments"], "");
+        let deltas: Vec<Value> = frames
+            .iter()
+            .filter(|frame| frame.event == Some("response.function_call_arguments.delta"))
+            .map(|frame| serde_json::from_str(&frame.data).expect("a JSON event"))
+            .collect();
+        assert_eq!(
+            deltas
+                .iter()
+                .map(|delta| delta["delta"].as_str().unwrap())
+                .collect::<String>(),
+            "{\"q\": 1}",
+            "the held fragments are written in order after the item"
+        );
     }
 
     #[test]
@@ -2364,9 +2689,8 @@ mod tests {
         assert_eq!(body["status"], "cancelled");
     }
 
-    #[test]
-    fn a_new_model_call_starts_a_new_paragraph_on_the_chat_wire() {
-        let mut writer = ChatWriter {
+    fn chat_writer(client_tools: &[&str]) -> ChatWriter {
+        ChatWriter {
             id: "chatcmpl-1".into(),
             model: "m".into(),
             created: 0,
@@ -2375,7 +2699,64 @@ mod tests {
             text: String::new(),
             reasoning: String::new(),
             failed: None,
-        };
+            client_tools: client_tools.iter().map(|name| name.to_string()).collect(),
+            calls: Vec::new(),
+            tool_calls: Vec::new(),
+        }
+    }
+
+    fn call(name: &str, text: &str, last: bool, call_id: Option<&str>) -> TurnEvent {
+        TurnEvent::Chunk {
+            artifact: ArtifactKind::ToolCall {
+                call: 1,
+                part: 0,
+                name: name.to_string(),
+            },
+            text: text.to_string(),
+            append: false,
+            last,
+            call_id: call_id.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn a_clients_call_is_a_tool_call_on_the_chat_wire_and_an_own_call_is_left_out() {
+        let mut writer = chat_writer(&["client__lookup"]);
+        assert!(
+            writer
+                .event(call("client__lookup", "{\"q\":", false, None))
+                .is_empty(),
+            "held until its id is known"
+        );
+        let frames = writer.event(call("client__lookup", "{\"q\": 1}", true, Some("call_1")));
+        let data: Value = serde_json::from_str(&frames[0].data).expect("a JSON chunk");
+        let written = &data["choices"][0]["delta"]["tool_calls"][0];
+        assert_eq!(written["id"], "call_1");
+        assert_eq!(
+            written["function"]["name"], "lookup",
+            "the client's own name"
+        );
+        assert_eq!(written["function"]["arguments"], "{\"q\": 1}");
+        assert_eq!(writer.finish(), "tool_calls");
+
+        // The agent's own call is not the client's to run: it is not on this wire.
+        assert!(
+            writer
+                .event(call("say", "{}", true, Some("call_2")))
+                .is_empty()
+        );
+        assert_eq!(writer.tool_calls.len(), 1);
+
+        let body = writer.body().expect("a chat completion");
+        let message = &body["choices"][0]["message"];
+        assert_eq!(message["content"], Value::Null, "no words, no content");
+        assert_eq!(message["tool_calls"][0]["id"], "call_1");
+        assert_eq!(body["choices"][0]["finish_reason"], "tool_calls");
+    }
+
+    #[test]
+    fn a_new_model_call_starts_a_new_paragraph_on_the_chat_wire() {
+        let mut writer = chat_writer(&[]);
         writer.event(TurnEvent::Chunk {
             artifact: ArtifactKind::Answer,
             text: "looking".into(),

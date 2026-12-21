@@ -66,11 +66,29 @@ struct Served {
     _scratch: tempfile::TempDir,
 }
 
+/// A model that calls the client's `lookup` while it is offered, and answers
+/// once its result is in the history: the client-tool round trip, offline.
+struct Probes;
+
+#[async_trait]
+impl Model for Probes {
+    async fn complete(&self, request: CompletionRequest) -> tsukuyomi_core::Result<ModelReply> {
+        if has_tool_result(&request) {
+            return Ok(ModelReply::text(ANSWER));
+        }
+        ModelReply::tool_call("call_probe", "client__lookup", json!({ "q": "x" }))
+    }
+}
+
 async fn serve(token: Option<&str>, pace: Duration, keepalive: Duration) -> Served {
+    serve_with(Arc::new(Paced { pace }), token, keepalive).await
+}
+
+async fn serve_with(model: Arc<dyn Model>, token: Option<&str>, keepalive: Duration) -> Served {
     let scratch = tempfile::tempdir().expect("a scratch directory");
     let store = Arc::new(FileRunStore::new(scratch.path().join("store")));
     let agent = Agent::new(
-        Arc::new(Paced { pace }),
+        model,
         Arc::new(NoteToolHost::new(scratch.path().join("tools.log"))),
         store.clone(),
         RunSpec::default(),
@@ -171,6 +189,18 @@ fn chat_body(stream: bool) -> Value {
             { "role": "user", "content": "write one note" },
         ],
     })
+}
+
+/// The one client tool both wires are offered: `lookup`.
+fn lookup_tools(chat: bool) -> Value {
+    if chat {
+        json!([{ "type": "function",
+                 "function": { "name": "lookup", "description": "look it up",
+                               "parameters": { "type": "object", "properties": {} } } }])
+    } else {
+        json!([{ "type": "function", "name": "lookup", "description": "look it up",
+                 "parameters": { "type": "object", "properties": {} } }])
+    }
 }
 
 #[tokio::test]
@@ -406,6 +436,98 @@ async fn a_streamed_response_is_named_numbered_events_that_add_up_to_the_answer(
             .messages
             .is_empty()
     );
+}
+
+#[tokio::test]
+async fn a_chat_client_tool_round_trips_by_call_id() {
+    let served = serve_with(Arc::new(Probes), None, Duration::from_secs(15)).await;
+    let headers = [("x-tsukuyomi-conversation", "probe")];
+    let first: Value = post(
+        &served,
+        "/v1/chat/completions",
+        None,
+        &headers,
+        json!({ "model": "tsukuyomi", "tools": lookup_tools(true),
+                "messages": [{ "role": "user", "content": "look it up" }] }),
+    )
+    .await
+    .json()
+    .await
+    .expect("a chat.completion");
+    let choice = &first["choices"][0];
+    assert_eq!(choice["finish_reason"], "tool_calls");
+    let call = &choice["message"]["tool_calls"][0];
+    assert_eq!(call["id"], "call_probe", "the id the client answers by");
+    assert_eq!(call["function"]["name"], "lookup", "the client's own name");
+
+    let second: Value = post(
+        &served,
+        "/v1/chat/completions",
+        None,
+        &headers,
+        json!({ "model": "tsukuyomi", "tools": lookup_tools(true), "messages": [
+            { "role": "user", "content": "look it up" },
+            { "role": "assistant", "content": null, "tool_calls": [call] },
+            { "role": "tool", "tool_call_id": "call_probe", "content": "42" },
+        ] }),
+    )
+    .await
+    .json()
+    .await
+    .expect("a chat.completion");
+    assert_eq!(second["choices"][0]["message"]["content"], ANSWER);
+    assert_eq!(second["choices"][0]["finish_reason"], "stop");
+}
+
+#[tokio::test]
+async fn a_response_client_tool_round_trips_by_call_id() {
+    let served = serve_with(Arc::new(Probes), None, Duration::from_secs(15)).await;
+    let first: Value = post(
+        &served,
+        "/v1/responses",
+        None,
+        &[],
+        json!({ "model": "tsukuyomi", "input": "look it up", "tools": lookup_tools(false) }),
+    )
+    .await
+    .json()
+    .await
+    .expect("a response");
+    let call = first["output"]
+        .as_array()
+        .expect("output items")
+        .iter()
+        .find(|item| item["type"] == "function_call")
+        .expect("the client's call, shown")
+        .clone();
+    assert_eq!(call["name"], "lookup");
+    let call_id = call["call_id"]
+        .as_str()
+        .expect("the id the client answers by");
+    assert!(!call_id.is_empty(), "never an empty call id: {call}");
+
+    let second: Value = post(
+        &served,
+        "/v1/responses",
+        None,
+        &[],
+        json!({ "model": "tsukuyomi", "previous_response_id": first["id"],
+                "tools": lookup_tools(false),
+                "input": [{ "type": "function_call_output", "call_id": call_id,
+                            "output": "42" }] }),
+    )
+    .await
+    .json()
+    .await
+    .expect("a response");
+    assert_eq!(second["status"], "completed");
+    let message = second["output"]
+        .as_array()
+        .expect("output items")
+        .last()
+        .unwrap();
+    assert_eq!(message["type"], "message");
+    assert_eq!(message["content"][0]["text"], ANSWER);
 }
 
 #[tokio::test]

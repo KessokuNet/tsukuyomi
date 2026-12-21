@@ -59,7 +59,7 @@ judge, the debounce, kept verdicts), and so does the clock: `wake`/`routine` too
 and `clock.rs` turns what came due into a pending `wake` and hands it to the conversation's
 turn. Still absent: children (so no A2A tasks), the outbox (so a send after a crash can
 repeat), arrivals as rows (the unread delta is still in memory), Slack and the chat page, the
-`/v1` session API and a client's own tools, KV cache implementation, and a working
+`/v1` session API's prompt/stream/tool_result routes, KV cache implementation, and a working
 JavaScript sandbox.
 A profile's model is reached through rig's own client for its `api_type`
 (`crates/tsukuyomi/src/provider.rs`). The ACP bridge is a
@@ -530,11 +530,14 @@ the `x-tsukuyomi-conversation` (or `x-pots-conversation`) header, a `conversatio
 conversation, answering the folded span as a `compaction` output item. Retain the earlier draft's session API as
 the target for what is not here: `POST /v1/sessions/<id>/prompt`,
 `GET /v1/sessions/<id>/stream` and `POST /v1/sessions/<id>/tool_result`. A client's
-own tools are refused by name (`client_tools_unsupported`). “Compatible” must not silently mean every OpenAI
+own tools run on both wires: they are offered to the model under a `client__` prefix the
+client never sees, the turn checkpoints at a call the client must run, and the client's
+next request answers it by call id (`function_call_output` on Responses, a `tool`
+message on Chat Completions), resuming that run. “Compatible” must not silently mean every OpenAI
 endpoint exists.
 
 **Streaming is passthrough.** The fragments become one canonical `TurnEvent` sequence (`streaming.rs`); A2A `message/stream` renders it natively and the OpenAI `/v1` SSE dialects render the same events — neither reinterprets fragments. Reasoning deltas, text deltas and tool-call **argument
-fragments** go outward as the model produces them. The runtime may translate event envelopes
+fragments** go outward as the model produces them. The one hold is a call's own id: it arrives with the call's last fragment, and the OpenAI wires key the client's answer by it, so that wire writes the held fragments in order as soon as the id is known. The runtime may translate event envelopes
 for the chosen surface, but must not wait for a complete assistant message or a parsed tool
 argument object before emitting the corresponding deltas. Preserve call identity and order
 across fragments, and distinguish generation from actual tool execution. A terminal event
@@ -580,10 +583,11 @@ disconnects mid-stream leaves its turn running to the end.
 The earlier draft also retains client-owned tools as a session requirement: stream the
 model's call to the client, wait for the client's result, and resume that same turn through
 `tool_result`. The completed call must be identifiable beside its argument deltas, without
-executing or announcing it twice. This is not an implemented pause/resume path in tsukuyomi.
-An unanswered tool batch cannot be checkpointed under the present core rule. How the
-session continuation persists outstanding client calls without violating that rule, and
-whether sessions use children or first-class conversation ownership, remain open.
+executing or announcing it twice. The pause and the resume now run on both OpenAI wires
+through the checkpoint: an unanswered call the client owns is checkpointed open, and the
+client's next request answers it by call id. The `/v1/sessions/<id>/tool_result` route is
+not implemented, and whether sessions use children or first-class conversation ownership
+remains open.
 
 ## Surfaces and tools
 
