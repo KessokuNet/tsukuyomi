@@ -43,6 +43,7 @@ use tsukuyomi_core::{Delta, Model, ModelReply, Sink};
 #[cfg(test)]
 use crate::config::ProfileKind;
 use crate::config::{ApiType, Resolved};
+use crate::media::MediaCache;
 use rig_core::completion::Reasoning;
 
 /// A model served by a provider rig has a client for.
@@ -52,6 +53,9 @@ pub struct Provider {
     name: String,
     /// The profile's reasoning effort, set on every request that does not carry its own.
     reasoning: Option<Reasoning>,
+    /// URL images fetched and sent inline, for an endpoint that takes only
+    /// data URLs (`inline_images`); `None` leaves them as they came.
+    media: Option<MediaCache>,
 }
 
 impl Provider {
@@ -94,6 +98,7 @@ impl Provider {
             model,
             name: format!("{}/{}", resolved.profile, resolved.model),
             reasoning: resolved.reasoning_effort.map(|effort| effort.reasoning()),
+            media: resolved.inline_images.then(MediaCache::http),
         })
     }
 
@@ -107,6 +112,7 @@ impl Provider {
 impl Model for Provider {
     async fn complete(&self, request: CompletionRequest) -> tsukuyomi_core::Result<ModelReply> {
         let mut request = self.options(request);
+        self.prepare(&mut request).await;
         loop {
             match self.model.call(request.clone()).await {
                 Ok(response) => return Ok(reply(response)),
@@ -131,6 +137,7 @@ impl Model for Provider {
         deltas: Sink<'_>,
     ) -> tsukuyomi_core::Result<ModelReply> {
         let mut request = self.options(request);
+        self.prepare(&mut request).await;
         loop {
             let mut sent = false;
             match self.stream_once(request.clone(), deltas, &mut sent).await {
@@ -150,16 +157,20 @@ fn failed(error: ProviderError) -> tsukuyomi_core::Error {
     tsukuyomi_core::Error::Model(error.to_string())
 }
 
-/// Whether `error` is a provider reporting that it could not fetch a media URL at an image
-/// part: Eri's `media_url_origin_error` (the code opencode-go-eri answers with when its media
-/// proxy cannot download a part), or any provider phrasing it as a failed media download. Both
-/// the error's own text and the preserved response body are read; these strings appear only in
-/// that refusal, so matching them cannot misfire on an unrelated failure.
-fn dead_media_url(error: &ProviderError) -> bool {
+/// Whether `error` is a provider reporting that it cannot take a media URL at an image
+/// part: Eri's `media_url_origin_error` (the code opencode-go-eri answers with when its
+/// media proxy cannot download a part), any provider phrasing it as a failed media
+/// download, or one refusing a plain URL where it takes only a base64 data URL (SubQ's
+/// `Invalid input_image: "image_url" must be a base64 PNG, JPEG, or WebP data URL.`).
+/// Both the error's own text and the preserved response body are read; these strings
+/// appear only in that refusal, so matching them cannot misfire on an unrelated failure.
+fn unusable_media_url(error: &ProviderError) -> bool {
     let text = error.to_string();
     let body = error.provider_response_body().unwrap_or_default();
     [text.as_str(), body].iter().any(|text| {
-        text.contains("media_url_origin_error") || text.contains("failed to download media")
+        text.contains("media_url_origin_error")
+            || text.contains("failed to download media")
+            || (text.contains("input_image") && text.contains("must be a base64"))
     })
 }
 
@@ -232,8 +243,17 @@ impl Provider {
         request
     }
 
+    /// `request` made ready for this endpoint's image handling: with inline
+    /// images configured, every URL image is fetched (or read from the cache)
+    /// and sent as base64, so the provider never fetches one itself.
+    async fn prepare(&self, request: &mut CompletionRequest) {
+        if let Some(media) = &self.media {
+            media.inline(request).await;
+        }
+    }
+
     /// `request` stripped of its URL-sourced image parts and ready to retry, when `error` is a
-    /// provider refusing a media URL it could not fetch and a part was dropped. Anything else
+    /// provider refusing a media URL and a part was dropped. Anything else
     /// — another failure, or the same refusal again with nothing left to drop — is `false`, and
     /// the caller fails the call as it always has. Stripping is all-at-once, so this succeeds
     /// at most once per request and the retry loop terminates.
@@ -244,7 +264,7 @@ impl Provider {
         request: &mut CompletionRequest,
         error: &ProviderError,
     ) -> bool {
-        if !dead_media_url(error) {
+        if !unusable_media_url(error) {
             return false;
         }
         let dropped = drop_url_media(request);
@@ -306,6 +326,7 @@ mod tests {
             context_window: None,
             reasoning_effort: None,
             structured_output: false,
+            inline_images: false,
         }
     }
 
@@ -317,6 +338,19 @@ mod tests {
         )
         .expect("chat completions is rig's");
         assert_eq!(chat.name(), "main/some-model");
+        assert!(
+            chat.media.is_none(),
+            "URL images ride unless the endpoint asks for inline ones"
+        );
+        let mut inlining = resolved(ApiType::OpenaiChat, Some("http://127.0.0.1:9/v1"));
+        inlining.inline_images = true;
+        assert!(
+            Provider::new(&inlining, "t".into())
+                .expect("a client")
+                .media
+                .is_some(),
+            "inline_images reaches the provider"
+        );
         Provider::new(&resolved(ApiType::AnthropicMessages, None), "t".into())
             .expect("messages is rig's");
 
@@ -346,6 +380,7 @@ mod tests {
             model: scripted.erase(),
             name: "mock/mock".to_string(),
             reasoning: None,
+            media: None,
         };
         let seen = Mutex::new(Vec::new());
         let sink = |delta: Delta| seen.lock().expect("not poisoned").push(delta);
@@ -425,18 +460,24 @@ mod tests {
     /// a dead Discord CDN URL persisted in the replayed history made opencode-go-eri refuse
     /// every call with `media_url_origin_error`, failing the turn identically forever. The
     /// refusal is recognized by Eri's code and by the failed-download phrasing; an unrelated
-    /// failure is not either.
+    /// failure is not either. SubQ's refusal of a plain URL where it takes only data URLs
+    /// (`Invalid input_image: "image_url" must be a base64 PNG, JPEG, or WebP data URL.`)
+    /// is the same class and drops the part too.
     #[test]
-    fn a_provider_that_cannot_fetch_a_media_url_is_recognized() {
+    fn a_provider_that_cannot_take_a_media_url_is_recognized() {
         let refused = ProviderError::Response(
             r#"{"model":"muse-ember-1.1-free","error":{"code":"media_url_origin_error","message":"opencode-go-eri: failed to download media at input[88].content[1]: origin returned HTTP 404 (HTTP 400, media_url_origin_error)","param":null,"type":"invalid_request_error"}}"#
                 .to_string(),
         );
-        assert!(dead_media_url(&refused), "{refused}");
-        assert!(dead_media_url(&ProviderError::Response(
+        assert!(unusable_media_url(&refused), "{refused}");
+        assert!(unusable_media_url(&ProviderError::Response(
             "failed to download media at input[2].content[0]".to_string()
         )));
-        assert!(!dead_media_url(&ProviderError::Response(
+        assert!(unusable_media_url(&ProviderError::Response(
+            r#"Invalid input_image: "image_url" must be a base64 PNG, JPEG, or WebP data URL."#
+                .to_string()
+        )));
+        assert!(!unusable_media_url(&ProviderError::Response(
             "provider exploded".to_string()
         )));
     }

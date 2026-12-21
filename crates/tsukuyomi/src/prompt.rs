@@ -417,11 +417,7 @@ pub fn shipped(root: &std::path::Path) -> std::io::Result<Scope> {
 /// Where [`shipped`] writes by default: `$XDG_CACHE_HOME/tsukuyomi/skills`, else
 /// `~/.cache/tsukuyomi/skills`.
 pub fn shipped_root() -> Option<PathBuf> {
-    let cache = std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .or_else(|| std::env::home_dir().map(|home| home.join(".cache")))?;
-    Some(cache.join("tsukuyomi").join("skills"))
+    Some(crate::cache::root()?.join("skills"))
 }
 
 /// Why the prompt cannot be built.

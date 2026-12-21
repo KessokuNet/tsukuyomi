@@ -606,11 +606,15 @@ sees the same picture. Discord is where a chat image's bytes come from: fetched 
 while the attachment's signed CDN URL is fresh (concurrent across one message's attachments,
 a per-fetch timeout, streamed and stopped at the same inline bound), degrading to its URL part
 with a warning on any fetch failure, empty or oversize answer; non-image attachments are never
-fetched. A URI image part from another surface is unchanged — the provider reads that URL unless it
-reports it cannot fetch it: a `media_url_origin_error` (a dead or expired origin — a Discord
-CDN URL gone stale in the replayed history, say) drops URL-sourced image parts to a text
-placeholder naming the URL and retries the request, so one dead URL never fails the turn; every
-other image rejection still fails through the turn-error path. The judge that gates an overheard batch never sees pixels: it reads
+fetched. A URI image part from another surface is unchanged — the provider reads that URL
+unless it is configured `inline_images`, which fetches each URL (bounded and timed out) into
+a cache under the bot's cache directory and sends the bytes as base64, a URL that cannot be
+got becoming a text placeholder naming it; or unless the provider reports it cannot take the
+URL: a `media_url_origin_error` (a dead or expired origin — a Discord CDN URL gone stale in
+the replayed history, say), or a refusal of a plain URL where only a base64 data URL is
+accepted, drops URL-sourced image parts to a text placeholder naming the URL and retries the
+request, so one dead URL never fails the turn; every other image rejection still fails
+through the turn-error path. The judge that gates an overheard batch never sees pixels: it reads
 names and types only. A surface's working sign (Discord's typing) follows the same boundary: an
 addressed arrival shows it from the arrival, an overheard one only from the gate's wake — the
 agent asks the surface once, when it wakes a batch nobody addressed to it, and holds the sign for
@@ -752,7 +756,7 @@ today are not yet a complete bot-definition format:
 | SurrealDB server | `tsukuyomi.toml` `[store].url` (the checkout names the local stack over WebSocket, `ws://127.0.0.1:8000` — the SDK joins `/rpc` itself), then `SURREAL_URL` over it; default `ws://127.0.0.1:8000`. The pair store derives its HTTP base from the same URL (`SurrealConfig::http_url`); an `http://` URL still works for both |
 | namespace/database | `[store].namespace` / `[store].database`, default `tsukuyomi`/`kaguya`, with `SURREAL_NS` / `SURREAL_DB` winning; the old pair store still defaults to `kaguya`/`kaguya` |
 | configuration precedence | environment, then `tsukuyomi.toml` (or `TSUKUYOMI_CONFIG`), then the default — one order for every setting; a key the file does not know is refused rather than ignored |
-| model endpoint | `[provider.<name>]` with `endpoint` and `api_type` (`openai_chat`, `openai_completions`, `anthropic_messages`, `dummy`); nothing configured is the dummy |
+| model endpoint | `[provider.<name>]` with `endpoint` and `api_type` (`openai_chat`, `openai_completions`, `anthropic_messages`, `dummy`), and `inline_images` when the endpoint takes only base64 data URLs (URL image parts are fetched, cached and sent inline); nothing configured is the dummy |
 | model profile | `[profiles.<name>]` with `provider` and `model`, chosen by `[agent].profile`; a profile whose provider is missing is refused with both names |
 | bot folder | `[agent].folder`, relative to the config file: `AGENTS.md` (the persona) and `skills/`, both read again for every turn, `forms/` (the Discord modals a `form:<name>` button opens), and an optional `prompt.md.tera` replacing the built-in template; `[agent].name` is the prompt's first line. `[agent].admins` names people (a person address, or a platform's bare user id) who may use components meant for someone else. A folder that is not there, or a template that does not render, is refused at start. Nothing is searched for upward from the working directory |
 | A2A wire | `[a2a]` with `listen` (or `TSUKUYOMI_A2A_LISTEN`), optional `url` for the card, and a bearer token named by `env` or `file`; absent `listen`, no HTTP wire; a non-loopback address with no token is refused. A wire's contexts live under its namespace (`a2a:`, `terminal:`) |
