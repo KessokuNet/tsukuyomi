@@ -20,13 +20,14 @@
 //! rather than served by the stub, because an answer from the dummy that looked like an
 //! answer from `bifrost` would be a lie in the transcript.
 //!
-//! The other tools — read, write, edit, bash and the rest — are served by
-//! `tsukuyomi-toolserver` over its socket ([`SocketToolHost`]), one connection that every
-//! context's calls share at once. A socket someone named (`TSUKUYOMI_TOOLS`, `[tools]`) must
-//! answer; when none is named and nothing listens at the server's default, the bot runs with
-//! the channel actions alone ([`NoTools`] under them) and says so, which is how a checkout
-//! starts.
+//! The other tools — read, write, edit, bash and the rest — are served by one or more
+//! `tsukuyomi-toolserver`s over their sockets ([`SocketToolHost`], merged into one catalog
+//! by [`MultiToolHost`]), and every context's calls share the connections at once. A host
+//! someone named (`TSUKUYOMI_TOOLS`, `[tools]`) must answer; when none is named and nothing
+//! listens at the server's default, the bot runs with the channel actions alone
+//! ([`NoTools`] under them) and says so, which is how a checkout starts.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -36,7 +37,7 @@ use stable_eyre::eyre::{Context, Result, bail, eyre};
 use tokio::task::JoinSet;
 use tsukuyomi_core::{Error, RunStore, ToolDef, ToolHost};
 use tsukuyomi_store::{Memories, SurrealRunStore, TypedRunStore, typed};
-use tsukuyomi_toolhost::{Hello, SocketToolHost};
+use tsukuyomi_toolhost::{Hello, MultiToolHost, NamedHost, SocketToolHost};
 
 use crate::agent::{Agent, WakeHook};
 use crate::attach::AttachTools;
@@ -630,9 +631,8 @@ async fn platforms(
     Ok((platforms, wake_hook))
 }
 
-/// The tool server's tools, or none when no server was asked for and none is listening.
+/// The tool servers' tools, or none when no server was asked for and none is listening.
 async fn tools(config: &Config) -> Result<Arc<dyn ToolHost>> {
-    let socket = config.tools();
     let hello = Hello {
         bot: Some("tsukuyomi".to_string()),
         cwd: std::env::current_dir()
@@ -640,31 +640,82 @@ async fn tools(config: &Config) -> Result<Arc<dyn ToolHost>> {
             .map(|path| path.display().to_string()),
         ..Hello::default()
     };
-    match SocketToolHost::connect(&socket.path, hello).await {
-        Ok(host) => {
-            let names: Vec<String> = host
-                .definitions()
-                .await
-                .map_err(|error| eyre!("the tool server's tools: {error}"))?
-                .into_iter()
-                .map(|tool| tool.name)
-                .collect();
-            tracing::info!(socket = %socket.path.display(), tools = ?names, "tools connected");
-            Ok(Arc::new(host))
+    // Every socket at once: one host being slow to answer must not delay the others.
+    let connected = futures::future::join_all(config.tool_hosts()?.into_iter().map(|socket| {
+        let hello = hello.clone();
+        async move {
+            match SocketToolHost::connect(&socket.path, hello).await {
+                Ok(host) => Ok(Some((socket, host))),
+                Err(error) if !socket.named => {
+                    tracing::info!(
+                        socket = %socket.path.display(),
+                        %error,
+                        "no tool server: running with the channel actions alone"
+                    );
+                    Ok(None)
+                }
+                Err(error) => Err(eyre!(error).wrap_err(format!(
+                    "the tool server at {} cannot be reached (is `tsukuyomi-toolserver` running?)",
+                    socket.path.display()
+                ))),
+            }
         }
-        Err(error) if !socket.named => {
-            tracing::info!(
-                socket = %socket.path.display(),
-                %error,
-                "no tool server: running with the channel actions alone"
-            );
-            Ok(Arc::new(NoTools))
+    }))
+    .await;
+    let mut hosts = Vec::new();
+    for connected in connected {
+        if let Some(host) = connected? {
+            hosts.push(host);
         }
-        Err(error) => Err(eyre!(error).wrap_err(format!(
-            "the tool server at {} cannot be reached (is `tsukuyomi-toolserver` running?)",
-            socket.path.display()
-        ))),
     }
+    if hosts.is_empty() {
+        return Ok(Arc::new(NoTools));
+    }
+    // One host keeps its bare names. Several are prefixed by host, because two `bash`es are
+    // two different machines and a bare name would quietly pick one.
+    let many = hosts.len() > 1;
+    let mut claimed: BTreeMap<String, std::path::PathBuf> = BTreeMap::new();
+    let mut named = Vec::new();
+    for (socket, host) in hosts {
+        let prefix = if many {
+            let name = socket
+                .name
+                .clone()
+                .or(host.host_name().await)
+                .filter(|name| !name.trim().is_empty())
+                .ok_or_else(|| {
+                    eyre!(
+                        "the tool server at {} did not say its name; give it one with \
+                         `name = \"…\"` under [[tools.hosts]]",
+                        socket.path.display()
+                    )
+                })?;
+            if let Some(previous) = claimed.insert(name.clone(), socket.path.clone()) {
+                bail!(
+                    "two tool servers are named `{name}`: {} and {}; give one another name \
+                     under [[tools.hosts]]",
+                    previous.display(),
+                    socket.path.display()
+                );
+            }
+            tracing::info!(socket = %socket.path.display(), host = %name, "tool server connected");
+            Some(name)
+        } else {
+            tracing::info!(socket = %socket.path.display(), "tool server connected");
+            None
+        };
+        named.push(NamedHost::new(prefix, Arc::new(host)));
+    }
+    let host = MultiToolHost::new(named);
+    let names: Vec<String> = host
+        .definitions()
+        .await
+        .map_err(|error| eyre!("the tool servers' tools: {error}"))?
+        .into_iter()
+        .map(|tool| tool.name)
+        .collect();
+    tracing::info!(tools = ?names, "tools connected");
+    Ok(Arc::new(host))
 }
 
 /// Say how a platform ended.

@@ -21,7 +21,7 @@
 //! | `--prefix` | `TSUKUYOMI_ACP_PREFIX` | `tsukuyomi` |
 //! | `--room` | `TSUKUYOMI_ACP_ROOM` | none (derived from the session's working directory) |
 //! | `--turn-timeout` | `TSUKUYOMI_ACP_TURN_TIMEOUT` | `1800` seconds |
-//! | `--tool-socket` | `TSUKUYOMI_TOOLS` | `$XDG_RUNTIME_DIR/tsukuyomi-tools.sock` |
+//! | `--tool-socket` | `TSUKUYOMI_TOOLS` (one path, or several separated by `:`) | `$XDG_RUNTIME_DIR/tsukuyomi-tools.sock` |
 //!
 //! # What an editor puts in its configuration
 //!
@@ -82,9 +82,15 @@ struct Arguments {
     #[arg(long, env = "TSUKUYOMI_ACP_TURN_TIMEOUT", default_value_t = 30 * 60)]
     turn_timeout: u64,
 
-    /// The local tool server's socket, for the tool path `check` reports.
-    #[arg(long, env = "TSUKUYOMI_TOOLS", default_value_os_t = tools::default_socket())]
-    tool_socket: PathBuf,
+    /// The local tool servers' sockets, for the tool path `check` reports: give the flag
+    /// once per host, or one `TSUKUYOMI_TOOLS` value with `:` between them.
+    #[arg(
+        long = "tool-socket",
+        env = "TSUKUYOMI_TOOLS",
+        value_delimiter = ':',
+        default_values_os_t = [tools::default_socket()]
+    )]
+    tool_sockets: Vec<PathBuf>,
 
     #[command(subcommand)]
     command: Option<Command>,
@@ -239,22 +245,28 @@ async fn check(arguments: &Arguments, pots: &Pots) -> Result<()> {
         }
     }
 
-    println!("tool socket: {}", arguments.tool_socket.display());
-    match tools::inspect(&arguments.tool_socket, &cwd, Some("tsukuyomi-acp")).await {
-        Ok(catalog) => {
-            let names: Vec<&str> = catalog.tools.iter().map(|tool| tool.name.as_str()).collect();
-            println!(
-                "tool host: {} ({} tools: {}; commands: {})",
-                catalog.host.as_deref().unwrap_or("unnamed"),
-                catalog.tools.len(),
-                names.join(", "),
-                catalog.commands.join(", ")
-            );
-        }
-        Err(error) => {
-            // The tool host is for the loop that is not here yet, so a missing socket is a
-            // warning: the bridge itself works without one.
-            println!("tool host: not reachable ({error:#})");
+    for socket in &arguments.tool_sockets {
+        println!("tool socket: {}", socket.display());
+        match tools::inspect(socket, &cwd, Some("tsukuyomi-acp")).await {
+            Ok(catalog) => {
+                let names: Vec<&str> = catalog
+                    .tools
+                    .iter()
+                    .map(|tool| tool.name.as_str())
+                    .collect();
+                println!(
+                    "tool host: {} ({} tools: {}; commands: {})",
+                    catalog.host.as_deref().unwrap_or("unnamed"),
+                    catalog.tools.len(),
+                    names.join(", "),
+                    catalog.commands.join(", ")
+                );
+            }
+            Err(error) => {
+                // The tool host is for the loop that is not here yet, so a missing socket is
+                // a warning: the bridge itself works without one.
+                println!("tool host: not reachable ({error:#})");
+            }
         }
     }
 

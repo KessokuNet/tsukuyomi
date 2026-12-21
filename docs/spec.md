@@ -76,7 +76,7 @@ workspace; it does not reserve names for unwritten ones.
 | `tsukuyomi` | assembly in `wiring`, the CLI and migrations; the future bot's channels, wake queue and children | a model provider today, or an implemented bot scheduler |
 | `tsukuyomi-core` | Rig's step machine wrapped in the checkpoint rule, the driver, `Model`, `ToolHost`, `RunStore`, and a reference file store | a platform, database schema, tool implementation, or provider choice |
 | `tsukuyomi-store` | SurrealDB access, the schema's row types and typed operations; also the older checkpoint/message pair store | prompt assembly, scheduling, or deciding which events deserve attention |
-| `tsukuyomi-toolhost` | the tool-wire types and client, greeting, calls and cancellation; `SocketToolHost` implements `ToolHost` | running the tools or choosing the agent's next step |
+| `tsukuyomi-toolhost` | the tool-wire types and client, greeting, calls and cancellation; `SocketToolHost` implements `ToolHost`, and `MultiToolHost` merges several behind one catalog | running the tools or choosing the agent's next step |
 | `tsukuyomi-toolserver` | the other end of that wire, built-in tools, gateway-compatible environment RPC and host-local MCP connections | conversations, model calls, or agent permissions/approvals |
 | `tsukuyomi-codemode` | the intended JavaScript-to-tools seam; currently a definition and a wrapper that refuses `codemode` execution | a working QuickJS runtime today |
 | `tsukuyomi-acp` | ACP on stdio, translating an editor's session into a bot session through HTTP and SSE | its own prompt, model, transcript store, or tool execution in an ACP turn today |
@@ -702,8 +702,11 @@ and a spill file. The server also serves the environment RPC, including files, r
 commands and polled watches, so it is usable independently of the rewrite.
 
 The server can execute calls concurrently; `SocketToolHost` serialises access to its
-connection and the current driver executes batches sequentially. Do not infer parallel
-agent tool batches from the server's concurrency. The current toolhost client discards
+connection and the current driver executes batches sequentially. A bot may reach several
+servers, each on its own socket and token: `MultiToolHost` merges their catalogs, prefixes
+every tool with its host's name when there is more than one, and routes each call back to
+the host that served it. Do not infer parallel agent tool batches from the server's
+concurrency. The current toolhost client discards
 `event` frames and returns only the completed result, so the server's shell-output stream
 does not yet reach the driver. Forwarding progress into a native surface needs another
 client/driver path. Host-call cancellation and socket

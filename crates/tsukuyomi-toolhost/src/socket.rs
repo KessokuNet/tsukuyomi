@@ -112,6 +112,12 @@ impl SocketToolHost {
         self
     }
 
+    /// What the host calls itself in its greeting, when it said: the name a merged catalog
+    /// prefixes its tools with.
+    pub async fn host_name(&self) -> Option<String> {
+        self.connection().await.ok()?.welcome().host_name.clone()
+    }
+
     /// The live connection: the one there is, or a new one when it has ended and the host
     /// can be reached again. The lock is held only while connecting, never during a call.
     async fn connection(&self) -> CoreResult<Arc<Connection>> {

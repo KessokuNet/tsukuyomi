@@ -189,9 +189,22 @@ url = "nats://127.0.0.1:4222"
 # --- tools --------------------------------------------------------------------------
 #
 # read, write, edit, bash and the rest come from `tsukuyomi-toolserver`, over its socket; every
-# context's calls share the one connection at once. `TSUKUYOMI_TOOLS` wins over `socket`. Named
-# here or there, the socket must answer; named nowhere, the bot tries the server's default
-# ($XDG_RUNTIME_DIR/tsukuyomi-tools.sock) and runs without those tools if nothing is there.
+# context's calls share the connections at once. One host is `socket`; several are
+# `[[tools.hosts]]` tables, and the two spellings are never both given. With several hosts
+# every tool is advertised as `<host>.<tool>` (`kikuri.bash`, `yachiyo.bash`), so two machines'
+# `bash` are tellable apart; a single host keeps its bare names. The host name is the entry's
+# `name`, or the host's own greeting name. `TSUKUYOMI_TOOLS` wins over both spellings: one
+# socket, or several separated by `:`. Named here or there, every host must answer; named
+# nowhere, the bot tries the server's default ($XDG_RUNTIME_DIR/tsukuyomi-tools.sock) and runs
+# without those tools if nothing is there.
 #
 # [tools]
 # socket = "/run/user/1000/tsukuyomi-tools.sock"
+#
+# [[tools.hosts]]
+# socket = "/run/user/1000/tsukuyomi-tools.sock"
+# name = "kikuri"                     # optional: the host's greeting name when unset
+#
+# [[tools.hosts]]
+# socket = "/mnt/yachiyo/run/tsukuyomi-tools.sock"
+# name = "yachiyo"

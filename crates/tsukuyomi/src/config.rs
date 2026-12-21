@@ -83,15 +83,29 @@ pub struct Config {
     home: Option<PathBuf>,
 }
 
-/// `[tools]`: the socket of the `tsukuyomi-toolserver` that runs the agent's tools.
+/// `[tools]`: the `tsukuyomi-toolserver`s that run the agent's tools.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Tools {
-    /// The socket; `TSUKUYOMI_TOOLS` wins over it.
+    /// One host's socket; `TSUKUYOMI_TOOLS` wins over it.
     socket: Option<PathBuf>,
+    /// Several hosts, one `[[tools.hosts]]` table each. At most one of this and `socket`.
+    #[serde(default)]
+    hosts: Vec<ToolsHost>,
 }
 
-/// Where the tool server is, and whether it was asked for.
+/// One `[[tools.hosts]]` entry.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ToolsHost {
+    /// The host's socket.
+    socket: PathBuf,
+    /// The prefix its tools are advertised under when several hosts are merged; the host's
+    /// own greeting name when unset.
+    name: Option<String>,
+}
+
+/// Where one tool server is, and whether it was asked for.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolSocket {
     /// The socket.
@@ -99,6 +113,9 @@ pub struct ToolSocket {
     /// Whether someone named it — `TSUKUYOMI_TOOLS` or `[tools]` — so a socket that cannot be
     /// reached is an error rather than a run without tools.
     pub named: bool,
+    /// The configured name of the host, when the entry gave one: what its tools are prefixed
+    /// with in a merged catalog. Unset, the host's greeting name decides.
+    pub name: Option<String>,
 }
 
 /// `[discord]`: the bot token's place. The section being there is what turns Discord on.
@@ -1303,28 +1320,66 @@ impl Config {
         Ok(Some(token))
     }
 
-    /// Where the tool server is: `TSUKUYOMI_TOOLS`, then `[tools] socket`, then the socket a
+    /// Where the tool servers are: `TSUKUYOMI_TOOLS` (one socket, or several separated by
+    /// `:`), then `[[tools.hosts]]`, then `[tools] socket`, then the socket a
     /// `tsukuyomi-toolserver` serves when told nothing.
-    pub fn tools(&self) -> ToolSocket {
-        self.tools_with(
+    pub fn tool_hosts(&self) -> Result<Vec<ToolSocket>> {
+        self.tool_hosts_with(
             &|name| std::env::var(name).ok(),
             tsukuyomi_toolhost::default_socket(),
         )
     }
 
     /// The same, with the environment and the default supplied by the caller.
-    pub fn tools_with(&self, env: &dyn Fn(&str) -> Option<String>, default: PathBuf) -> ToolSocket {
-        let named = env("TSUKUYOMI_TOOLS")
-            .filter(|socket| !socket.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| self.tools.socket.clone());
-        match named {
-            Some(path) => ToolSocket { path, named: true },
-            None => ToolSocket {
+    pub fn tool_hosts_with(
+        &self,
+        env: &dyn Fn(&str) -> Option<String>,
+        default: PathBuf,
+    ) -> Result<Vec<ToolSocket>> {
+        if let Some(exported) = env("TSUKUYOMI_TOOLS").filter(|hosts| !hosts.is_empty()) {
+            let hosts: Vec<ToolSocket> = exported
+                .split(':')
+                .filter(|socket| !socket.is_empty())
+                .map(|socket| ToolSocket {
+                    path: PathBuf::from(socket),
+                    named: true,
+                    name: None,
+                })
+                .collect();
+            if !hosts.is_empty() {
+                return Ok(hosts);
+            }
+        }
+        if self.tools.socket.is_some() && !self.tools.hosts.is_empty() {
+            bail!(
+                "[tools] names both socket and hosts; give one, or list every host under \
+                 [[tools.hosts]]"
+            );
+        }
+        if !self.tools.hosts.is_empty() {
+            return Ok(self
+                .tools
+                .hosts
+                .iter()
+                .map(|host| ToolSocket {
+                    path: host.socket.clone(),
+                    named: true,
+                    name: host.name.clone(),
+                })
+                .collect());
+        }
+        Ok(match &self.tools.socket {
+            Some(socket) => vec![ToolSocket {
+                path: socket.clone(),
+                named: true,
+                name: None,
+            }],
+            None => vec![ToolSocket {
                 path: default,
                 named: false,
-            },
-        }
+                name: None,
+            }],
+        })
     }
 
     /// Where the bus is, resolved the same way.
@@ -1721,28 +1776,63 @@ mod tests {
     }
 
     #[test]
-    fn the_tool_socket_is_named_by_the_environment_or_the_file_or_is_the_servers_default() {
+    fn the_tool_sockets_are_named_by_the_environment_or_the_file_or_are_the_servers_default() {
         let default = PathBuf::from("/run/user/1/tsukuyomi-tools.sock");
-        let unnamed = config("").tools_with(&env(&[]), default.clone());
         assert_eq!(
-            unnamed,
-            ToolSocket {
+            config("")
+                .tool_hosts_with(&env(&[]), default.clone())
+                .expect("the default"),
+            [ToolSocket {
                 path: default.clone(),
-                named: false
-            }
+                named: false,
+                name: None,
+            }]
         );
         let file = config("[tools]\nsocket = \"/srv/tools.sock\"\n");
         assert_eq!(
-            file.tools_with(&env(&[]), default.clone()).path,
+            file.tool_hosts_with(&env(&[]), default.clone())
+                .expect("one host")[0]
+                .path,
             PathBuf::from("/srv/tools.sock")
         );
-        let exported = file.tools_with(&env(&[("TSUKUYOMI_TOOLS", "/x.sock")]), default);
+        let exported = file
+            .tool_hosts_with(&env(&[("TSUKUYOMI_TOOLS", "/x.sock:/y.sock")]), default)
+            .expect("the environment wins");
+        let paths: Vec<&Path> = exported.iter().map(|host| host.path.as_path()).collect();
+        assert_eq!(paths, [Path::new("/x.sock"), Path::new("/y.sock")]);
+        assert!(exported.iter().all(|host| host.named));
+    }
+
+    #[test]
+    fn several_tool_hosts_are_a_table_each_and_socket_or_hosts_is_one_or_the_other() {
+        let hosts = config(
+            "[[tools.hosts]]\nsocket = \"/a.sock\"\nname = \"alpha\"\n\n[[tools.hosts]]\nsocket = \"/b.sock\"\n",
+        );
         assert_eq!(
-            exported,
-            ToolSocket {
-                path: PathBuf::from("/x.sock"),
-                named: true
-            }
+            hosts
+                .tool_hosts_with(&env(&[]), PathBuf::from("/default.sock"))
+                .expect("two hosts"),
+            [
+                ToolSocket {
+                    path: PathBuf::from("/a.sock"),
+                    named: true,
+                    name: Some("alpha".to_string()),
+                },
+                ToolSocket {
+                    path: PathBuf::from("/b.sock"),
+                    named: true,
+                    name: None,
+                },
+            ]
+        );
+        let both =
+            config("[tools]\nsocket = \"/a.sock\"\n\n[[tools.hosts]]\nsocket = \"/b.sock\"\n");
+        let error = both
+            .tool_hosts_with(&env(&[]), PathBuf::from("/default.sock"))
+            .expect_err("two ways to say it");
+        assert!(
+            error.to_string().contains("both socket and hosts"),
+            "{error}"
         );
     }
 
