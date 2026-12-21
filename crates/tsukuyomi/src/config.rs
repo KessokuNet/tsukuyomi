@@ -297,6 +297,11 @@ struct Provider {
     env: Option<String>,
     /// The file the token is read from: the path, never the secret.
     file: Option<PathBuf>,
+    /// Whether this endpoint takes only inline image data: URL-sourced image parts
+    /// are fetched (and cached) by the bot and sent as base64 data URLs. Off by
+    /// default, where a URL is handed to the provider to read.
+    #[serde(default)]
+    inline_images: bool,
 }
 
 impl Provider {
@@ -471,6 +476,9 @@ pub struct Resolved<'a> {
     /// Whether this endpoint keeps a native JSON-schema constraint, when
     /// the profile says so. See [`Profile::structured_output`].
     pub structured_output: bool,
+    /// Whether URL image parts are fetched and sent inline, because the
+    /// endpoint takes only data URLs. See [`Provider::inline_images`].
+    pub inline_images: bool,
 }
 
 /// What a provider's wire is.
@@ -942,6 +950,7 @@ impl Config {
             context_window: profile.context_window,
             reasoning_effort: profile.reasoning_effort,
             structured_output: profile.structured_output.unwrap_or(false),
+            inline_images: provider.inline_images,
         })
     }
 
@@ -1544,6 +1553,34 @@ mod tests {
         assert_eq!(resolved.profile, "coder");
         assert_eq!(resolved.endpoint, Some("https://b.example"));
         assert_eq!(resolved.model, "c/d");
+    }
+
+    #[test]
+    fn a_provider_may_ask_for_inline_images() {
+        // The setting exists only to reach the provider that builds requests;
+        // a dropped mapping would leave it silently doing nothing.
+        let plain = config(
+            "[provider.local]\napi_type = \"dummy\"\n\n[profiles.solo]\nprovider = \"local\"\nmodel = \"m\"\n",
+        );
+        assert!(
+            !plain
+                .profile()
+                .expect("a profile")
+                .expect("one")
+                .inline_images
+        );
+        let inlining = config(
+            "[provider.subq]\nendpoint = \"https://s.example/v1\"\napi_type = \"openai_chat\"\n\
+             inline_images = true\n\n[profiles.main]\nprovider = \"subq\"\nmodel = \"savant\"\n",
+        );
+        assert!(
+            inlining
+                .profile()
+                .expect("a profile")
+                .expect("one")
+                .inline_images,
+            "the endpoint's setting reaches the resolved profile"
+        );
     }
 
     #[test]

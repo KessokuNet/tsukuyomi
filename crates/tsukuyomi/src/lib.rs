@@ -56,6 +56,7 @@
 pub mod agent;
 pub mod attach;
 pub mod bot;
+mod cache;
 pub mod channels;
 pub mod children;
 pub mod clock;
@@ -73,6 +74,7 @@ pub mod extract;
 pub mod form_tools;
 pub mod ingress;
 pub mod judge;
+mod media;
 pub mod memory;
 pub mod offline;
 pub mod platforms;

@@ -38,6 +38,10 @@ url = "nats://127.0.0.1:4222"
 #                                   # A judge may also be a classifier: typesafe_system_one
 #                                   # (Jev, Kev on llama.cpp, OpenRouter) or openai_decisions.
 # env = "PROVIDER_BIFROST_TOKEN"    # or: file = "/run/secrets/bifrost.token"
+# inline_images = true             # this endpoint takes only base64 data URLs (SubQ,
+#                                   # say): URL image parts are fetched once, cached
+#                                   # under $XDG_CACHE_HOME/tsukuyomi/media, and sent
+#                                   # inline. Off, a URL is handed to the provider to read.
 #
 # [profiles.coder]
 # structured_output = true          # this endpoint keeps a native JSON-schema constraint
