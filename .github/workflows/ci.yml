@@ -1,0 +1,96 @@
+# CI for the tests: the workspace suite under cargo-nextest, with a
+# SurrealDB beside it so the live suites run instead of printing SKIPPED.
+# oci.yml stays the image workflow; this one is only the behavior gate.
+#
+# nextest reads .config/nextest.toml: four test threads (each test process
+# hammers the one SurrealDB, and schema-sync setup contends), fail-fast off
+# so a gate names every failing suite, not just the first.
+#
+# SurrealDB is the image the deployment runs (v4.0.1), memory engine,
+# root/root for this job only. The suites create and drop their own
+# databases under a test namespace, so the value is not a credential that
+# matters anywhere: SURREALDB_AUTH is the switch that makes a live suite
+# run instead of print SKIPPED (AGENTS.md rule 6: a skip is not a pass).
+name: ci
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUST_TOOLCHAIN: "1.100"
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  SURREALDB_AUTH: root:root
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: rust toolchain
+        run: |
+          set -euo pipefail
+          command -v rustup >/dev/null || curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs |
+            sh -s -- -y --profile minimal --default-toolchain "$RUST_TOOLCHAIN"
+          . "$HOME/.cargo/env"
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+          rustc --version
+
+      - name: cargo-nextest
+        run: |
+          set -euo pipefail
+          curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C "${CARGO_HOME:-$HOME/.cargo}/bin"
+          "${CARGO_HOME:-$HOME/.cargo}/bin/cargo-nextest" nextest --version
+
+      - name: a cargo cache between runs
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-ci-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-ci-${{ runner.os }}-
+
+      - name: SurrealDB
+        run: |
+          set -euo pipefail
+          docker run -d --name surrealdb -p 127.0.0.1:8000:8000 \
+            surrealdb/surrealdb:v4.0.1 start \
+            --user root --pass root --bind 0.0.0.0:8000 memory
+          for attempt in $(seq 1 30); do
+            if curl -fsS -u root:root -H 'Surreal-NS: tsukuyomi' -H 'Surreal-DB: kaguya' \
+              -d 'INFO FOR ROOT;' http://127.0.0.1:8000/sql >/dev/null; then
+              exit 0
+            fi
+            echo "waiting for SurrealDB ($attempt)"
+            sleep 1
+          done
+          docker logs surrealdb
+          exit 1
+
+      - name: nextest
+        run: |
+          set -euo pipefail
+          . "$HOME/.cargo/env"
+          cargo nextest run --workspace --locked
+
+      # nextest does not run doctests; without this step they would silently
+      # stop running when the suite moved off plain `cargo test`.
+      - name: doctests
+        run: |
+          set -euo pipefail
+          . "$HOME/.cargo/env"
+          cargo test --workspace --doc --locked
