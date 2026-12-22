@@ -303,6 +303,7 @@ impl Wire {
             extensions: message.extensions.clone().unwrap_or_default(),
             offered: Vec::new(),
             tool_answers: Vec::new(),
+            withheld: Vec::new(),
         };
         if canonical.text().trim().is_empty() {
             return Err(A2AError::invalid_params("the message says nothing"));

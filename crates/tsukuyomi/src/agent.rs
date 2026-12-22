@@ -132,6 +132,40 @@ impl ToolHost for MainTurnTimeout {
     }
 }
 
+/// The host a turn runs through when its surface withholds some of the
+/// agent's tools ([`Message::withheld`]): the withheld names are neither
+/// advertised nor executed, so a call the model makes anyway — a resumed
+/// run whose prompt named the tool, a hallucinated call — is refused
+/// rather than run. Withholding the catalogue alone would leave the
+/// execution path open.
+struct WithheldTools {
+    inner: Arc<dyn ToolHost>,
+    names: Vec<String>,
+}
+
+#[async_trait::async_trait]
+impl ToolHost for WithheldTools {
+    async fn definitions(&self) -> Result<Vec<ToolDef>, CoreError> {
+        let mut tools = self.inner.definitions().await?;
+        tools.retain(|tool| !self.names.contains(&tool.name));
+        Ok(tools)
+    }
+
+    async fn execute(
+        &self,
+        name: &str,
+        arguments: &serde_json::Value,
+    ) -> Result<serde_json::Value, CoreError> {
+        if self.names.iter().any(|withheld| withheld == name) {
+            return Err(CoreError::Tool(format!(
+                "`{name}` is disabled in this conversation, so it was not run. \
+                 Do the work here instead."
+            )));
+        }
+        self.inner.execute(name, arguments).await
+    }
+}
+
 /// A bot: the three parts a run needs.
 pub struct Agent {
     model: Arc<dyn Model>,
@@ -847,6 +881,16 @@ impl Agent {
             .cloned()
             .chain(arrivals.iter().cloned())
             .collect();
+        // What this batch's surfaces withhold from the turn, whichever
+        // arrival carried it: withheld tools are neither offered to the
+        // model nor run for it (see `WithheldTools` below), and withholding
+        // `task` turns the prompt's delegation paragraph off — it would
+        // send the model to a tool that is not there.
+        let withheld: Vec<String> = batch
+            .iter()
+            .flat_map(|arrival| arrival.withheld.iter().cloned())
+            .collect();
+        let delegate = !withheld.iter().any(|name| name == crate::tasks::TASK_TOOL);
 
         let mut spec = self.spec.clone();
         if let Some(prompt) = &self.prompt {
@@ -860,8 +904,9 @@ impl Agent {
             };
             // A run already in flight keeps the prompt it was checkpointed with; this is the
             // one a new run starts from.
-            spec.preamble =
-                Some(prompt.conversation_with_rules(context.as_str(), block.as_deref())?);
+            spec.preamble = Some(
+                prompt.conversation_with_rules(context.as_str(), block.as_deref(), delegate)?,
+            );
         }
         // What the store says bears on this batch goes into the prompt as a document, which
         // rig places after the system preamble; a resumed run keeps the prompt it was
@@ -884,6 +929,9 @@ impl Agent {
         let mut catalogue = self.tools.clone();
         for arrival in &batch {
             catalogue.extend(arrival.offered.iter().cloned());
+        }
+        if !withheld.is_empty() {
+            catalogue.retain(|tool| !withheld.contains(&tool.name));
         }
         let external: Vec<String> = batch
             .iter()
@@ -930,6 +978,16 @@ impl Agent {
         } else {
             Arc::new(MainTurnTimeout {
                 inner: Arc::clone(&self.host),
+            })
+        };
+        // A withheld tool is refused at execution too, not only left out
+        // of the catalogue: `SpanTools` stays outermost either way.
+        let tools: Arc<dyn ToolHost> = if withheld.is_empty() {
+            tools
+        } else {
+            Arc::new(WithheldTools {
+                inner: tools,
+                names: withheld,
             })
         };
         let (model, host): (Arc<dyn Model>, Arc<dyn ToolHost>) = (
@@ -1717,5 +1775,56 @@ mod tests {
         assert!(!is_task_context("terminal:kaguya"));
         assert!(!is_task_context("openai:c1"));
         assert!(!is_task_context("task:not-a-ulid"));
+    }
+
+    /// A host that counts what it was asked to run: a withheld tool must
+    /// never reach it, or a withheld `task` would silently start children
+    /// from an API turn.
+    struct CountingHost(Arc<AtomicUsize>);
+
+    #[async_trait::async_trait]
+    impl ToolHost for CountingHost {
+        async fn definitions(&self) -> Result<Vec<ToolDef>, CoreError> {
+            Ok(vec![
+                ToolDef::new("task", "", serde_json::json!({})),
+                ToolDef::new("note", "", serde_json::json!({})),
+            ])
+        }
+
+        async fn execute(
+            &self,
+            _name: &str,
+            _arguments: &serde_json::Value,
+        ) -> Result<serde_json::Value, CoreError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(serde_json::json!({ "ok": true }))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_withheld_tool_is_neither_offered_nor_run() {
+        let ran = Arc::new(AtomicUsize::new(0));
+        let host = WithheldTools {
+            inner: Arc::new(CountingHost(Arc::clone(&ran))) as Arc<dyn ToolHost>,
+            names: vec!["task".to_string()],
+        };
+        let names: Vec<String> = host
+            .definitions()
+            .await
+            .expect("the host answers")
+            .into_iter()
+            .map(|tool| tool.name)
+            .collect();
+        assert_eq!(names, ["note"]);
+        assert!(
+            host.execute("task", &serde_json::json!({})).await.is_err(),
+            "a withheld call is refused"
+        );
+        assert_eq!(ran.load(Ordering::SeqCst), 0, "the withheld call never ran");
+        assert!(
+            host.execute("note", &serde_json::json!({})).await.is_ok(),
+            "every other tool still runs"
+        );
+        assert_eq!(ran.load(Ordering::SeqCst), 1);
     }
 }

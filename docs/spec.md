@@ -533,7 +533,11 @@ the target for what is not here: `POST /v1/sessions/<id>/prompt`,
 own tools run on both wires: they are offered to the model under a `client__` prefix the
 client never sees, the turn checkpoints at a call the client must run, and the client's
 next request answers it by call id (`function_call_output` on Responses, a `tool`
-message on Chat Completions), resuming that run. “Compatible” must not silently mean every OpenAI
+message on Chat Completions), resuming that run. The agent's own calls are not shown on
+either wire, and `task` is not offered there at all: a spawned task would work in the
+background while its caller waits on the response, and its end could never reach them.
+Those turns' prompts say so, and send the model to the calling harness's subagent tool
+instead, when one is offered. “Compatible” must not silently mean every OpenAI
 endpoint exists.
 
 **Streaming is passthrough.** The fragments become one canonical `TurnEvent` sequence (`streaming.rs`); A2A `message/stream` renders it natively and the OpenAI `/v1` SSE dialects render the same events — neither reinterprets fragments. Reasoning deltas, text deltas and tool-call **argument

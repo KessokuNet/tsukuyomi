@@ -50,6 +50,12 @@ use crate::channels::{ContextId, Inbox, Message, Part, Reply};
 /// needed before speaking again, and an explicit `seconds` (up to
 /// [`WAIT_CEILING`]) is how a caller asks to wait longer. A wait that
 /// times out says so, and says to end the turn instead.
+/// The name of the tool this module serves, as the model calls it. Surfaces
+/// that cannot reach a spawned task's end withhold it by this name (the
+/// OpenAI wires: a task started there would run in the background of a
+/// conversation its caller is not watching).
+pub const TASK_TOOL: &str = "task";
+
 const WAIT_DEFAULT: Duration = Duration::from_secs(30);
 const WAIT_CEILING: Duration = Duration::from_secs(3600);
 
@@ -164,7 +170,7 @@ impl TaskTools {
     }
 
     /// The names this host answers itself.
-    const NAMES: [&str; 1] = ["task"];
+    const NAMES: [&str; 1] = [TASK_TOOL];
 
     /// The `task` tool, as the model sees it.
     fn definition(&self) -> ToolDef {

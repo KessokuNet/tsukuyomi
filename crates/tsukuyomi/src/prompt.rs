@@ -118,7 +118,7 @@ impl Prompt {
             shipped_root: None,
             last: Mutex::new(None),
         };
-        prompt.build(Some("discord"), Some("discord:#0"), true, None)?;
+        prompt.build(Some("discord"), Some("discord:#0"), true, None, true)?;
         Ok(prompt)
     }
 
@@ -161,13 +161,13 @@ impl Prompt {
     /// The system prompt for a conversation on `platform` (the namespace of its context id:
     /// `discord`, `a2a`, …), as it stands now: the persona and the skills as they are on disk.
     pub fn system(&self, platform: Option<&str>) -> Result<String, PromptError> {
-        self.build(platform, None, false, None)
+        self.build(platform, None, false, None, true)
     }
 
     /// The system prompt for the conversation `here` (its context id, `discord:#123`, which
     /// is also its address), so the bot knows where its answer goes.
     pub fn conversation(&self, here: &str) -> Result<String, PromptError> {
-        self.conversation_with_rules(here, None)
+        self.conversation_with_rules(here, None, true)
     }
 
     /// The same, with `rules` — the standing-rules block composed for this turn
@@ -179,9 +179,10 @@ impl Prompt {
         &self,
         here: &str,
         rules: Option<&str>,
+        delegate: bool,
     ) -> Result<String, PromptError> {
         let platform = here.split_once(':').map(|(namespace, _)| namespace);
-        self.build(platform, Some(here), false, rules)
+        self.build(platform, Some(here), false, rules, delegate)
     }
 
     /// `loud` says each skill that was left out, and why: at start that is worth a warning,
@@ -192,11 +193,13 @@ impl Prompt {
         here: Option<&str>,
         loud: bool,
         rules: Option<&str>,
+        delegate: bool,
     ) -> Result<String, PromptError> {
         let mut context = Context::new();
         context.insert("name", &self.name);
         context.insert("platform", &platform);
         context.insert("here", &here);
+        context.insert("delegate", &delegate);
         context.insert("memory", &self.memory);
         context.insert(
             "folder",
@@ -487,6 +490,30 @@ mod tests {
     }
 
     #[test]
+    fn delegation_is_off_when_the_turn_withholds_tasks() {
+        let prompt = Prompt::new(None, None, Vec::new()).unwrap();
+        let enabled = prompt
+            .conversation_with_rules("discord:#1", None, true)
+            .unwrap();
+        assert!(enabled.contains("Delegate by default"), "{enabled}");
+
+        // An API turn withholds `task`: the prompt must not send the model
+        // to it, and must send it to the harness's own subagent tool.
+        let disabled = prompt
+            .conversation_with_rules("openai:c1", None, false)
+            .unwrap();
+        assert!(
+            disabled.contains("The `task` tool is disabled on this surface"),
+            "{disabled}"
+        );
+        assert!(
+            disabled.contains("subagent tool of its own"),
+            "{disabled}"
+        );
+        assert!(!disabled.contains("Delegate by default"), "{disabled}");
+    }
+
+    #[test]
     fn without_a_folder_the_prompt_is_how_the_bot_works() {
         let system = Prompt::new(None, None, Vec::new())
             .unwrap()
@@ -702,7 +729,7 @@ mod tests {
         let block = "[rules] Standing rules:\n- Always say what you did.";
         let prompt = Prompt::new(None, None, Vec::new()).unwrap();
         let system = prompt
-            .conversation_with_rules("discord:#1", Some(block))
+            .conversation_with_rules("discord:#1", Some(block), true)
             .unwrap();
         assert!(system.contains(block), "{system}");
         assert!(
@@ -717,7 +744,7 @@ mod tests {
             .unwrap();
         let custom = Prompt::new(None, Some(folder.path().into()), Vec::new()).unwrap();
         let system = custom
-            .conversation_with_rules("discord:#1", Some(block))
+            .conversation_with_rules("discord:#1", Some(block), true)
             .unwrap();
         assert!(system.contains(block), "{system}");
         // And no rules composed is no block appended.

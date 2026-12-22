@@ -39,7 +39,11 @@
 //! Responses, a `tool_calls` entry on Chat Completions). The agent's own calls are not the
 //! client's to run, so neither wire shows them: a client that sees a `function_call` runs it,
 //! whatever namespace it is tagged with. They stay in the conversation, the trace and the A2A
-//! stream. The client's next request answers the call it was given
+//! stream. One of the agent's own tools is not offered here at all: `task`. A task spawned
+//! from an API turn would work in the background while its caller waits on the response,
+//! and its end could never reach them, so these turns withhold it and the prompt sends the
+//! model to the calling harness's own subagent tool instead, when one is offered. The
+//! client's next request answers the call it was given
 //! with a `function_call_output` (Responses) or a `tool` message (Chat Completions), which
 //! resumes the checkpointed run and is read by the model as any tool's result. A call is
 //! written only once its id is known: both clients key the answer by it, and an item announced
@@ -307,7 +311,12 @@ impl Openai {
 
     /// Hand `text` to the conversation `key` and watch its turn, bringing
     /// the sender's `offered` tools for the model to call and its
-    /// `tool_answers` for calls an earlier turn presented.
+    /// `tool_answers` for calls an earlier turn presented, and withholding
+    /// the `task` tool: a task spawned here would work in the background
+    /// while the caller waits on this response, and its end could never
+    /// reach them — children the API caller never asked for. The prompt
+    /// for such a turn says so, and sends the model to the calling
+    /// harness's own subagent tool instead, when it offers one.
     async fn watch(
         &self,
         key: &str,
@@ -318,6 +327,7 @@ impl Openai {
         let mut arrival = Message::say(text);
         arrival.offered = offered;
         arrival.tool_answers = tool_answers;
+        arrival.withheld = vec![crate::tasks::TASK_TOOL.to_string()];
         self.wire
             .watch(key, arrival)
             .await

@@ -367,6 +367,7 @@ impl Envelope {
         let mut message = message.clone();
         message.offered.clear();
         message.tool_answers.clear();
+        message.withheld.clear();
         Self {
             context: context.to_string(),
             message,

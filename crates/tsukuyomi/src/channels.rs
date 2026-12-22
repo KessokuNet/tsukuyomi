@@ -281,10 +281,11 @@ pub const ADDRESSED_METADATA_KEY: &str = "addressed";
 /// field at a time (`crate::wire`), and the hub, judge, recall and agent read
 /// it. Platform facts that A2A has no field for ride in `metadata` under
 /// [`PERSON_METADATA_KEY`] and [`ADDRESSED_METADATA_KEY`]; attachments are
-/// file parts. `offered` and `tool_answers` are not A2A fields: they are the
-/// client-tool round-trip's, carried beside the A2A core because a sender's
-/// own tools and their answers are this process's contract with its callers,
-/// not a wire message's content.
+/// file parts. `offered`, `tool_answers` and `withheld` are not A2A fields:
+/// they are the tool contract between a surface and the turn — a sender's
+/// own tools and their answers, and the agent's tools this turn must not
+/// offer — carried beside the A2A core because they are this process's
+/// contract with its callers, not a wire message's content.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Message {
     /// Who sent it.
@@ -329,6 +330,14 @@ pub struct Message {
     /// the sender is answering calls earlier turns of its own presented.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_answers: Vec<(String, String)>,
+    /// Names of the agent's own tools this turn must not offer, and must not
+    /// run if called anyway: the surface withholds them because their
+    /// results could not reach this conversation's caller (the OpenAI wires
+    /// withhold `task` — a spawned task would work in the background of a
+    /// conversation nobody is watching). Empty on every wire that withholds
+    /// nothing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub withheld: Vec<String>,
 }
 
 impl Message {
@@ -345,6 +354,7 @@ impl Message {
             extensions: Vec::new(),
             offered: Vec::new(),
             tool_answers: Vec::new(),
+            withheld: Vec::new(),
         }
     }
 
