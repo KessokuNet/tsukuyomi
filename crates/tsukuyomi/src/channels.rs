@@ -609,6 +609,19 @@ pub trait Turns: Send + Sync + 'static {
         steer: &Steer,
     ) -> impl Future<Output = Result<String, TurnError>> + Send;
 
+    /// Whether `arrival`, coming in while a turn runs in `context`, should
+    /// cancel that turn and lead the next one instead of joining it.
+    ///
+    /// The hub asks this for every arrival it offers to a running turn
+    /// ([`Steer`]). A preempting arrival flags that turn's steer, so the turn
+    /// stops at its next boundary and the arrival leads the next batch;
+    /// what the stopped turn had already taken is handed back to it, not
+    /// lost. The default never preempts: an arrival is read at the turn's
+    /// next boundary and joins it.
+    fn preempts(&self, _context: &ContextId, _arrival: &Message) -> bool {
+        false
+    }
+
     /// Compact `context`'s conversation now, between turns: summarize the span
     /// before the kept tail and record it, so the next turn reads summary +
     /// recent entries. The manual trigger beside the automatic one a turn
@@ -1344,6 +1357,11 @@ impl Steer {
     /// The arrivals waiting now, which join the running turn.
     pub fn take(&self) -> Vec<Message> {
         let mut steering = self.lock();
+        // A cancelled turn is on its way out: nothing it took would be saved,
+        // so what waited must stay waiting for the next turn.
+        if steering.cancelled.load(Ordering::SeqCst) {
+            return Vec::new();
+        }
         let (taken, watched): (Vec<Pending>, Vec<Pending>) = std::mem::take(&mut steering.waiting)
             .into_iter()
             .partition(|pending| pending.watcher.is_none());
@@ -1636,7 +1654,21 @@ async fn serve<T: Turns>(
                 tokio::select! {
                     turn = &mut running => break turn,
                     next = queue.recv(), if open => match next {
-                        Some(next) => steer.push(next),
+                        Some(next) => {
+                            // A person speaking to the bot supersedes the
+                            // answer in flight (see `Turns::preempts`): the
+                            // turn is flagged to stop at its boundary, and
+                            // this arrival leads the next one.
+                            if turns.preempts(&context, &next.message) {
+                                tracing::debug!(
+                                    context = %context,
+                                    message = %next.message.message_id.as_deref().unwrap_or_default(),
+                                    "an arrival preempted the running turn"
+                                );
+                                steer.cancel();
+                            }
+                            steer.push(next);
+                        }
                         None => open = false,
                     },
                 }
@@ -1652,7 +1684,19 @@ async fn serve<T: Turns>(
         // awaits its reply never waits on a stream nobody will close.
         drop(watchers);
         let (taken, left) = steer.into_parts();
-        carried = left;
+        // A turn stopped from outside (a preempting message, /stop, a dropped
+        // response) abandons its partial work, and nothing it took was saved:
+        // what it had taken leads the next batch, before what waited, and its
+        // waiters stay pending on it instead of failing with the turn.
+        let cancelled = turn.is_err() && steer.is_cancelled();
+        let (taken, next_batch) = if cancelled {
+            let mut back = taken;
+            back.extend(left);
+            (Vec::new(), back)
+        } else {
+            (taken, left)
+        };
+        carried = next_batch;
         // What arrived while the turn ran and joined it: its arrivals
         // (recorded now, as the turn took them) and the one steer span
         // naming the injection.
@@ -1689,12 +1733,20 @@ async fn serve<T: Turns>(
         let reply: Reply = match turn {
             Ok(text) => Ok(Arc::new(Answer::new(crate::id().to_string(), text))),
             Err(error) => {
-                tracing::error!(
-                    context = %context,
-                    arrivals = arrivals.len(),
-                    error = %error,
-                    "a turn failed; the context stays open"
-                );
+                if cancelled {
+                    tracing::debug!(
+                        context = %context,
+                        error = %error,
+                        "a turn was cancelled; the arrivals it took wait for the next"
+                    );
+                } else {
+                    tracing::error!(
+                        context = %context,
+                        arrivals = arrivals.len(),
+                        error = %error,
+                        "a turn failed; the context stays open"
+                    );
+                }
                 Err(Arc::from("the turn failed; the context is still open"))
             }
         };
@@ -1807,10 +1859,14 @@ mod tests {
         Done(String),
     }
 
-    /// A [`Turns`] that records, can hold a context's turns open, and can fail the first few.
+    /// A [`Turns`] that records, can hold a context's turns open, can take
+    /// what steered into them, can be preempted, and can fail the first few.
     struct Scripted {
         saw: mpsc::UnboundedSender<Saw>,
         gate: Option<(String, Arc<Semaphore>)>,
+        after: Option<(String, Arc<Semaphore>)>,
+        preempting: Option<String>,
+        takes: bool,
         failures: AtomicUsize,
     }
 
@@ -1819,6 +1875,9 @@ mod tests {
             Self {
                 saw,
                 gate: None,
+                after: None,
+                preempting: None,
+                takes: false,
                 failures: AtomicUsize::new(0),
             }
         }
@@ -1826,6 +1885,24 @@ mod tests {
         /// Turns in this context wait for a permit on `gate` before they finish.
         fn gated(mut self, context: &str, gate: Arc<Semaphore>) -> Self {
             self.gate = Some((context.to_string(), gate));
+            self
+        }
+
+        /// Arrivals in this context preempt the turn running there.
+        fn preempting(mut self, context: &str) -> Self {
+            self.preempting = Some(context.to_string());
+            self
+        }
+
+        /// Turns read their steer, as a turn between two model calls does.
+        fn taking(mut self) -> Self {
+            self.takes = true;
+            self
+        }
+
+        /// Turns in this context wait for a permit on `gate` again after taking.
+        fn held_after(mut self, context: &str, gate: Arc<Semaphore>) -> Self {
+            self.after = Some((context.to_string(), gate));
             self
         }
 
@@ -1837,14 +1914,41 @@ mod tests {
     }
 
     impl Turns for Scripted {
+        fn preempts(&self, context: &ContextId, _arrival: &Message) -> bool {
+            self.preempting.as_deref() == Some(context.as_str())
+        }
+
         async fn turn(
             &self,
             context: &ContextId,
             arrivals: &[Message],
             watchers: &Watchers,
-            _steer: &Steer,
+            steer: &Steer,
         ) -> Result<String, TurnError> {
-            let texts: Vec<String> = arrivals.iter().map(|it| it.text()).collect();
+            let mut texts: Vec<String> = arrivals.iter().map(|it| it.text()).collect();
+            let _ = self.saw.send(Saw::Turn {
+                context: context.to_string(),
+                texts: texts.clone(),
+            });
+            if let Some((gated, gate)) = &self.gate
+                && gated == context.as_str()
+            {
+                gate.acquire()
+                    .await
+                    .expect("the gate is never closed")
+                    .forget();
+            }
+            if self.takes {
+                texts.extend(steer.take().into_iter().map(|it| it.text()));
+            }
+            if let Some((held, gate)) = &self.after
+                && held == context.as_str()
+            {
+                gate.acquire()
+                    .await
+                    .expect("the gate is never closed")
+                    .forget();
+            }
             let answer = format!("{context} heard {}", texts.join(" + "));
             // Watched, the answer leaves in two fragments before the turn returns it.
             if watchers.any() {
@@ -1855,18 +1959,6 @@ mod tests {
                         delta: Delta::Text(piece.to_string()),
                     });
                 }
-            }
-            let _ = self.saw.send(Saw::Turn {
-                context: context.to_string(),
-                texts,
-            });
-            if let Some((gated, gate)) = &self.gate
-                && gated == context.as_str()
-            {
-                gate.acquire()
-                    .await
-                    .expect("the gate is never closed")
-                    .forget();
             }
             let failed = self
                 .failures
@@ -2060,6 +2152,111 @@ mod tests {
         );
         assert_eq!(next(&mut saw).await, Saw::Done("chat".into()));
 
+        hub.shutdown().await;
+    }
+
+    /// The motivating case: while a turn is answering, a person says
+    /// something new. The running turn is cancelled, so it reads nothing
+    /// from its steer, and the new message leads a turn of its own rather
+    /// than sharing the old answer.
+    #[tokio::test]
+    async fn a_person_message_preempts_the_running_turn_and_leads_the_next() {
+        let (notes, mut saw) = mpsc::unbounded_channel();
+        let gate = Arc::new(Semaphore::new(0));
+        let hub = Hub::new(
+            Scripted::new(notes)
+                .gated("chat", gate.clone())
+                .preempting("chat")
+                .taking(),
+        );
+        let first = hub.ask("chat", Message::say("first")).await.unwrap();
+        assert_eq!(
+            next(&mut saw).await,
+            Saw::Turn {
+                context: "chat".into(),
+                texts: vec!["first".into()]
+            }
+        );
+        let second = hub
+            .ask("chat", Message::say("correction").by("discord:@1"))
+            .await
+            .unwrap();
+        // Let the serve task offer the arrival to the running turn.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        gate.add_permits(2);
+        assert_eq!(next(&mut saw).await, Saw::Done("chat".into()));
+        assert_eq!(
+            next(&mut saw).await,
+            Saw::Turn {
+                context: "chat".into(),
+                texts: vec!["correction".into()]
+            }
+        );
+        assert_eq!(next(&mut saw).await, Saw::Done("chat".into()));
+        assert_eq!(first.await.unwrap().unwrap().text, "chat heard first");
+        assert_eq!(second.await.unwrap().unwrap().text, "chat heard correction");
+        hub.shutdown().await;
+    }
+
+    /// A turn that had already taken a steer when a later arrival cancelled
+    /// it hands that steer back: the abandoned run never saved it, so the
+    /// next turn carries both, in arrival order.
+    #[tokio::test]
+    async fn a_cancelled_turn_hands_back_what_it_took() {
+        let (notes, mut saw) = mpsc::unbounded_channel();
+        let gate = Arc::new(Semaphore::new(0));
+        let after = Arc::new(Semaphore::new(0));
+        let hub = Hub::new(
+            Scripted::new(notes)
+                .gated("chat", gate.clone())
+                .taking()
+                .held_after("chat", after.clone())
+                .failing(1),
+        );
+        let first = hub.ask("chat", Message::say("first")).await.unwrap();
+        assert_eq!(
+            next(&mut saw).await,
+            Saw::Turn {
+                context: "chat".into(),
+                texts: vec!["first".into()]
+            }
+        );
+        let second = hub.ask("chat", Message::say("second")).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        gate.add_permits(1);
+        // Let the turn take `second` and reach the second hold.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let third = hub.ask("chat", Message::say("third")).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // A stop flags the turn exactly as a preempting arrival does.
+        assert!(
+            hub.flag_cancel(&ContextId::from("chat")),
+            "the running turn is flagged"
+        );
+        after.add_permits(1);
+        assert_eq!(next(&mut saw).await, Saw::Failed("chat".into()));
+        assert_eq!(
+            next(&mut saw).await,
+            Saw::Turn {
+                context: "chat".into(),
+                texts: vec!["second".into(), "third".into()]
+            }
+        );
+        gate.add_permits(1);
+        after.add_permits(1);
+        assert_eq!(next(&mut saw).await, Saw::Done("chat".into()));
+        assert!(
+            first.await.unwrap().is_err(),
+            "the stopped turn answers an error"
+        );
+        assert_eq!(
+            second.await.unwrap().unwrap().text,
+            "chat heard second + third"
+        );
+        assert_eq!(
+            third.await.unwrap().unwrap().text,
+            "chat heard second + third"
+        );
         hub.shutdown().await;
     }
 

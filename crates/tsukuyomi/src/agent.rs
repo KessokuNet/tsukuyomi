@@ -641,6 +641,15 @@ impl Turns for Agent {
         }
     }
 
+    /// A person talking to the bot in a chat supersedes the answer in
+    /// flight: the newest message wins and the turn stops at its next
+    /// boundary. A task is never preempted - its context is a task's, and a
+    /// steer there joins the work instead of stopping it - and a wake the
+    /// machine produced has no person speaking.
+    fn preempts(&self, context: &ContextId, arrival: &Message) -> bool {
+        !is_task_context(context.as_str()) && arrival.addressed() && arrival.person().is_some()
+    }
+
     /// Where the stored arrivals end, per conversation under `prefix`.
     /// Read from the store this agent was handed; a store that cannot be
     /// read is logged by name and answers none — a reconnecting platform
@@ -1776,6 +1785,25 @@ mod tests {
         assert!(!is_task_context("terminal:kaguya"));
         assert!(!is_task_context("openai:c1"));
         assert!(!is_task_context("task:not-a-ulid"));
+    }
+
+    /// The rule, not the mechanism: a person in a chat preempts, a task
+    /// steer does not, overheard chatter does not, and a machine wake
+    /// (no person) does not.
+    #[tokio::test]
+    async fn a_person_in_chat_preempts_a_turn_but_a_task_steer_does_not() {
+        let scratch = tempfile::tempdir().expect("a scratch directory");
+        let agent = probed_agent(Arc::new(WakeProbe::default()), None, &scratch).await;
+        let chat = ContextId::from("discord:#1");
+        let task = ContextId::from("task:01ARZ3NDEKTSV4RRFFQ69G5FAV");
+        let person = Message::say("hi").by("discord:@2");
+        assert!(agent.preempts(&chat, &person));
+        assert!(
+            !agent.preempts(&task, &person),
+            "a task steer joins, never stops"
+        );
+        assert!(!agent.preempts(&chat, &person.clone().overheard()));
+        assert!(!agent.preempts(&chat, &Message::say("a timer woke")));
     }
 
     /// A host that counts what it was asked to run: a withheld tool must
