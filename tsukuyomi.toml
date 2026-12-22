@@ -197,8 +197,10 @@ url = "nats://127.0.0.1:4222"
 # over the network as a WebSocket (`url`): plain `ws://` only on loopback, and `wss://`
 # anywhere with mutual TLS. One host is the top-level `socket` or `url`; several are
 # `[[tools.hosts]]` tables, and the spellings are never mixed. With several hosts every tool
-# is advertised as `<host>.<tool>` (`kikuri.bash`, `yachiyo.bash`), so two machines' `bash`
-# are tellable apart; a single host keeps its bare names. The host name is the entry's
+# is advertised as `<host>__<tool>` (`kikuri__bash`, `yachiyo__bash`), so two machines'
+# `bash` are tellable apart; a single host keeps its bare names. The separator is `__`, not
+# `.`, because an MCP tool already spends the one dot a provider may accept
+# (`kikuri__surrealdb.query`). The host name is the entry's
 # `name`, or the host's own greeting name. `TSUKUYOMI_TOOLS` wins over both spellings: one
 # socket, or several separated by `:` (comma-separated URLs when the value carries a
 # scheme). Named here or there, every host must answer; named nowhere, the bot tries the
