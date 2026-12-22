@@ -732,8 +732,9 @@ commands and polled watches, so it is usable independently of the rewrite.
 The server can execute calls concurrently; `SocketToolHost` serialises access to its
 connection and the current driver executes batches sequentially. A bot may reach several
 servers, each on its own socket and token: `MultiToolHost` merges their catalogs, prefixes
-every tool with its host's name when there is more than one, and routes each call back to
-the host that served it. Do not infer parallel agent tool batches from the server's
+every tool with its host's name when there is more than one (`<host>__<tool>`; `__` because
+an MCP tool already carries one dot, and a provider may accept at most one), and routes each
+call back to the host that served it. Do not infer parallel agent tool batches from the server's
 concurrency. The current toolhost client discards
 `event` frames and returns only the completed result, so the server's shell-output stream
 does not yet reach the driver. Forwarding progress into a native surface needs another

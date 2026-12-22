@@ -6,9 +6,14 @@
 //!
 //! Each host keeps its own connection and its own token beside its socket; nothing here
 //! reconnects or authenticates. When more than one host is merged every tool is advertised
-//! as `<host>.<tool>`: two hosts each serving `bash` would otherwise be one name for two
+//! as `<host>__<tool>`: two hosts each serving `bash` would otherwise be one name for two
 //! different machines. A lone host keeps its bare names, so a deployment with one server
 //! reads exactly as it did before.
+//!
+//! The separator is `__`, not `.`, because an MCP tool already spends the one dot a name may
+//! carry (`surrealdb.query`): `kikuri.surrealdb.query` is two segments too many for a
+//! provider that accepts at most one dot, while `kikuri__surrealdb.query` stays within it.
+//! A host name is reduced to the same alphabet for the same reason (`namespace`).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -20,7 +25,8 @@ use tsukuyomi_core::{Error as CoreError, Result as CoreResult, ToolDef, ToolHost
 /// One host in the merge, and the prefix its tools are advertised under.
 pub struct NamedHost {
     /// The prefix, when several hosts are merged: every tool it serves is advertised as
-    /// `<name>.<tool>`. `None` for a lone host, whose names stay as the host gave them.
+    /// `<name>__<tool>`, with `name` reduced to a tool-name segment. `None` for a lone host,
+    /// whose names stay as the host gave them.
     pub name: Option<String>,
     /// The host itself.
     pub host: Arc<dyn ToolHost>,
@@ -31,6 +37,21 @@ impl NamedHost {
     pub fn new(name: Option<String>, host: Arc<dyn ToolHost>) -> Self {
         Self { name, host }
     }
+}
+
+/// A host name as one segment of a tool name: ASCII letters, digits, `_` and `-`; anything
+/// else (a dot in a machine's FQDN, say) becomes `_`. The separator between the host and the
+/// tool is `__`, so a name with a dot of its own would silently add a segment.
+fn namespace(name: &str) -> String {
+    name.chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || character == '_' || character == '-' {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect()
 }
 
 /// Where one advertised name goes: which host, and the name that host knows it by.
@@ -75,7 +96,7 @@ impl MultiToolHost {
         for (index, named) in self.hosts.iter().enumerate() {
             for tool in named.host.definitions().await? {
                 let advertised = match &named.name {
-                    Some(prefix) => format!("{prefix}.{}", tool.name),
+                    Some(prefix) => format!("{}__{}", namespace(prefix), tool.name),
                     None => tool.name.clone(),
                 };
                 if let Some(previous) = catalog.routes.insert(
@@ -203,10 +224,11 @@ mod tests {
             .into_iter()
             .map(|tool| tool.name)
             .collect();
-        assert_eq!(names, ["kikuri.bash", "yachiyo.bash", "yachiyo.read"]);
+        assert_eq!(names, ["kikuri__bash", "yachiyo__bash", "yachiyo__read"]);
+        assert!(names.iter().all(|name| name.matches('.').count() <= 1));
 
         merged
-            .execute("yachiyo.read", &serde_json::json!({ "path": "/x" }))
+            .execute("yachiyo__read", &serde_json::json!({ "path": "/x" }))
             .await
             .expect("a call");
         assert!(first_calls.lock().await.is_empty());
@@ -214,6 +236,26 @@ mod tests {
             *second_calls.lock().await,
             [("read".to_string(), serde_json::json!({ "path": "/x" }))]
         );
+    }
+
+    #[tokio::test]
+    async fn a_host_prefix_never_adds_a_second_dot_to_an_mcp_tool_name() {
+        // A provider accepts at most one dot in a tool name, and `surrealdb.query`
+        // already spends it: the host prefix must not bring its own.
+        let (host, _) = Fake::new(&["surrealdb.query"]);
+        let merged = MultiToolHost::new(vec![NamedHost::new(
+            Some("kikuri.tailnet".to_string()),
+            host,
+        )]);
+        let names: Vec<String> = merged
+            .definitions()
+            .await
+            .expect("the catalog")
+            .into_iter()
+            .map(|tool| tool.name)
+            .collect();
+        assert_eq!(names, ["kikuri_tailnet__surrealdb.query"]);
+        assert_eq!(names[0].matches('.').count(), 1);
     }
 
     #[tokio::test]
