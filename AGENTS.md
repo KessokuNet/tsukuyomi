@@ -57,9 +57,8 @@
      (`env -u TMPDIR setsid pueued -d`). One started from a short-lived command
      inherits a `$TMPDIR` that is deleted under it, and that is how sccache
      came to fail with "Failed to create temp dir".
-6. `cargo test --workspace` before you commit. `tests/roundtrip.rs` prints
-   `roundtrip: SKIPPED` without `SURREALDB_AUTH`; a skip is not a pass, so say
-   which one it was.
+6. A skip is not a pass: when a suite you run prints `SKIPPED`
+   (`tests/roundtrip.rs` without `SURREALDB_AUTH`), say which one it was.
 7. Never commit tokens, keys or a database credential. The configuration names
    where a secret is (`env` or `file`), never what it is.
 8. No obvious tests. Test only critical behavior — a rule whose breakage would
