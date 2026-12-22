@@ -500,7 +500,11 @@ async fn a_turn_is_given_what_bears_on_its_batch() {
         "a first turn is a miss"
     );
     let mut section = None;
-    for _ in 0..1_000 {
+    // Bounded by time, not by a yield count: the fill is a spawned task doing a
+    // store round trip, and how many scheduler turns that takes is not a number
+    // a test can know (the first live CI run exhausted a fixed 1,000-yield loop).
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while tokio::time::Instant::now() < deadline {
         if let Some(section_) = recall.section(&context, &batch) {
             section = Some(section_);
             break;
