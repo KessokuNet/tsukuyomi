@@ -12,7 +12,10 @@
 //! * one turn per conversation (409 and `Retry-After`), and the endpoint's token.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use tokio::sync::Notify;
 
 use async_trait::async_trait;
 use rig_agent::run::RunSpec;
@@ -77,6 +80,41 @@ impl Model for Probes {
             return Ok(ModelReply::text(ANSWER));
         }
         ModelReply::tool_call("call_probe", "client__lookup", json!({ "q": "x" }))
+    }
+}
+
+/// A model whose first call holds its reply until the test lets it go:
+/// dropping the streamed response while it is held is what a harness's
+/// stop button does, and every boundary after the reply is the drop's
+/// to beat. Later calls answer at once.
+struct Gated {
+    calls: Arc<AtomicUsize>,
+    release: Arc<Notify>,
+}
+
+#[async_trait]
+impl Model for Gated {
+    async fn complete(&self, request: CompletionRequest) -> tsukuyomi_core::Result<ModelReply> {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if has_tool_result(&request) || call > 1 {
+            return Ok(ModelReply::text(ANSWER));
+        }
+        ModelReply::tool_call("call-1", "note", json!({ "text": "held" }))
+    }
+
+    async fn stream(
+        &self,
+        request: CompletionRequest,
+        deltas: Sink<'_>,
+    ) -> tsukuyomi_core::Result<ModelReply> {
+        let reply = self.complete(request).await?;
+        if self.calls.load(Ordering::SeqCst) == 1 {
+            self.release.notified().await;
+        }
+        for delta in Delta::whole(&reply.content) {
+            deltas(delta);
+        }
+        Ok(reply)
     }
 }
 
@@ -598,6 +636,82 @@ async fn with_a_token_v1_refuses_a_caller_without_it() {
         "/v1/chat/completions",
         Some("t0ken"),
         &[],
+        chat_body(false),
+    )
+    .await
+    .json()
+    .await
+    .expect("a chat.completion");
+    assert_eq!(answered["choices"][0]["message"]["content"], ANSWER);
+}
+
+/// Regression (harness stop buttons, which only drop the response): the
+/// dropped streamed turn stops at its next boundary — the held model
+/// call returns into the cancel check before its tool batch, so no
+/// second model call happens and the gated `note` never runs.
+#[tokio::test]
+async fn dropping_a_streamed_response_cancels_its_turn() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let release = Arc::new(Notify::new());
+    // A short keepalive: a tick is what lets the server notice the
+    // dropped connection while the model call is still held.
+    let served = serve_with(
+        Arc::new(Gated {
+            calls: Arc::clone(&calls),
+            release: Arc::clone(&release),
+        }),
+        None,
+        Duration::from_millis(20),
+    )
+    .await;
+    let headers = [("x-tsukuyomi-conversation", "dropped")];
+    let mut response = post(
+        &served,
+        "/v1/chat/completions",
+        None,
+        &headers,
+        chat_body(true),
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let first = response
+        .chunk()
+        .await
+        .expect("a chunk")
+        .expect("the role chunk");
+    assert!(!first.is_empty(), "the stream opened");
+    drop(response);
+    // Several keepalive ticks for the server to notice the drop and
+    // flag the turn, all before the held call is let go.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    release.notify_one();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let stored = served
+            .store
+            .load("openai:dropped")
+            .await
+            .expect("the store");
+        if stored.run.is_none() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the dropped turn never settled");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "no model call after the drop");
+    assert_eq!(
+        NoteToolHost::executions(&served._scratch.path().join("tools.log")).unwrap_or(0),
+        0,
+        "the held note never ran"
+    );
+
+    // And the conversation answers the next request as a fresh turn.
+    let answered: Value = post(
+        &served,
+        "/v1/chat/completions",
+        None,
+        &headers,
         chat_body(false),
     )
     .await

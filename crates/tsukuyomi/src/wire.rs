@@ -86,6 +86,7 @@ pub const ADDRESSED: &str = ADDRESSED_METADATA_KEY;
 const LONGEST_CONTEXT: usize = 512;
 
 /// One transport's A2A session: its namespace, and the hub every wire shares.
+#[derive(Clone)]
 pub struct Wire {
     hub: Arc<dyn Inbox>,
     namespace: Arc<str>,
@@ -251,6 +252,18 @@ impl Wire {
     pub async fn cancel(&self, wire_context: &str) -> Result<bool, A2AError> {
         let context = self.context(wire_context)?;
         Ok(self.hub.cancel(context).await)
+    }
+
+    /// Flag the turn running in the conversation `wire_context` names on
+    /// this wire to stop at its next boundary, synchronously, and answer
+    /// whether a live turn was flagged. For a caller that learns the turn
+    /// is unwanted from a drop (see [`Wire::cancel`] for the full cancel,
+    /// which also clears a checkpointed run left waiting).
+    pub fn flag_cancel(&self, wire_context: &str) -> bool {
+        match self.context(wire_context) {
+            Ok(context) => self.hub.flag_cancel(&context),
+            Err(_) => false,
+        }
     }
 
     /// The newest stored arrival id of each conversation on this wire, as

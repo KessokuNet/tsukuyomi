@@ -765,6 +765,12 @@ pub trait Inbox: Send + Sync + 'static {
         false
     }
 
+    /// [`Hub::flag_cancel`]. The default flags nothing.
+    fn flag_cancel(&self, context: &ContextId) -> bool {
+        let _ = context;
+        false
+    }
+
     /// [`Hub::newest_arrivals`]. The default knows none, for doors with no
     /// store behind them to resume from.
     async fn newest_arrivals(&self, _prefix: &str) -> Vec<(String, String)> {
@@ -827,6 +833,10 @@ impl<T: Turns> Inbox for Hub<T> {
 
     async fn cancel(&self, context: ContextId) -> bool {
         Hub::cancel(self, &context).await
+    }
+
+    fn flag_cancel(&self, context: &ContextId) -> bool {
+        Hub::flag_cancel(self, context)
     }
 
     async fn newest_arrivals(&self, prefix: &str) -> Vec<(String, String)> {
@@ -965,6 +975,23 @@ impl<T: Turns> Hub<T> {
     /// settled by the turns themselves, and the caller settles its own
     /// record of the cancelled turn.
     pub async fn cancel(&self, context: &ContextId) -> bool {
+        if self.flag_cancel(context) {
+            tracing::event!(name: "cancel", target: crate::tracing::TRACE_TARGET, tracing::Level::DEBUG, trace.episode_name = "intake", trace.conversation = context.as_str(), cancel.flagged_running = true, cancel.cleared_waiting = false);
+            return true;
+        }
+        let cleared = self.turns.cancel(context).await;
+        tracing::event!(name: "cancel", target: crate::tracing::TRACE_TARGET, tracing::Level::DEBUG, trace.episode_name = "intake", trace.conversation = context.as_str(), cancel.flagged_running = false, cancel.cleared_waiting = cleared);
+        cleared
+    }
+
+    /// Flag `context`'s running turn to stop at its next boundary, without
+    /// awaiting anything: the synchronous half of [`Hub::cancel`], for a
+    /// caller that learns the turn is unwanted from a drop — a client's
+    /// dropped response — and must flag it before anything else can claim
+    /// the conversation and be flagged in its place. Answers whether a
+    /// live turn was flagged; clearing a checkpointed run left waiting
+    /// stays [`Hub::cancel`]'s async half.
+    pub fn flag_cancel(&self, context: &ContextId) -> bool {
         let steer = {
             let contexts = self.contexts();
             contexts.get(context).and_then(|running| {
@@ -975,14 +1002,13 @@ impl<T: Turns> Hub<T> {
                     .clone()
             })
         };
-        if let Some(steer) = steer {
-            steer.cancel();
-            tracing::event!(name: "cancel", target: crate::tracing::TRACE_TARGET, tracing::Level::DEBUG, trace.episode_name = "intake", trace.conversation = context.as_str(), cancel.flagged_running = true, cancel.cleared_waiting = false);
-            return true;
+        match steer {
+            Some(steer) => {
+                steer.cancel();
+                true
+            }
+            None => false,
         }
-        let cleared = self.turns.cancel(context).await;
-        tracing::event!(name: "cancel", target: crate::tracing::TRACE_TARGET, tracing::Level::DEBUG, trace.episode_name = "intake", trace.conversation = context.as_str(), cancel.flagged_running = false, cancel.cleared_waiting = cleared);
-        cleared
     }
 
     /// The newest stored arrival id of each conversation whose key starts

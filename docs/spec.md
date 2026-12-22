@@ -584,7 +584,10 @@ There is **one turn per conversation**. A concurrent `/v1` turn is refused with 
 run. The busy check belongs to admission and must be backed by the same ownership rule as
 the database's in-flight-run constraint, not just a lock local to one HTTP handler — which
 is what it is today: the listener's own set of conversations it is answering. A client that
-disconnects mid-stream leaves its turn running to the end.
+disconnects — the response dropped, which is how a harness stops a turn — cancels its
+turn at the next boundary, flagged synchronously in the drop before the claim is
+released; a run suspended on the client's tools has settled its response by then and
+is left waiting for its answer.
 
 The earlier draft also retains client-owned tools as a session requirement: stream the
 model's call to the client, wait for the client's result, and resume that same turn through

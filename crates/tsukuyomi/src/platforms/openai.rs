@@ -60,8 +60,10 @@
 //! One turn per conversation: a second request for a conversation this listener is already
 //! answering is refused with 409 and `Retry-After`, not folded into the running turn. That
 //! check is this listener's; another surface writing into the same context is queued by the
-//! hub as usual. A client that goes away mid-stream leaves its turn running to its end: the
-//! answer is the conversation's, whoever is still reading.
+//! hub as usual. A client that goes away mid-turn — the response is dropped, which is how
+//! a harness stops a turn — cancels it at its next boundary: nobody is reading, and tools
+//! the caller stopped must not keep running. A run suspended on the client's tools has
+//! already settled its response by then, and is left waiting for its answer.
 
 use std::collections::{HashSet, VecDeque};
 use std::convert::Infallible;
@@ -674,6 +676,7 @@ async fn settled(
 /// A durable response to settle when its turn settles: where it is kept
 /// and under which id. Threaded through `answer` so both the streamed and
 /// whole paths settle the row the same way, once.
+#[derive(Clone)]
 struct Settle {
     memories: Memories,
     id: String,
@@ -687,8 +690,68 @@ impl Settle {
     }
 }
 
+/// Owed when the client drops this response before its turn settles.
+///
+/// Dropping the response is how a harness says stop: it aborts its own
+/// stream and tells us nothing else. So the drop flags the turn to stop
+/// at its next boundary — synchronously, before the conversation's claim
+/// is released, so a retry claiming the conversation cannot be the turn
+/// the flag lands on — and settles a durable response row the dropped
+/// writer will never settle, as `cancelled`.
+///
+/// A turn that settled disarms the guard first, so a response that simply
+/// ended owes nothing; in particular a run suspended on the client's
+/// tools has settled its response and is left waiting for its answer.
+struct DropGuard {
+    wire: Wire,
+    key: String,
+    settled: Arc<AtomicBool>,
+    settle: Option<Settle>,
+}
+
+impl DropGuard {
+    fn new(wire: Wire, key: &str, settle: Option<Settle>) -> Self {
+        Self {
+            wire,
+            key: key.to_string(),
+            settled: Arc::new(AtomicBool::new(false)),
+            settle,
+        }
+    }
+
+    /// The turn settled, and its row with it where one is kept: a later
+    /// drop is just the response ending.
+    fn disarm(&self) {
+        self.settled.store(true, Ordering::SeqCst);
+    }
+}
+
+impl Drop for DropGuard {
+    fn drop(&mut self) {
+        if self.settled.load(Ordering::SeqCst) {
+            return;
+        }
+        self.wire.flag_cancel(&self.key);
+        if let Some(settle) = &self.settle
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let settle = settle.clone();
+            handle.spawn(async move {
+                settle.finish("cancelled", &json!([])).await;
+            });
+        }
+    }
+}
+
 /// Answer a request that did not stream: the turn, written in full, then the body.
-async fn whole<W: Writer>(mut writer: W, watch: Watch, busy: Busy, settle: Option<Settle>) -> Response {
+/// Dropped by the client before that, it cancels the turn (see [`DropGuard`]).
+async fn whole<W: Writer>(
+    mut writer: W,
+    watch: Watch,
+    busy: Busy,
+    settle: Option<Settle>,
+    guard: DropGuard,
+) -> Response {
     let Watch {
         mut fragments,
         reply,
@@ -708,6 +771,7 @@ async fn whole<W: Writer>(mut writer: W, watch: Watch, busy: Busy, settle: Optio
         let output = body.get("output").cloned().unwrap_or(Value::Array(vec![]));
         settle.finish(status, &output).await;
     }
+    guard.disarm();
     drop(busy);
     match writer.body() {
         Ok(body) => axum::Json(body).into_response(),
@@ -716,13 +780,15 @@ async fn whole<W: Writer>(mut writer: W, watch: Watch, busy: Busy, settle: Optio
 }
 
 /// Answer a request that streams: every frame as it is written, a comment while the turn is
-/// quiet, and the conversation released when the stream ends or is dropped.
+/// quiet, and the conversation released when the stream ends — or cancelled, when the
+/// stream is dropped instead (see [`DropGuard`]).
 fn streamed<W: Writer>(
     writer: W,
     watch: Watch,
     busy: Busy,
     keepalive: Duration,
     settle: Option<Settle>,
+    guard: DropGuard,
 ) -> Response {
     enum Phase {
         Open,
@@ -734,6 +800,9 @@ fn streamed<W: Writer>(
         writer: W,
         watch: Option<Watch>,
         phase: Phase,
+        // Declared before `_busy`, so it drops — and flags the turn —
+        // before the conversation's claim is released.
+        _guard: DropGuard,
         _busy: Busy,
         settle: Option<Settle>,
         framer: Framer,
@@ -742,6 +811,7 @@ fn streamed<W: Writer>(
         writer,
         watch: Some(watch),
         phase: Phase::Open,
+        _guard: guard,
         _busy: busy,
         settle,
         framer: Framer::new(),
@@ -785,6 +855,7 @@ fn streamed<W: Writer>(
                         let output = body.get("output").cloned().unwrap_or(Value::Array(vec![]));
                         settle.finish(status, &output).await;
                     }
+                    state._guard.disarm();
                     return Some((frames, state));
                 }
                 Phase::Done => return None,
@@ -823,10 +894,11 @@ async fn answer_settled<W: Writer>(
 ) -> Result<Response, Refusal> {
     let busy = state.claim(key)?;
     let watch = state.watch(key, text, offered, tool_answers).await?;
+    let guard = DropGuard::new(state.wire.clone(), key, settle.clone());
     Ok(if stream {
-        streamed(writer, watch, busy, state.keepalive, settle)
+        streamed(writer, watch, busy, state.keepalive, settle, guard)
     } else {
-        whole(writer, watch, busy, settle).await
+        whole(writer, watch, busy, settle, guard).await
     })
 }
 
