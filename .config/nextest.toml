@@ -16,3 +16,8 @@ fail-fast = false
 [profile.ci]
 inherits = "default"
 retries = 2
+# One test at a time: every live suite shares the one SurrealDB, and parallel
+# processes writing catalog entries (schema sync) collide as transaction
+# conflicts the tests cannot retry away. Slower, and the only reliable shape
+# on a shared service.
+test-threads = 1
