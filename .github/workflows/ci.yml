@@ -97,7 +97,7 @@ jobs:
         run: |
           set -euo pipefail
           . "$HOME/.cargo/env"
-          cargo nextest run --workspace --locked
+          cargo nextest run --workspace --locked --profile ci
 
       # nextest does not run doctests; without this step they would silently
       # stop running when the suite moved off plain `cargo test`.

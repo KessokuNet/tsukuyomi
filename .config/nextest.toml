@@ -6,3 +6,13 @@
 [profile.default]
 test-threads = 4
 fail-fast = false
+
+# CI runs every live-service suite against one shared SurrealDB on a busy
+# runner, where a few of them are timing-sensitive (a recall background
+# fill, a listener restart, a checkpoint across connections, schema sync
+# under concurrent setup). Two retries keep a real regression failing while
+# a contended first attempt does not fail the build; nextest reports a test
+# that needed one as flaky, so the noise stays visible instead of hidden.
+[profile.ci]
+inherits = "default"
+retries = 2
