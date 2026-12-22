@@ -55,6 +55,14 @@ jobs:
           curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C "${CARGO_HOME:-$HOME/.cargo}/bin"
           "${CARGO_HOME:-$HOME/.cargo}/bin/cargo-nextest" nextest --version
 
+      - name: ripgrep
+        run: |
+          # The toolserver's grep is ripgrep (its own refusal names rg), and a
+          # bare ubuntu runner has no rg.
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ripgrep
+          rg --version
+
       - name: a cargo cache between runs
         uses: actions/cache@v4
         with:
@@ -67,7 +75,11 @@ jobs:
       - name: SurrealDB
         run: |
           set -euo pipefail
+          # SURREAL_GLOBAL_BUCKET is what schema 0029's global:// artifact
+          # bucket builds on; without it every live suite dies applying the
+          # schema ("No global bucket has been configured").
           docker run -d --name surrealdb -p 127.0.0.1:8000:8000 \
+            -e SURREAL_GLOBAL_BUCKET=memory \
             surrealdb/surrealdb:v4.0.1 start \
             --user root --pass root --bind 0.0.0.0:8000 memory
           for attempt in $(seq 1 30); do
