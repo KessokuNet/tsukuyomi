@@ -42,7 +42,9 @@
 //! stream. One of the agent's own tools is not offered here at all: `task`. A task spawned
 //! from an API turn would work in the background while its caller waits on the response,
 //! and its end could never reach them, so these turns withhold it and the prompt sends the
-//! model to the calling harness's own subagent tool instead, when one is offered. The
+//! model to the calling harness's tools instead — its filesystem, terminal, editing and
+//! subagent tools act where the caller is working, so they win over the agent's own
+//! overlapping tools; the rest of the agent's tools remain its to run. The
 //! client's next request answers the call it was given
 //! with a `function_call_output` (Responses) or a `tool` message (Chat Completions), which
 //! resumes the checkpointed run and is read by the model as any tool's result. A call is
@@ -316,7 +318,7 @@ impl Openai {
     /// while the caller waits on this response, and its end could never
     /// reach them — children the API caller never asked for. The prompt
     /// for such a turn says so, and sends the model to the calling
-    /// harness's own subagent tool instead, when it offers one.
+    /// harness's tools instead where it offers them.
     async fn watch(
         &self,
         key: &str,

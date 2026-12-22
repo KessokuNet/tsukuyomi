@@ -159,7 +159,8 @@ impl ToolHost for WithheldTools {
         if self.names.iter().any(|withheld| withheld == name) {
             return Err(CoreError::Tool(format!(
                 "`{name}` is disabled in this conversation, so it was not run. \
-                 Do the work here instead."
+                 Use the calling harness's tools instead where it offers them, \
+                 and do the rest here."
             )));
         }
         self.inner.execute(name, arguments).await

@@ -507,9 +507,10 @@ mod tests {
             "{disabled}"
         );
         assert!(
-            disabled.contains("subagent tool of its own"),
+            disabled.contains("Use the calling harness's tools instead"),
             "{disabled}"
         );
+        assert!(disabled.contains("subagent tool"), "{disabled}");
         assert!(!disabled.contains("Delegate by default"), "{disabled}");
     }
 

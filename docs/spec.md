@@ -536,8 +536,10 @@ next request answers it by call id (`function_call_output` on Responses, a `tool
 message on Chat Completions), resuming that run. The agent's own calls are not shown on
 either wire, and `task` is not offered there at all: a spawned task would work in the
 background while its caller waits on the response, and its end could never reach them.
-Those turns' prompts say so, and send the model to the calling harness's subagent tool
-instead, when one is offered. “Compatible” must not silently mean every OpenAI
+Those turns' prompts say so, and send the model to the calling harness's tools instead
+— its filesystem, terminal, editing and subagent tools act where the caller is working,
+so they win over the agent's own overlapping tools; the agent's remaining tools stay
+its to run. “Compatible” must not silently mean every OpenAI
 endpoint exists.
 
 **Streaming is passthrough.** The fragments become one canonical `TurnEvent` sequence (`streaming.rs`); A2A `message/stream` renders it natively and the OpenAI `/v1` SSE dialects render the same events — neither reinterprets fragments. Reasoning deltas, text deltas and tool-call **argument
