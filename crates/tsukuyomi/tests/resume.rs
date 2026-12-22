@@ -21,7 +21,6 @@ use tsukuyomi::channels::{Hub, Message};
 use tsukuyomi::offline::{ANSWER, NoteToolHost, OfflineModel};
 use tsukuyomi::schema;
 use tsukuyomi::tasks::TaskTools;
-use tsukuyomi_core::model::has_tool_result;
 use tsukuyomi_core::{Error, FileRunStore, Model, ModelReply, ToolHost};
 use tsukuyomi_store::typed;
 use tsukuyomi_store::{Schedule, SurrealConfig, SurrealRunStore};
@@ -502,13 +501,16 @@ async fn a_dead_task_can_be_revived_and_wakes_its_parent_again() {
 
 /// A model whose first call blocks on a gate: it signals it was entered,
 /// waits until the test opens the gate, then answers from the request —
-/// "turned north" when the history carries the steer, the offline answer
-/// after a tool result, else the `note` tool call [`OfflineModel`] makes.
-/// The gate is what lets a second process steer the task while its first
-/// model call is still in flight.
+/// "turned north" once the history carries the steer, and otherwise another
+/// `note` tool call, so every tool batch gives the driver another steer
+/// boundary to take the steer at (a bounded number, so a steer that never
+/// arrives fails the wait instead of looping for ever). The gate is what
+/// lets a second process steer the task while its first model call is still
+/// in flight.
 struct GatedModel {
     entered: Arc<AtomicBool>,
     gate: tokio::sync::watch::Receiver<bool>,
+    batches: std::sync::atomic::AtomicUsize,
 }
 
 #[async_trait]
@@ -524,16 +526,17 @@ impl Model for GatedModel {
             .collect::<Vec<_>>()
             .join("\n");
         if history.contains("head north") {
-            Ok(ModelReply::text("turned north"))
-        } else if has_tool_result(&request) {
-            Ok(ModelReply::text(ANSWER))
-        } else {
-            ModelReply::tool_call(
-                "call-1",
-                "note",
-                serde_json::json!({ "text": "hello from a stub model" }),
-            )
+            return Ok(ModelReply::text("turned north"));
         }
+        let batch = self.batches.fetch_add(1, Ordering::SeqCst);
+        if batch < 20 {
+            return ModelReply::tool_call(
+                format!("call-{batch}"),
+                "note",
+                serde_json::json!({ "text": format!("waiting for the steer ({batch})") }),
+            );
+        }
+        Ok(ModelReply::text(ANSWER))
     }
 }
 
@@ -555,6 +558,7 @@ async fn a_task_running_in_another_process_can_be_steered() {
     let gated: Arc<dyn Model> = Arc::new(GatedModel {
         entered: Arc::clone(&entered),
         gate: gate_rx,
+        batches: std::sync::atomic::AtomicUsize::new(0),
     });
     let (_owner_scratch, owner_tools, owner_hub) = rig(store.clone(), &tasks, gated).await;
 
