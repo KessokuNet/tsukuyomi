@@ -192,23 +192,42 @@ url = "nats://127.0.0.1:4222"
 
 # --- tools --------------------------------------------------------------------------
 #
-# read, write, edit, bash and the rest come from `tsukuyomi-toolserver`, over its socket; every
-# context's calls share the connections at once. One host is `socket`; several are
-# `[[tools.hosts]]` tables, and the two spellings are never both given. With several hosts
-# every tool is advertised as `<host>.<tool>` (`kikuri.bash`, `yachiyo.bash`), so two machines'
-# `bash` are tellable apart; a single host keeps its bare names. The host name is the entry's
+# read, write, edit, bash and the rest come from `tsukuyomi-toolserver`; every context's
+# calls share the connections at once. A host is reached over its unix socket (`socket`) or
+# over the network as a WebSocket (`url`): plain `ws://` only on loopback, and `wss://`
+# anywhere with mutual TLS. One host is the top-level `socket` or `url`; several are
+# `[[tools.hosts]]` tables, and the spellings are never mixed. With several hosts every tool
+# is advertised as `<host>.<tool>` (`kikuri.bash`, `yachiyo.bash`), so two machines' `bash`
+# are tellable apart; a single host keeps its bare names. The host name is the entry's
 # `name`, or the host's own greeting name. `TSUKUYOMI_TOOLS` wins over both spellings: one
-# socket, or several separated by `:`. Named here or there, every host must answer; named
-# nowhere, the bot tries the server's default ($XDG_RUNTIME_DIR/tsukuyomi-tools.sock) and runs
-# without those tools if nothing is there.
+# socket, or several separated by `:` (comma-separated URLs when the value carries a
+# scheme). Named here or there, every host must answer; named nowhere, the bot tries the
+# server's default ($XDG_RUNTIME_DIR/tsukuyomi-tools.sock) and runs without those tools if
+# nothing is there.
 #
 # [tools]
 # socket = "/run/user/1000/tsukuyomi-tools.sock"
+#
+# # Or over the network, authenticated both ways: the bot checks the host against the CA and
+# # presents its own certificate, and the host admits only a certificate its CA signed. Paths
+# # are named here, never the certificate or key itself.
+# [tools]
+# url = "wss://kikuri.example:7430"
+#
+# [tools.tls]
+# ca_file = "/etc/tsukuyomi/kikuri-ca.crt"
+# cert_file = "/etc/tsukuyomi/bot.crt"
+# key_file = "/etc/tsukuyomi/bot.key"
 #
 # [[tools.hosts]]
 # socket = "/run/user/1000/tsukuyomi-tools.sock"
 # name = "kikuri"                     # optional: the host's greeting name when unset
 #
 # [[tools.hosts]]
-# socket = "/mnt/yachiyo/run/tsukuyomi-tools.sock"
+# url = "wss://yachiyo.example:7430"
 # name = "yachiyo"
+#
+# [tools.hosts.tls]                   # the last [[tools.hosts]] entry's TLS
+# ca_file = "/etc/tsukuyomi/yachiyo-ca.crt"
+# cert_file = "/etc/tsukuyomi/bot.crt"
+# key_file = "/etc/tsukuyomi/bot.key"

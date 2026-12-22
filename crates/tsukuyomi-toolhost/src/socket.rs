@@ -24,7 +24,6 @@
 //! ← {"type":"result","id":2,"ok":true,"value":{"stdout":"…"}}
 //! ```
 
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -32,7 +31,7 @@ use async_trait::async_trait;
 use tokio::sync::Mutex;
 use tsukuyomi_core::{Error as CoreError, Result as CoreResult, ToolDef, ToolHost};
 
-use crate::client::{Connection, Hello};
+use crate::client::{Connection, Endpoint, Hello};
 use crate::error::Error;
 
 /// How long one tool call may take before the client gives up waiting.
@@ -60,7 +59,7 @@ impl Default for Methods {
     }
 }
 
-/// A tool host reached over its socket.
+/// A tool host reached over its socket or WebSocket.
 ///
 /// Every turn of every context shares it, and none waits for another's call: the connection
 /// carries them all at once. When the connection ends — the host restarted, say — the calls
@@ -69,7 +68,7 @@ impl Default for Methods {
 pub struct SocketToolHost {
     connection: Mutex<Arc<Connection>>,
     /// Where to connect again, when the host was reached by [`SocketToolHost::connect`].
-    again: Option<(PathBuf, Hello)>,
+    again: Option<(Endpoint, Hello)>,
     methods: Methods,
     call_timeout: Duration,
     /// The definitions the host gave, asked for once per connection: a run advertises the
@@ -89,13 +88,13 @@ impl SocketToolHost {
         }
     }
 
-    /// Connect to the socket at `socket` and greet it; see [`Connection::connect`]. The
-    /// connection is opened again, the same way, when it ends.
-    pub async fn connect(socket: impl AsRef<Path>, hello: Hello) -> Result<Self, Error> {
-        let socket = socket.as_ref().to_path_buf();
-        let connection = Connection::connect(&socket, hello.clone()).await?;
+    /// Connect to `endpoint` and greet it; see [`Connection::connect`]. The connection
+    /// is opened again, the same way, when it ends.
+    pub async fn connect(endpoint: impl Into<Endpoint>, hello: Hello) -> Result<Self, Error> {
+        let endpoint = endpoint.into();
+        let connection = Connection::connect(endpoint.clone(), hello.clone()).await?;
         Ok(Self {
-            again: Some((socket, hello)),
+            again: Some((endpoint, hello)),
             ..Self::new(connection)
         })
     }
@@ -123,9 +122,9 @@ impl SocketToolHost {
     async fn connection(&self) -> CoreResult<Arc<Connection>> {
         let mut current = self.connection.lock().await;
         if current.ended()
-            && let Some((socket, hello)) = &self.again
+            && let Some((endpoint, hello)) = &self.again
         {
-            let fresh = Connection::connect(socket, hello.clone())
+            let fresh = Connection::connect(endpoint.clone(), hello.clone())
                 .await
                 .map_err(tool_host_error)?;
             *current = Arc::new(fresh);

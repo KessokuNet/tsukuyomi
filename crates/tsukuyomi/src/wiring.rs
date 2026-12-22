@@ -10,13 +10,11 @@
 //! [`Model`](tsukuyomi_core::Model) — a real one when a channel exists, and
 //! [`offline::OfflineModel`](crate::offline::OfflineModel) when a test does.
 
-use std::path::Path;
-
 use stable_eyre::eyre::Context;
 use tsukuyomi_codemode::CodeModeHost;
 use tsukuyomi_core::{RunStore, ToolHost};
 use tsukuyomi_store::SurrealRunStore;
-use tsukuyomi_toolhost::{Hello, SocketToolHost};
+use tsukuyomi_toolhost::{Endpoint, Hello, SocketToolHost};
 
 use crate::config::Config;
 
@@ -29,14 +27,14 @@ pub struct Parts {
 }
 
 impl Parts {
-    /// Open the store from `config` and greet the tool host at `socket`.
+    /// Open the store from `config` and greet the tool host at `endpoint`.
     ///
     /// The store's address is resolved by [`Config::store`] — environment, then
     /// `tsukuyomi.toml`, then the default — so the runtime and `migrate` cannot disagree
-    /// about which database they mean; the tool host needs the served socket and the
-    /// token beside it.
+    /// about which database they mean; a unix tool host needs the served socket and the
+    /// token beside it, and a WebSocket host its TLS settings.
     pub async fn open(
-        socket: impl AsRef<Path>,
+        endpoint: impl Into<Endpoint>,
         bot: &str,
         config: &Config,
     ) -> stable_eyre::Result<Self> {
@@ -45,9 +43,9 @@ impl Parts {
                 .store()
                 .context("the store's address cannot be resolved")?,
         );
-        let socket = socket.as_ref();
+        let endpoint = endpoint.into();
         let connection = SocketToolHost::connect(
-            socket,
+            endpoint.clone(),
             Hello {
                 bot: Some(bot.to_string()),
                 cwd: std::env::current_dir()
@@ -57,8 +55,8 @@ impl Parts {
             },
         )
         .await
-        .with_context(|| format!("the tool host at {} cannot be reached", socket.display()))?;
-        tracing::debug!(socket = %socket.display(), bot, "tool host connected");
+        .with_context(|| format!("the tool host at {endpoint} cannot be reached"))?;
+        tracing::debug!(server = %endpoint, bot, "tool host connected");
         Ok(Self {
             store,
             host: CodeModeHost {

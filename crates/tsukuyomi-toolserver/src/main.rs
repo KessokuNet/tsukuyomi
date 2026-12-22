@@ -4,7 +4,8 @@
 //! tsukuyomi-toolserver                      serve the built-in tools on $XDG_RUNTIME_DIR/tsukuyomi-tools.sock
 //! tsukuyomi-toolserver --socket PATH        serve them on another socket
 //! tsukuyomi-toolserver --stdio              serve one client on stdin and stdout (for ssh)
-//! tsukuyomi-toolserver --config FILE        read the host's name and MCP servers from FILE
+//! tsukuyomi-toolserver --websocket ADDR     serve the wire over WebSocket on ADDR (mTLS from [websocket.tls])
+//! tsukuyomi-toolserver --config FILE        read the host's name, MCP servers and WebSocket listener from FILE
 //! tsukuyomi-toolserver mcp login NAME       authorize an oauth (authorization_code) MCP server in a browser
 //! ```
 //!
@@ -21,7 +22,7 @@ use std::path::{Path, PathBuf};
 use clap::{Parser, Subcommand};
 use stable_eyre::eyre::eyre;
 
-use tsukuyomi_toolserver::{Config, Registry, Server};
+use tsukuyomi_toolserver::{Config, Registry, Server, WebSocketConfig};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -47,6 +48,11 @@ struct Arguments {
     /// Serve one client on stdin and stdout, for `ssh <host> tsukuyomi-toolserver --stdio`.
     #[arg(long)]
     stdio: bool,
+
+    /// Also serve the wire over WebSocket on this address (the config's `[websocket]`
+    /// listener when unset). It is mTLS, and the certificates come from `[websocket.tls]`.
+    #[arg(long, conflicts_with = "stdio")]
+    websocket: Option<std::net::SocketAddr>,
 
     /// An MCP administration command instead of serving (see `mcp login`).
     #[command(subcommand)]
@@ -125,13 +131,50 @@ async fn main() -> stable_eyre::Result<()> {
         "tsukuyomi tool server {host_name}: listening on {}",
         socket.display()
     );
-    // Socket mode only: a reload signal re-reads the config and swaps the serving
-    // state live. (`--stdio` returned above — there a hangup is a disconnect.)
+
+    // The network listener is the flag's address when given, else the config's. TLS
+    // settings are always the config's, since a certificate is a file, not a flag.
+    let websocket = arguments
+        .websocket
+        .or_else(|| config.websocket.as_ref().map(|websocket| websocket.listen))
+        .map(|listen| WebSocketConfig {
+            listen,
+            tls: config
+                .websocket
+                .as_ref()
+                .and_then(|websocket| websocket.tls.clone()),
+        });
+    if let Some(websocket) = &websocket {
+        websocket.check()?;
+    }
+    let acceptor = match websocket
+        .as_ref()
+        .and_then(|websocket| websocket.tls.as_ref())
+    {
+        Some(tls) => Some(tsukuyomi_toolserver::tls::acceptor(tls)?),
+        None => None,
+    };
+    let listener = match &websocket {
+        Some(websocket) => {
+            tracing::info!(
+                "tsukuyomi tool server {host_name}: websocket on {}",
+                websocket.listen
+            );
+            Some(tokio::net::TcpListener::bind(websocket.listen).await?)
+        }
+        None => None,
+    };
+
+    // A reload signal re-reads the config and swaps the serving state live. (`--stdio`
+    // returned above — there a hangup is a disconnect.) The listener, its TLS acceptor and
+    // the socket never change on a reload; a changed one is logged restart-required.
     let reloading = server.clone();
     let config_flag = arguments.config.clone();
     let host_flag = arguments.host.clone();
     let socket_flag = arguments.socket.clone();
     let serving_socket = socket.clone();
+    let websocket_flag = arguments.websocket;
+    let serving_websocket = websocket.clone();
     tokio::spawn(async move {
         watch_reloads(
             reloading,
@@ -139,10 +182,27 @@ async fn main() -> stable_eyre::Result<()> {
             host_flag,
             socket_flag,
             serving_socket,
+            websocket_flag,
+            serving_websocket,
         )
         .await;
     });
-    server.serve_unix(&socket).await
+
+    match listener {
+        // Both transports at once: the local socket stays available to a client on this
+        // machine while the network listener serves the others.
+        Some(listener) => {
+            let socket_server = server.clone();
+            let serving_socket = socket.clone();
+            tokio::spawn(async move {
+                if let Err(error) = socket_server.serve_unix(&serving_socket).await {
+                    tracing::error!(%error, "the tool server's unix socket stopped");
+                }
+            });
+            server.serve_websocket(listener, acceptor).await
+        }
+        None => server.serve_unix(&socket).await,
+    }
 }
 
 /// One `mcp` administration command instead of serving: resolve the config
@@ -199,6 +259,8 @@ async fn watch_reloads(
     host_flag: Option<String>,
     socket_flag: Option<PathBuf>,
     serving_socket: PathBuf,
+    websocket_flag: Option<std::net::SocketAddr>,
+    serving_websocket: Option<WebSocketConfig>,
 ) {
     let mut winch =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change()).ok();
@@ -213,11 +275,29 @@ async fn watch_reloads(
         tokio::select! {
             _ = wait_signal(&mut winch) => {
                 tracing::info!("WINCH: reloading the configuration");
-                reload_config(&server, &config_flag, &host_flag, &socket_flag, &serving_socket).await;
+                reload_config(
+                    &server,
+                    &config_flag,
+                    &host_flag,
+                    &socket_flag,
+                    &serving_socket,
+                    websocket_flag,
+                    serving_websocket.as_ref(),
+                )
+                .await;
             }
             _ = wait_signal(&mut hup) => {
                 tracing::info!("HUP: reloading the configuration");
-                reload_config(&server, &config_flag, &host_flag, &socket_flag, &serving_socket).await;
+                reload_config(
+                    &server,
+                    &config_flag,
+                    &host_flag,
+                    &socket_flag,
+                    &serving_socket,
+                    websocket_flag,
+                    serving_websocket.as_ref(),
+                )
+                .await;
             }
         }
     }
@@ -266,6 +346,8 @@ async fn reload_config(
     host_flag: &Option<String>,
     socket_flag: &Option<PathBuf>,
     serving_socket: &Path,
+    websocket_flag: Option<std::net::SocketAddr>,
+    serving_websocket: Option<&WebSocketConfig>,
 ) {
     let (fresh, source) = match fresh_config(config_flag) {
         Ok(fresh) => fresh,
@@ -290,6 +372,23 @@ async fn reload_config(
             serving = %serving_socket.display(),
             configured = %configured_socket.display(),
             "the configuration changed the socket; restart-required: still serving the old socket"
+        );
+    }
+    let configured_websocket = websocket_flag
+        .or_else(|| fresh.websocket.as_ref().map(|websocket| websocket.listen))
+        .map(|listen| WebSocketConfig {
+            listen,
+            tls: fresh
+                .websocket
+                .as_ref()
+                .and_then(|websocket| websocket.tls.clone()),
+        });
+    if configured_websocket.as_ref() != serving_websocket {
+        tracing::warn!(
+            serving = ?serving_websocket.map(|websocket| websocket.listen),
+            configured = ?configured_websocket.as_ref().map(|websocket| websocket.listen),
+            "the configuration changed the websocket listener or its tls; restart-required: \
+             still serving the old one"
         );
     }
     let tools = server.reload_from_config(&fresh, Some(host_name)).await;

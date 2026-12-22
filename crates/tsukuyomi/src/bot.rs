@@ -37,7 +37,7 @@ use stable_eyre::eyre::{Context, Result, bail, eyre};
 use tokio::task::JoinSet;
 use tsukuyomi_core::{Error, RunStore, ToolDef, ToolHost};
 use tsukuyomi_store::{Memories, SurrealRunStore, TypedRunStore, typed};
-use tsukuyomi_toolhost::{Hello, MultiToolHost, NamedHost, SocketToolHost};
+use tsukuyomi_toolhost::{Endpoint, Hello, MultiToolHost, NamedHost, SocketToolHost};
 
 use crate::agent::{Agent, WakeHook};
 use crate::attach::AttachTools;
@@ -641,14 +641,14 @@ async fn tools(config: &Config) -> Result<Arc<dyn ToolHost>> {
         ..Hello::default()
     };
     // Every socket at once: one host being slow to answer must not delay the others.
-    let connected = futures::future::join_all(config.tool_hosts()?.into_iter().map(|socket| {
+    let connected = futures::future::join_all(config.tool_hosts()?.into_iter().map(|server| {
         let hello = hello.clone();
         async move {
-            match SocketToolHost::connect(&socket.path, hello).await {
-                Ok(host) => Ok(Some((socket, host))),
-                Err(error) if !socket.named => {
+            match SocketToolHost::connect(server.endpoint.clone(), hello).await {
+                Ok(host) => Ok(Some((server, host))),
+                Err(error) if !server.named => {
                     tracing::info!(
-                        socket = %socket.path.display(),
+                        server = %server.endpoint,
                         %error,
                         "no tool server: running with the channel actions alone"
                     );
@@ -656,7 +656,7 @@ async fn tools(config: &Config) -> Result<Arc<dyn ToolHost>> {
                 }
                 Err(error) => Err(eyre!(error).wrap_err(format!(
                     "the tool server at {} cannot be reached (is `tsukuyomi-toolserver` running?)",
-                    socket.path.display()
+                    server.endpoint
                 ))),
             }
         }
@@ -674,11 +674,11 @@ async fn tools(config: &Config) -> Result<Arc<dyn ToolHost>> {
     // One host keeps its bare names. Several are prefixed by host, because two `bash`es are
     // two different machines and a bare name would quietly pick one.
     let many = hosts.len() > 1;
-    let mut claimed: BTreeMap<String, std::path::PathBuf> = BTreeMap::new();
+    let mut claimed: BTreeMap<String, Endpoint> = BTreeMap::new();
     let mut named = Vec::new();
-    for (socket, host) in hosts {
+    for (server, host) in hosts {
         let prefix = if many {
-            let name = socket
+            let name = server
                 .name
                 .clone()
                 .or(host.host_name().await)
@@ -687,21 +687,20 @@ async fn tools(config: &Config) -> Result<Arc<dyn ToolHost>> {
                     eyre!(
                         "the tool server at {} did not say its name; give it one with \
                          `name = \"…\"` under [[tools.hosts]]",
-                        socket.path.display()
+                        server.endpoint
                     )
                 })?;
-            if let Some(previous) = claimed.insert(name.clone(), socket.path.clone()) {
+            if let Some(previous) = claimed.insert(name.clone(), server.endpoint.clone()) {
                 bail!(
-                    "two tool servers are named `{name}`: {} and {}; give one another name \
-                     under [[tools.hosts]]",
-                    previous.display(),
-                    socket.path.display()
+                    "two tool servers are named `{name}`: {previous} and {}; give one another \
+                     name under [[tools.hosts]]",
+                    server.endpoint
                 );
             }
-            tracing::info!(socket = %socket.path.display(), host = %name, "tool server connected");
+            tracing::info!(server = %server.endpoint, host = %name, "tool server connected");
             Some(name)
         } else {
-            tracing::info!(socket = %socket.path.display(), "tool server connected");
+            tracing::info!(server = %server.endpoint, "tool server connected");
             None
         };
         named.push(NamedHost::new(prefix, Arc::new(host)));
