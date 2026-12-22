@@ -287,8 +287,15 @@ continuation.
 A running child can be steered instead of stopped and restarted: a message naming it lands
 in its conversation — read mid-turn at its next step boundary when the turn takes it, or
 awaited by its runner as a continuation turn when it does not — and the child keeps working
-with its conversation and work intact. An ended child is refused a steered message outright;
-none is ever silently continued in its conversation.
+with its conversation and work intact. That holds whichever process runs the child: a steer
+naming a task whose runner is in another process sharing the store (or not yet resumed here)
+lands as a durable `task_steer` row (0032), and the owning process's clock delivers it into
+its hub on a tick — mid-turn at the next step boundary when the turn takes it, else a
+continuation turn, the same two fates as a local steer. Cross-process steers carry text only:
+file/data parts degrade to their text projection, as mid-turn steers already do. An ended
+child is refused a steered message outright; none is ever silently continued in its
+conversation, its pending steers are dropped at settle, and a steer that reaches an ended
+task is dropped, never delivered.
 
 A2A cancellation targets the child. The intended run stop lands at a step boundary, after
 the current model call or tool batch; it must not report that an irreversible tool action was

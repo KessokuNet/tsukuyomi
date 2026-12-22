@@ -783,6 +783,14 @@ impl Scheduler {
         for wake in pending {
             self.dispatch(wake).await;
         }
+        // Steers written by other processes for tasks this one runs land
+        // here (0032): the owning process's tick is the delivery, within
+        // a second of the write.
+        if let Some(tasks) = &self.tasks
+            && let Err(error) = tasks.deliver_pending_steers().await
+        {
+            tracing::warn!(%error, "pending task steers could not be delivered");
+        }
         Ok(())
     }
 

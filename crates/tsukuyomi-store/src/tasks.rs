@@ -49,6 +49,29 @@ pub struct Task {
     pub error: Option<String>,
 }
 
+impl Task {
+    /// Whether this task has ended: an outcome stands, or its state is one
+    /// of the terminal `done`/`failed`/`stopped` — the check steering and
+    /// the wire refuse an ended task by.
+    pub fn ended(&self) -> bool {
+        self.outcome.is_some() || matches!(self.state.as_str(), "done" | "failed" | "stopped")
+    }
+}
+
+/// One steer written for a task running in another process: the words,
+/// verbatim, waiting for the owning process's clock to deliver them
+/// (0032). `delivered`/`dropped` steers do not read back through
+/// [`Tasks::pending_steers`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct TaskSteer {
+    /// `task_steer:<ulid>`.
+    pub id: String,
+    /// The task it is for (`child:<ulid>`).
+    pub task: String,
+    /// The steer words, verbatim.
+    pub text: String,
+}
+
 /// One push registration for a task: where its updates go.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Push {
@@ -425,9 +448,25 @@ impl Tasks {
             .await?;
         let settled = created(&answer)
             .ok_or_else(|| Error::Store(format!("task `{id}` could not be settled")))?;
-        self.task(&settled)
+        let task = self
+            .task(&settled)
             .await?
-            .ok_or_else(|| Error::Store("the settled task could not be read back".into()))
+            .ok_or_else(|| Error::Store("the settled task could not be read back".into()))?;
+        // The task has ended, so no pending steer can reach it now: drop
+        // them here rather than leaving rows for a poller to refuse one by
+        // one. Best-effort — the settle already landed, so a failed drop
+        // warns instead of failing it; the poller drops what remains.
+        if let Err(error) = self
+            .store
+            .execute(&format!(
+                "UPDATE task_steer SET state = 'dropped' WHERE task = {} AND state = 'pending' RETURN NONE;",
+                record_in("child", &settled)?
+            ))
+            .await
+        {
+            tracing::warn!(%error, task = %settled, "an ended task's pending steers could not be dropped");
+        }
+        Ok(task)
     }
 
     /// Register a push webhook for a task, with its `AuthenticationInfo`
@@ -490,6 +529,100 @@ impl Tasks {
             ))
             .await?;
         Ok(answer.as_array().is_some_and(|rows| !rows.is_empty()))
+    }
+
+    /// Write a steer for `task_id` as a durable pending row (0032), for the
+    /// process that runs the task to deliver on its clock tick. Refused
+    /// when there is no such task, or it has already ended — the row check
+    /// here is the refusal a steerer sees; the race where the task ends
+    /// after this write is closed downstream, by the poller dropping
+    /// steers for ended tasks and by [`settle`](Tasks::settle) dropping
+    /// the pending ones.
+    pub async fn steer(&self, task_id: &str, text: &str) -> Result<TaskSteer> {
+        let task = self
+            .task(task_id)
+            .await?
+            .ok_or_else(|| Error::Tool(format!("no task `{task_id}`")))?;
+        if task.ended() {
+            return Err(Error::Tool(format!(
+                "task {} has ended ({}): a steered message cannot reach it; start a new task",
+                task.id, task.state
+            )));
+        }
+        let answer = self
+            .store
+            .execute(&format!(
+                "CREATE type::record('task_steer', rand::ulid()) CONTENT {{ \
+                 task: {}, text: {}, state: 'pending' }} \
+                 RETURN VALUE <string> id;",
+                record_in("child", task_id)?,
+                json!(text),
+            ))
+            .await?;
+        let id =
+            created(&answer).ok_or_else(|| Error::Store("the database wrote no steer".into()))?;
+        Ok(TaskSteer {
+            id,
+            task: task.id,
+            text: text.to_string(),
+        })
+    }
+
+    /// The pending steers, oldest first, up to `limit`: what every
+    /// process sharing this store polls on its clock tick, claiming the
+    /// ones for tasks it runs and leaving the rest for their owners.
+    pub async fn pending_steers(&self, limit: usize) -> Result<Vec<TaskSteer>> {
+        let answer = self
+            .store
+            .execute(&format!(
+                "SELECT <string> id AS id, <string> task AS task, text \
+                 FROM task_steer WHERE state = 'pending' ORDER BY at LIMIT {limit};"
+            ))
+            .await?;
+        Ok(answer
+            .as_array()
+            .map(|rows| rows.iter().filter_map(steer_row).collect())
+            .unwrap_or_default())
+    }
+
+    /// Claim one pending steer, across processes: the conditional update
+    /// only lands while the row is still `pending`, so exactly one poller
+    /// wins and the rest read `false`.
+    pub async fn claim_steer(&self, id: &str) -> Result<bool> {
+        let answer = self
+            .store
+            .execute(&format!(
+                "UPDATE {} SET state = 'delivered' WHERE state = 'pending' \
+                 RETURN VALUE <string> id;",
+                record_in("task_steer", id)?
+            ))
+            .await?;
+        Ok(created(&answer).is_some())
+    }
+
+    /// Put one claimed steer back as `pending`: its delivery into the hub
+    /// failed while the task is still running (its runner is draining between
+    /// turns), so the next tick retries it rather than the words being lost.
+    pub async fn requeue_steer(&self, id: &str) -> Result<()> {
+        self.store
+            .execute(&format!(
+                "UPDATE {} SET state = 'pending' WHERE state = 'delivered' RETURN NONE;",
+                record_in("task_steer", id)?
+            ))
+            .await?;
+        Ok(())
+    }
+
+    /// Drop one steer that can no longer reach its task — it ended, or
+    /// delivery into the hub failed after the claim.
+    pub async fn drop_steer(&self, id: &str) -> Result<()> {
+        self.store
+            .execute(&format!(
+                "UPDATE {} SET state = 'dropped' WHERE state IN ['pending', 'delivered'] RETURN NONE;",
+                record_in("task_steer", id)?
+            ))
+            .await?;
+        Ok(())
     }
 }
 
@@ -558,6 +691,15 @@ fn push_row(row: &Value) -> Option<Push> {
             .get("auth_credentials")
             .and_then(Value::as_str)
             .map(str::to_string),
+    })
+}
+
+/// One steer row out of a select.
+fn steer_row(row: &Value) -> Option<TaskSteer> {
+    Some(TaskSteer {
+        id: row.get("id")?.as_str()?.to_string(),
+        task: row.get("task")?.as_str()?.to_string(),
+        text: row.get("text")?.as_str().unwrap_or_default().to_string(),
     })
 }
 
