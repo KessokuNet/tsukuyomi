@@ -9,6 +9,17 @@
 //! host_name = "kikuri"
 //! socket = "/run/user/1000/tsukuyomi-tools.sock"
 //!
+//! # The same wire over the network, authenticated both ways with TLS (mTLS): this host
+//! # presents the certificate and key below, and only a client whose certificate the CA
+//! # signed is let in. The TCP listener is always mTLS: it runs the caller's commands.
+//! [websocket]
+//! listen = "0.0.0.0:7430"
+//!
+//! [websocket.tls]
+//! cert_file = "/etc/tsukuyomi/toolserver.crt"
+//! key_file = "/etc/tsukuyomi/toolserver.key"
+//! client_ca_file = "/etc/tsukuyomi/clients-ca.crt"
+//!
 //! # A stdio child, its tools advertised as surrealdb.query and so on.
 //! [[mcp]]
 //! name = "surrealdb"
@@ -72,6 +83,48 @@ pub struct Config {
     /// `<server>.<tool>`, and the agent prefixes the host name when it merges catalogs.
     #[serde(default)]
     pub mcp: Vec<McpServerConfig>,
+    /// The WebSocket listener, when this host is reached over the network.
+    #[serde(default)]
+    pub websocket: Option<WebSocketConfig>,
+}
+
+/// `[websocket]`: the same wire over TCP, optionally behind mTLS.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebSocketConfig {
+    /// The address to bind, such as `0.0.0.0:7430`.
+    pub listen: std::net::SocketAddr,
+    /// TLS settings, required: the tool wire runs commands on this machine, so a TCP
+    /// listener authenticates both ways before a frame is read.
+    #[serde(default)]
+    pub tls: Option<WebSocketTls>,
+}
+
+/// `[websocket.tls]`: the host's certificate, and the CA that signs clients.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebSocketTls {
+    /// The certificate chain this host presents (PEM).
+    pub cert_file: PathBuf,
+    /// Its private key (PEM).
+    pub key_file: PathBuf,
+    /// The CA certificate(s) a client certificate must chain to (PEM): a client
+    /// without one, or with one signed by another CA, is refused at the handshake.
+    pub client_ca_file: PathBuf,
+}
+
+impl WebSocketConfig {
+    /// Refuse a listener without mTLS: the wire runs the caller's commands.
+    pub fn check(&self) -> stable_eyre::Result<()> {
+        if self.tls.is_none() {
+            stable_eyre::eyre::bail!(
+                "[websocket] listens on {} and names no [websocket.tls]: the tool wire runs \
+                 commands on this machine, so a TCP listener authenticates both ways with mTLS",
+                self.listen
+            );
+        }
+        Ok(())
+    }
 }
 
 /// One MCP server this host serves tools from.
@@ -435,4 +488,33 @@ pub enum Transport {
         /// The URL.
         url: String,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The rule: the TCP listener never speaks this wire without mTLS, because it runs the
+    /// caller's commands — loopback included, where a browser page could otherwise reach it.
+    #[test]
+    fn a_websocket_listener_without_mtls_is_refused() {
+        let parsed = |text: &str| -> WebSocketConfig {
+            let config: Config = toml::from_str(text).expect("a config");
+            config.websocket.expect("a websocket section")
+        };
+        for address in ["0.0.0.0:7430", "127.0.0.1:7430"] {
+            let error = parsed(&format!("[websocket]\nlisten = \"{address}\"\n"))
+                .check()
+                .expect_err("a listener without mTLS");
+            assert!(error.to_string().contains("mTLS"), "{error}");
+        }
+        assert!(
+            parsed(
+                "[websocket]\nlisten = \"0.0.0.0:7430\"\n\
+                 [websocket.tls]\ncert_file = \"/c\"\nkey_file = \"/k\"\nclient_ca_file = \"/ca\"\n"
+            )
+            .check()
+            .is_ok()
+        );
+    }
 }

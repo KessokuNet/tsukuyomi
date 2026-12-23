@@ -1,10 +1,10 @@
-//! The client end of the socket: connect, greet, call, cancel.
+//! The client end: connect, greet, call, cancel.
 //!
-//! A connection is one unix socket, **shared by every caller at once**. The wire numbers its
-//! calls and the host answers each one when it finishes, so calls cross freely: a reader task
-//! hands each `result` to whoever is waiting on its id, and a ten-minute `bash` in one channel
-//! holds up no other channel's `read`. `event` frames are read and dropped; a tool call has
-//! no streamed output, only an answer.
+//! A connection is one unix socket or one WebSocket ([`Endpoint`]), **shared by every caller
+//! at once**. The wire numbers its calls and the host answers each one when it finishes, so
+//! calls cross freely: a reader task hands each `result` to whoever is waiting on its id,
+//! and a ten-minute `bash` in one channel holds up no other channel's `read`. `event` frames
+//! are read and dropped; a tool call has no streamed output, only an answer.
 //!
 //! When the connection ends — the host said `bye`, closed, or sent what is not a frame —
 //! every call still waiting is told, and so is every call made after ([`Connection::ended`]).
@@ -15,17 +15,72 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as Shared};
 use std::time::Duration;
 
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::{Mutex, oneshot};
 use tokio::task::JoinHandle;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use tokio_tungstenite::{Connector, connect_async_tls_with_config};
 
 use crate::error::{Error, Result};
 use crate::protocol::{Frame, MAX_FRAME_BYTES, PROTOCOL};
+use crate::tls::ClientTls;
+use crate::wire::{FrameReader, FrameWriter, LineReader, LineWriter, websocket};
 
 /// How long the greeting may take.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Where a tool host is reached.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Endpoint {
+    /// A unix socket on this machine, with the token file beside it.
+    Unix(PathBuf),
+    /// A WebSocket URL: `ws://` on a loopback host, or `wss://` anywhere, with the TLS
+    /// settings `wss://` uses.
+    WebSocket {
+        /// The URL, such as `wss://kikuri.example:7430`.
+        url: String,
+        /// What `wss://` trusts and presents.
+        tls: ClientTls,
+    },
+}
+
+impl Endpoint {
+    /// A WebSocket endpoint with no TLS settings of its own (public roots, no client
+    /// certificate): enough for `ws://` on loopback and for `wss://` with a public CA.
+    pub fn websocket(url: impl Into<String>) -> Self {
+        Self::WebSocket {
+            url: url.into(),
+            tls: ClientTls::default(),
+        }
+    }
+}
+
+impl From<PathBuf> for Endpoint {
+    fn from(path: PathBuf) -> Self {
+        Self::Unix(path)
+    }
+}
+
+impl From<&PathBuf> for Endpoint {
+    fn from(path: &PathBuf) -> Self {
+        Self::Unix(path.clone())
+    }
+}
+
+impl From<&Path> for Endpoint {
+    fn from(path: &Path) -> Self {
+        Self::Unix(path.to_path_buf())
+    }
+}
+
+impl std::fmt::Display for Endpoint {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unix(path) => write!(formatter, "{}", path.display()),
+            Self::WebSocket { url, .. } => write!(formatter, "{url}"),
+        }
+    }
+}
 
 /// Who the client is, as the host's first frame says it.
 #[derive(Debug, Clone, Default)]
@@ -58,7 +113,7 @@ pub struct Welcome {
 
 /// A greeted connection to a tool host, which any number of callers may share.
 pub struct Connection {
-    writer: Mutex<OwnedWriteHalf>,
+    writer: Mutex<Box<dyn FrameWriter>>,
     next_id: AtomicU64,
     welcome: Welcome,
     waiting: Arc<Shared<Waiting>>,
@@ -111,29 +166,55 @@ impl Waiting {
 }
 
 impl Connection {
-    /// Connect to the socket at `socket` and greet it.
+    /// Connect to `endpoint` and greet it.
     ///
-    /// The token is read from `<socket>.token` — beside the socket, mode 0600, which
-    /// together with the socket's own mode is the whole of the authentication — unless
-    /// `hello.token` names another.
-    pub async fn connect(socket: impl AsRef<Path>, hello: Hello) -> Result<Self> {
-        let socket = socket.as_ref();
+    /// On a unix socket the token is read from `<socket>.token` — beside the socket, mode
+    /// 0600, which together with the socket's own mode is the whole of the authentication —
+    /// unless `hello.token` names another. A WebSocket has no token file: `ws://` is
+    /// loopback-only, and `wss://` authenticates with TLS (mTLS when the host asks for a
+    /// client certificate).
+    pub async fn connect(endpoint: impl Into<Endpoint>, hello: Hello) -> Result<Self> {
+        let endpoint = endpoint.into();
         let token = match hello.token.clone() {
             Some(token) => Some(token),
-            None => read_token(&token_path(socket)).await?,
+            None => match &endpoint {
+                Endpoint::Unix(socket) => read_token(&token_path(socket)).await?,
+                Endpoint::WebSocket { .. } => None,
+            },
         };
-        let stream = tokio::time::timeout(HANDSHAKE_TIMEOUT, UnixStream::connect(socket))
-            .await
-            .map_err(|_| Error::Protocol {
-                reason: format!("connecting to {} took too long", socket.display()),
-            })?
-            .map_err(|error| Error::Io {
-                path: socket.display().to_string(),
-                source: error,
-            })?;
-        let (read_half, mut writer) = stream.into_split();
-        let mut reader = BufReader::new(read_half);
+        let (reader, writer): (Box<dyn FrameReader>, Box<dyn FrameWriter>) = match &endpoint {
+            Endpoint::Unix(socket) => {
+                let stream = tokio::time::timeout(HANDSHAKE_TIMEOUT, UnixStream::connect(socket))
+                    .await
+                    .map_err(|_| Error::Protocol {
+                        reason: format!("connecting to {} took too long", socket.display()),
+                    })?
+                    .map_err(|error| Error::Io {
+                        path: socket.display().to_string(),
+                        source: error,
+                    })?;
+                let (read_half, write_half) = stream.into_split();
+                (
+                    Box::new(LineReader::new(read_half)),
+                    Box::new(LineWriter::new(write_half)),
+                )
+            }
+            Endpoint::WebSocket { url, tls } => {
+                let (socket, _) = connect_websocket(url, tls).await?;
+                let (reader, writer) = websocket(socket);
+                (Box::new(reader), Box::new(writer))
+            }
+        };
+        Self::greet(reader, writer, hello, token).await
+    }
 
+    /// Say hello on an open transport and read the welcome.
+    async fn greet(
+        mut reader: Box<dyn FrameReader>,
+        mut writer: Box<dyn FrameWriter>,
+        hello: Hello,
+        token: Option<String>,
+    ) -> Result<Self> {
         write(
             &mut writer,
             &Frame::Hello {
@@ -278,7 +359,7 @@ impl Drop for Connection {
 }
 
 /// Read frames until the connection ends, handing each answer to its caller.
-async fn answers(mut reader: BufReader<OwnedReadHalf>, waiting: Arc<Shared<Waiting>>) {
+async fn answers(mut reader: Box<dyn FrameReader>, waiting: Arc<Shared<Waiting>>) {
     let lock = || {
         waiting
             .lock()
@@ -316,35 +397,95 @@ async fn answers(mut reader: BufReader<OwnedReadHalf>, waiting: Arc<Shared<Waiti
     lock().end(why);
 }
 
-async fn write(writer: &mut OwnedWriteHalf, frame: &Frame) -> Result<()> {
+async fn write(writer: &mut Box<dyn FrameWriter>, frame: &Frame) -> Result<()> {
     let io = |source| Error::Io {
-        path: "the tool-host socket".to_string(),
+        path: "the tool-host connection".to_string(),
         source,
     };
-    let mut line = serde_json::to_string(frame)?;
-    line.push('\n');
-    writer.write_all(line.as_bytes()).await.map_err(io)?;
-    writer.flush().await.map_err(io)
+    writer
+        .write_frame(serde_json::to_string(frame)?)
+        .await
+        .map_err(io)
 }
 
-async fn read(reader: &mut BufReader<OwnedReadHalf>) -> Result<Frame> {
-    let mut line = String::new();
-    let read = reader
-        .read_line(&mut line)
-        .await
-        .map_err(|error| Error::Io {
-            path: "the tool-host socket".to_string(),
-            source: error,
-        })?;
-    if read == 0 {
+async fn read(reader: &mut Box<dyn FrameReader>) -> Result<Frame> {
+    let Some(line) = reader.next_frame().await.map_err(|error| Error::Io {
+        path: "the tool-host connection".to_string(),
+        source: error,
+    })?
+    else {
         return Err(Error::Closed);
-    }
+    };
     if line.len() > MAX_FRAME_BYTES {
         return Err(Error::Protocol {
             reason: format!("the host sent a frame longer than {MAX_FRAME_BYTES} bytes"),
         });
     }
     Ok(serde_json::from_str(line.trim_end())?)
+}
+
+/// The WebSocket at `url`, with TLS when the scheme is `wss`.
+///
+/// `ws://` is refused for a host that is not loopback: the tool wire carries shell
+/// commands and their output, and mTLS is what makes `wss://` trustworthy off this machine.
+async fn connect_websocket(
+    url: &str,
+    tls: &ClientTls,
+) -> Result<(
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+    tokio_tungstenite::tungstenite::handshake::client::Response,
+)> {
+    let parsed = url::Url::parse(url).map_err(|error| Error::Endpoint {
+        reason: format!("{url} is not a WebSocket URL: {error}"),
+    })?;
+    let connector = match parsed.scheme() {
+        "ws" => {
+            if !tls.is_empty() {
+                return Err(Error::Endpoint {
+                    reason: format!("{url} is ws://, and tls settings are for wss://"),
+                });
+            }
+            let loopback = match parsed.host() {
+                Some(url::Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),
+                Some(url::Host::Ipv4(address)) => address.is_loopback(),
+                Some(url::Host::Ipv6(address)) => address.is_loopback(),
+                None => false,
+            };
+            if !loopback {
+                let host = parsed.host_str().unwrap_or(url);
+                return Err(Error::Endpoint {
+                    reason: format!(
+                        "ws:// to {host} is not loopback: the tool wire would be sent in \
+                         clear. Use wss:// with the host's certificate"
+                    ),
+                });
+            }
+            None
+        }
+        "wss" => Some(Connector::Rustls(Arc::new(tls.client_config().await?))),
+        scheme => {
+            return Err(Error::Endpoint {
+                reason: format!("{url} is {scheme}://, not ws:// or wss://"),
+            });
+        }
+    };
+    // The wire's own frame bound, so a large tool result is refused by the protocol's
+    // limit rather than by tungstenite's smaller default.
+    let mut config = WebSocketConfig::default();
+    config.max_message_size = Some(MAX_FRAME_BYTES);
+    config.max_frame_size = Some(MAX_FRAME_BYTES);
+    let (socket, response) = tokio::time::timeout(
+        HANDSHAKE_TIMEOUT,
+        connect_async_tls_with_config(url, Some(config), false, connector),
+    )
+    .await
+    .map_err(|_| Error::Protocol {
+        reason: format!("connecting to {url} took too long"),
+    })?
+    .map_err(|error| Error::Endpoint {
+        reason: format!("the WebSocket at {url}: {error}"),
+    })?;
+    Ok((socket, response))
 }
 
 /// The socket a tool server listens on without being told: the user's runtime directory,

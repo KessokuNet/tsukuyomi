@@ -548,6 +548,7 @@ async fn a_reload_swaps_the_catalog_and_host_name_live_on_a_running_socket() {
         host_name: None,
         socket: None,
         mcp: vec![mcp_config],
+        websocket: None,
     };
     reloading
         .reload_from_config(&config, Some("after".to_string()))

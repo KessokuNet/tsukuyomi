@@ -135,6 +135,7 @@ mod tests {
             host_name: None,
             socket: None,
             mcp,
+            websocket: None,
         }
     }
 

@@ -21,7 +21,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
-use stable_eyre::eyre::{Context, Result, bail};
+use stable_eyre::eyre::{Context, Result, bail, eyre};
 use tsukuyomi_store::{Auth, DEFAULT_URL, SurrealConfig};
 
 use crate::prompt::{Prompt, shipped, shipped_root, skill_dir_scopes, user_scopes};
@@ -89,17 +89,60 @@ pub struct Config {
 struct Tools {
     /// One host's socket; `TSUKUYOMI_TOOLS` wins over it.
     socket: Option<PathBuf>,
-    /// Several hosts, one `[[tools.hosts]]` table each. At most one of this and `socket`.
+    /// One host's WebSocket URL (`ws://` on loopback, `wss://` anywhere). At most one of
+    /// this and `socket`.
+    url: Option<String>,
+    /// What a `url` host's TLS trusts and presents.
+    #[serde(default)]
+    tls: ToolsTls,
+    /// Several hosts, one `[[tools.hosts]]` table each. At most one of this and
+    /// `socket`/`url`.
     #[serde(default)]
     hosts: Vec<ToolsHost>,
+}
+
+/// `[tools.tls]` or `[[tools.hosts]] tls`: paths, never the certificate or key itself.
+#[derive(Debug, Default, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ToolsTls {
+    /// The CA certificate(s) the host's certificate is checked against. Absent: the public
+    /// roots.
+    ca_file: Option<PathBuf>,
+    /// The client certificate presented to a host that asks (mTLS), with `key_file`.
+    cert_file: Option<PathBuf>,
+    /// That certificate's private key.
+    key_file: Option<PathBuf>,
+}
+
+impl ToolsTls {
+    /// Whether nothing is configured.
+    fn is_empty(&self) -> bool {
+        self.ca_file.is_none() && self.cert_file.is_none() && self.key_file.is_none()
+    }
+
+    /// The client TLS settings, refusing a certificate without its key (or the reverse).
+    fn resolve(&self, owner: &str) -> Result<tsukuyomi_toolhost::ClientTls> {
+        let tls = tsukuyomi_toolhost::ClientTls {
+            ca_file: self.ca_file.clone(),
+            cert_file: self.cert_file.clone(),
+            key_file: self.key_file.clone(),
+        };
+        tls.check().map_err(|error| eyre!("{owner}: {error}"))?;
+        Ok(tls)
+    }
 }
 
 /// One `[[tools.hosts]]` entry.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ToolsHost {
-    /// The host's socket.
-    socket: PathBuf,
+    /// The host's socket, or its WebSocket URL: one of the two.
+    socket: Option<PathBuf>,
+    /// The host's WebSocket URL, for a host reached over the network.
+    url: Option<String>,
+    /// What a `url` host's TLS trusts and presents.
+    #[serde(default)]
+    tls: ToolsTls,
     /// The prefix its tools are advertised under when several hosts are merged; the host's
     /// own greeting name when unset.
     name: Option<String>,
@@ -107,11 +150,11 @@ struct ToolsHost {
 
 /// Where one tool server is, and whether it was asked for.
 #[derive(Debug, Clone, PartialEq)]
-pub struct ToolSocket {
-    /// The socket.
-    pub path: PathBuf,
-    /// Whether someone named it — `TSUKUYOMI_TOOLS` or `[tools]` — so a socket that cannot be
-    /// reached is an error rather than a run without tools.
+pub struct ToolEndpoint {
+    /// The transport and address.
+    pub endpoint: tsukuyomi_toolhost::Endpoint,
+    /// Whether someone named it — `TSUKUYOMI_TOOLS` or `[tools]` — so an endpoint that cannot
+    /// be reached is an error rather than a run without tools.
     pub named: bool,
     /// The configured name of the host, when the entry gave one: what its tools are prefixed
     /// with in a merged catalog. Unset, the host's greeting name decides.
@@ -1329,10 +1372,10 @@ impl Config {
         Ok(Some(token))
     }
 
-    /// Where the tool servers are: `TSUKUYOMI_TOOLS` (one socket, or several separated by
-    /// `:`), then `[[tools.hosts]]`, then `[tools] socket`, then the socket a
-    /// `tsukuyomi-toolserver` serves when told nothing.
-    pub fn tool_hosts(&self) -> Result<Vec<ToolSocket>> {
+    /// Where the tool servers are: `TSUKUYOMI_TOOLS` (sockets separated by `:`, or WebSocket
+    /// URLs separated by `,`), then `[[tools.hosts]]`, then `[tools] socket`/`url`, then
+    /// the socket a `tsukuyomi-toolserver` serves when told nothing.
+    pub fn tool_hosts(&self) -> Result<Vec<ToolEndpoint>> {
         self.tool_hosts_with(
             &|name| std::env::var(name).ok(),
             tsukuyomi_toolhost::default_socket(),
@@ -1344,47 +1387,107 @@ impl Config {
         &self,
         env: &dyn Fn(&str) -> Option<String>,
         default: PathBuf,
-    ) -> Result<Vec<ToolSocket>> {
+    ) -> Result<Vec<ToolEndpoint>> {
         if let Some(exported) = env("TSUKUYOMI_TOOLS").filter(|hosts| !hosts.is_empty()) {
-            let hosts: Vec<ToolSocket> = exported
-                .split(':')
-                .filter(|socket| !socket.is_empty())
-                .map(|socket| ToolSocket {
-                    path: PathBuf::from(socket),
-                    named: true,
-                    name: None,
-                })
-                .collect();
+            // A value with a scheme is URLs, comma-separated because a URL itself has
+            // colons; anything else is the socket list it has always been.
+            let hosts: Vec<ToolEndpoint> = if exported.contains("://") {
+                let tls = self.tools.tls.resolve("[tools.tls]")?;
+                exported
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|url| !url.is_empty())
+                    .map(|url| ToolEndpoint {
+                        endpoint: tsukuyomi_toolhost::Endpoint::WebSocket {
+                            url: url.to_string(),
+                            tls: tls.clone(),
+                        },
+                        named: true,
+                        name: None,
+                    })
+                    .collect()
+            } else {
+                exported
+                    .split(':')
+                    .filter(|socket| !socket.is_empty())
+                    .map(|socket| ToolEndpoint {
+                        endpoint: tsukuyomi_toolhost::Endpoint::Unix(PathBuf::from(socket)),
+                        named: true,
+                        name: None,
+                    })
+                    .collect()
+            };
             if !hosts.is_empty() {
                 return Ok(hosts);
             }
         }
-        if self.tools.socket.is_some() && !self.tools.hosts.is_empty() {
+        if self.tools.socket.is_some() && self.tools.url.is_some() {
+            bail!("[tools] names both socket and url; give one");
+        }
+        if (self.tools.socket.is_some() || self.tools.url.is_some()) && !self.tools.hosts.is_empty()
+        {
             bail!(
-                "[tools] names both socket and hosts; give one, or list every host under \
-                 [[tools.hosts]]"
+                "[tools] names both a single host and hosts; give one, or list every host \
+                 under [[tools.hosts]]"
             );
         }
         if !self.tools.hosts.is_empty() {
-            return Ok(self
+            return self
                 .tools
                 .hosts
                 .iter()
-                .map(|host| ToolSocket {
-                    path: host.socket.clone(),
-                    named: true,
-                    name: host.name.clone(),
+                .map(|host| {
+                    let endpoint = match (&host.socket, &host.url) {
+                        (Some(socket), None) => {
+                            if !host.tls.is_empty() {
+                                bail!(
+                                    "[[tools.hosts]] names tls settings for the socket {}; \
+                                     tls is for a url host",
+                                    socket.display()
+                                );
+                            }
+                            tsukuyomi_toolhost::Endpoint::Unix(socket.clone())
+                        }
+                        (None, Some(url)) => tsukuyomi_toolhost::Endpoint::WebSocket {
+                            url: url.clone(),
+                            tls: host.tls.resolve(&format!("[[tools.hosts]] {url}"))?,
+                        },
+                        (Some(_), Some(_)) => {
+                            bail!("[[tools.hosts]] names both socket and url; give one")
+                        }
+                        (None, None) => {
+                            bail!("[[tools.hosts]] names neither socket nor url; give one")
+                        }
+                    };
+                    Ok(ToolEndpoint {
+                        endpoint,
+                        named: true,
+                        name: host.name.clone(),
+                    })
                 })
-                .collect());
+                .collect();
+        }
+        if let Some(url) = &self.tools.url {
+            return Ok(vec![ToolEndpoint {
+                endpoint: tsukuyomi_toolhost::Endpoint::WebSocket {
+                    url: url.clone(),
+                    tls: self.tools.tls.resolve("[tools.tls]")?,
+                },
+                named: true,
+                name: None,
+            }]);
+        }
+        if !self.tools.tls.is_empty() {
+            bail!("[tools] names tls settings without a url host; tls is for a url host");
         }
         Ok(match &self.tools.socket {
-            Some(socket) => vec![ToolSocket {
-                path: socket.clone(),
+            Some(socket) => vec![ToolEndpoint {
+                endpoint: tsukuyomi_toolhost::Endpoint::Unix(socket.clone()),
                 named: true,
                 name: None,
             }],
-            None => vec![ToolSocket {
-                path: default,
+            None => vec![ToolEndpoint {
+                endpoint: tsukuyomi_toolhost::Endpoint::Unix(default),
                 named: false,
                 name: None,
             }],
@@ -1819,8 +1922,8 @@ mod tests {
             config("")
                 .tool_hosts_with(&env(&[]), default.clone())
                 .expect("the default"),
-            [ToolSocket {
-                path: default.clone(),
+            [ToolEndpoint {
+                endpoint: tsukuyomi_toolhost::Endpoint::Unix(default.clone()),
                 named: false,
                 name: None,
             }]
@@ -1829,13 +1932,19 @@ mod tests {
         assert_eq!(
             file.tool_hosts_with(&env(&[]), default.clone())
                 .expect("one host")[0]
-                .path,
-            PathBuf::from("/srv/tools.sock")
+                .endpoint,
+            tsukuyomi_toolhost::Endpoint::Unix(PathBuf::from("/srv/tools.sock"))
         );
         let exported = file
             .tool_hosts_with(&env(&[("TSUKUYOMI_TOOLS", "/x.sock:/y.sock")]), default)
             .expect("the environment wins");
-        let paths: Vec<&Path> = exported.iter().map(|host| host.path.as_path()).collect();
+        let paths: Vec<&Path> = exported
+            .iter()
+            .map(|host| match &host.endpoint {
+                tsukuyomi_toolhost::Endpoint::Unix(path) => path.as_path(),
+                other => panic!("a socket was expected, got {other}"),
+            })
+            .collect();
         assert_eq!(paths, [Path::new("/x.sock"), Path::new("/y.sock")]);
         assert!(exported.iter().all(|host| host.named));
     }
@@ -1850,13 +1959,13 @@ mod tests {
                 .tool_hosts_with(&env(&[]), PathBuf::from("/default.sock"))
                 .expect("two hosts"),
             [
-                ToolSocket {
-                    path: PathBuf::from("/a.sock"),
+                ToolEndpoint {
+                    endpoint: tsukuyomi_toolhost::Endpoint::Unix(PathBuf::from("/a.sock")),
                     named: true,
                     name: Some("alpha".to_string()),
                 },
-                ToolSocket {
-                    path: PathBuf::from("/b.sock"),
+                ToolEndpoint {
+                    endpoint: tsukuyomi_toolhost::Endpoint::Unix(PathBuf::from("/b.sock")),
                     named: true,
                     name: None,
                 },
@@ -1868,9 +1977,68 @@ mod tests {
             .tool_hosts_with(&env(&[]), PathBuf::from("/default.sock"))
             .expect_err("two ways to say it");
         assert!(
-            error.to_string().contains("both socket and hosts"),
+            error.to_string().contains("both a single host and hosts"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn a_tool_host_may_be_a_websocket_url_with_its_tls_paths() {
+        let file = config(
+            "[tools]\nurl = \"wss://kikuri.example:7430\"\n\n[tools.tls]\nca_file = \"/ca.pem\"\ncert_file = \"/bot.pem\"\nkey_file = \"/bot.key\"\n",
+        );
+        let hosts = file
+            .tool_hosts_with(&env(&[]), PathBuf::from("/default.sock"))
+            .expect("one websocket host");
+        assert_eq!(
+            hosts,
+            [ToolEndpoint {
+                endpoint: tsukuyomi_toolhost::Endpoint::WebSocket {
+                    url: "wss://kikuri.example:7430".to_string(),
+                    tls: tsukuyomi_toolhost::ClientTls {
+                        ca_file: Some(PathBuf::from("/ca.pem")),
+                        cert_file: Some(PathBuf::from("/bot.pem")),
+                        key_file: Some(PathBuf::from("/bot.key")),
+                    },
+                },
+                named: true,
+                name: None,
+            }]
+        );
+        // A scheme in the environment value is URLs, comma-separated; sockets keep
+        // their colon list.
+        let exported = file
+            .tool_hosts_with(
+                &env(&[("TSUKUYOMI_TOOLS", "wss://a.example, ws://127.0.0.1:9")]),
+                PathBuf::from("/default.sock"),
+            )
+            .expect("two urls");
+        assert_eq!(exported.len(), 2);
+        // A host's own table carries its TLS, too.
+        let per_host = config(
+            "[[tools.hosts]]\nurl = \"wss://a.example\"\nname = \"a\"\n\n[tools.hosts.tls]\nca_file = \"/a-ca.pem\"\n",
+        );
+        let hosts = per_host
+            .tool_hosts_with(&env(&[]), PathBuf::from("/default.sock"))
+            .expect("one host with its own tls");
+        assert_eq!(
+            hosts[0].endpoint,
+            tsukuyomi_toolhost::Endpoint::WebSocket {
+                url: "wss://a.example".to_string(),
+                tls: tsukuyomi_toolhost::ClientTls {
+                    ca_file: Some(PathBuf::from("/a-ca.pem")),
+                    ..tsukuyomi_toolhost::ClientTls::default()
+                },
+            }
+        );
+        // A certificate without its key is refused rather than half-applied.
+        let half = config(
+            "[tools]\nurl = \"wss://kikuri.example\"\n\n[tools.tls]\ncert_file = \"/bot.pem\"\n",
+        );
+        let error = half
+            .tool_hosts_with(&env(&[]), PathBuf::from("/default.sock"))
+            .expect_err("a certificate without a key");
+        assert!(error.to_string().contains("key_file"), "{error}");
     }
 
     #[test]

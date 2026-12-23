@@ -39,6 +39,21 @@ pub enum Error {
     /// A frame could not be serialized.
     #[error("json: {0}")]
     Json(#[from] serde_json::Error),
+
+    /// TLS could not be set up: a certificate or key that does not read, or settings that
+    /// cannot both be true.
+    #[error("tls: {reason}")]
+    Tls {
+        /// Why, with the file named when one is at fault.
+        reason: String,
+    },
+
+    /// The endpoint cannot be used: not a WebSocket URL, or a plaintext one off loopback.
+    #[error("the tool host endpoint: {reason}")]
+    Endpoint {
+        /// Why.
+        reason: String,
+    },
 }
 
 /// A result of the client.

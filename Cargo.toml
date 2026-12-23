@@ -108,6 +108,16 @@ mockall = "0.14"
 stable-eyre = "0.2"
 thiserror = "2.0.17"
 tokio = { version = "1.48", features = ["macros", "rt-multi-thread", "io-util", "net", "fs", "sync", "time", "process"] }
+# The tool wire's network transport: the same NDJSON frames, one WebSocket message each,
+# over ws:// (loopback only) or wss:// with mTLS. tungstenite is the frame layer under
+# tokio-tungstenite; tokio-rustls terminates TLS on the serving end.
+tokio-tungstenite = "0.29"
+tokio-rustls = "0.26"
+rustls-pemfile = "2"
+webpki-roots = "0.26"
+url = "2"
+# Test certificates for the mTLS suites, generated per run rather than committed.
+rcgen = "0.14"
 tracing = "0.1"
 tracing-core = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

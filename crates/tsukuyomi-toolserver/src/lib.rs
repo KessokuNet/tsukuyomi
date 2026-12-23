@@ -4,11 +4,11 @@
 //! each call the model makes; [`tsukuyomi_toolhost`] is one such host, reached over a unix
 //! socket, and this crate is the other end of that wire — plus the tools themselves.
 //!
-//! # One protocol, two transports
+//! # One protocol, three transports
 //!
 //! The frames are [`tsukuyomi_toolhost::protocol`]'s, not a copy: the client crate holds
 //! the one definition of the wire and this crate serves it, so the two ends cannot drift
-//! apart without the compiler noticing. Two transports carry it, with the same framing:
+//! apart without the compiler noticing. Three transports carry it, with the same framing:
 //!
 //! * **a unix socket**, `--socket PATH` (the default), mode 0600, beside a token file
 //!   `<socket>.token` mode 0600 that the first frame must carry. A socket in a directory
@@ -18,6 +18,9 @@
 //!   `ssh <host> tsukuyomi-toolserver --stdio`. The framing is identical; there is no
 //!   token, because ssh has already decided who is on the other end, and the socket is
 //!   one process's stdin and stdout.
+//! * **WebSocket over TCP**, `--websocket ADDR` or `[websocket] listen`: one frame per
+//!   message. It is TLS with a client certificate required (mTLS, `[websocket.tls]`),
+//!   because this wire runs the caller's commands on this machine.
 //!
 //! # The greeting carries the catalog
 //!
@@ -69,10 +72,11 @@ pub mod mask;
 pub mod mcp;
 pub mod oauth;
 pub mod server;
+pub mod tls;
 pub mod tools;
 
-pub use config::Config;
-pub use mask::Masker;
+pub use config::{Config, WebSocketConfig, WebSocketTls};
 pub use env::Env;
+pub use mask::Masker;
 pub use server::{HANDSHAKE_TIMEOUT, Server, TOOL_COMMANDS, commands};
 pub use tools::{Registry, Session, ToolError};

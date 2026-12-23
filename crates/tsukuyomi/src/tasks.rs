@@ -87,14 +87,17 @@ pub struct TaskTools {
     /// resumed by another) stops by settling its row.
     running: Arc<Mutex<HashMap<String, tokio::task::AbortHandle>>>,
     /// Steers handed to the tasks running in this process, by id: the reply
-    /// slots of the messages [`steer`](TaskTools::steer) asked the hub with.
-    /// An entry exists only while the runner loop may still accept steers
-    /// for that task — created in `run`, before the runner spawns, and
-    /// removed when the runner's turns end (the final drain in
-    /// `next_steer_slot` takes this lock, which is what closes the
-    /// end-of-task race) and in `stop_tree`. A slot that resolved was
+    /// slots of the messages [`steer`](TaskTools::steer) asked the hub with
+    /// — the local fast path. An entry exists only while the runner loop
+    /// may still accept steers for that task — created in `run`, before the
+    /// runner spawns, and removed when the runner's turns end (the final
+    /// drain in `next_steer_slot` takes this lock, which is what closes
+    /// the end-of-task race) and in `stop_tree`. A slot that resolved was
     /// taken by a turn that has finished; a pending one is a continuation
-    /// the runner awaits instead of settling.
+    /// the runner awaits instead of settling. No entry here with a working
+    /// row means the task is owned elsewhere (or not yet resumed here), so
+    /// a steer is persisted as a `task_steer` row (0032) and the owning
+    /// process's clock tick delivers it (see `clock.rs`).
     steers: Arc<tokio::sync::Mutex<HashMap<String, Vec<oneshot::Receiver<Reply>>>>>,
 }
 
@@ -195,7 +198,7 @@ impl TaskTools {
              steer: sends a message to a running task (message: what to say); it \
              reads it at its next step boundary and keeps working on the same \
              conversation and work, instead of stopping it and starting fresh — \
-             only a running task can be steered. \
+             only a running task can be steered, whichever process started it. \
              revive: runs an ended task again (task: its ID) — a finished, \
              failed or stopped task can be revived with its id, never a running \
              one. It runs again in its own conversation from its brief, resuming \
@@ -693,37 +696,19 @@ impl TaskTools {
         self.stop_tree(id).await
     }
 
-    /// Steer a running task: hand `message` to its live turn, framed, and
-    /// answer the task's row at once — a steer never waits for the task's
-    /// answer. The turn reads it at its next step boundary; what the turn
-    /// does not take, the runner awaits as a continuation turn before
-    /// settling (see `run_task`).
-    ///
-    /// The one delivery path, for the `task` tool's steer action and the
-    /// wire's `message/send` carrying a `taskId`. Refused, never silently
-    /// continued, when the task has ended or is not running in this
-    /// process: the row check names an ended task, and the steers entry —
-    /// created in `run`, removed by the runner's final drain and here in
-    /// `stop_tree` — is the live check. Registering the reply slot takes
-    /// the steers lock and holds it across the hub ask that enqueues the
-    /// message: the turn's progress never needs that lock, so a full hub
-    /// queue cannot deadlock on it, and the runner's drain blocks only
-    /// until its own drain. A steer therefore either registers before
-    /// the drain (and is taken or continued) or finds no entry and is
-    /// refused before anything is enqueued — no orphan turn in the
-    /// task's conversation either way.
-    pub async fn steer(&self, id: &str, mut message: Message) -> Result<Task> {
-        let task = self
-            .store
-            .task(id)
-            .await?
-            .ok_or_else(|| Error::Tool(format!("no task `{id}`")))?;
-        if task.outcome.is_some() || matches!(task.state.as_str(), "done" | "failed" | "stopped") {
-            return Err(Error::Tool(format!(
-                "task {id} has ended ({}): a steered message cannot reach it; start a new task",
-                task.state
-            )));
-        }
+    /// Hand `message` to `task`'s live turn in this process, framed, and
+    /// register its reply slot — the local delivery both entry points
+    /// share: [`steer`](TaskTools::steer) when the task runs here, and
+    /// [`deliver_pending_steers`](TaskTools::deliver_pending_steers) when
+    /// this process owns a steer written elsewhere. Registering the slot
+    /// takes the steers lock and holds it across the hub ask that enqueues
+    /// the message: the turn's progress never needs that lock, so a full
+    /// hub queue cannot deadlock on it, and the runner's drain blocks only
+    /// until its own drain. A steer therefore either registers before the
+    /// drain (and is taken or continued) or finds no entry — an internal
+    /// refusal [`steer`](TaskTools::steer) turns into the durable path,
+    /// never an orphan turn in the task's conversation either way.
+    async fn deliver_local(&self, task: &Task, mut message: Message) -> Result<()> {
         let inbox = self.inbox()?;
         // Framed like a chat arrival the driver hands a running turn
         // (`[arrived while you worked]`): the steer marker goes first,
@@ -734,12 +719,13 @@ impl TaskTools {
         if message.message_id.is_none() {
             message.message_id = Some(crate::id().to_string());
         }
-        message.task_id = Some(id.to_string());
+        message.task_id = Some(task.id.clone());
         message.context_id = Some(ContextId::from(task.context.clone()));
         let mut steers = self.steers.lock().await;
-        let entry = steers.get_mut(id).ok_or_else(|| {
+        let entry = steers.get_mut(&task.id).ok_or_else(|| {
             Error::Tool(format!(
-                "task {id} is not running in this process, so no live turn can be steered; stopping it and starting a new task is the path"
+                "task {} is not running in this process, so no live turn can be steered here",
+                task.id
             ))
         })?;
         let slot = inbox
@@ -747,7 +733,117 @@ impl TaskTools {
             .await
             .map_err(|error| Error::Tool(error.to_string()))?;
         entry.push(slot);
+        Ok(())
+    }
+
+    /// Steer a running task: hand `message` to its live turn and answer the
+    /// task's row at once — a steer never waits for the task's answer. The
+    /// turn reads it at its next step boundary; what the turn does not
+    /// take, the runner awaits as a continuation turn before settling
+    /// (see `run_task`).
+    ///
+    /// The one delivery entry, for the `task` tool's steer action and the
+    /// wire's `message/send` carrying a `taskId`. When the task runs in
+    /// this process ([`deliver_local`](TaskTools::deliver_local)) the hub
+    /// ask is the delivery, parts and all. When it does not — its runner is
+    /// in another process sharing this store, or not yet resumed here —
+    /// the steer lands as a durable `task_steer` row (0032) the owning
+    /// process's clock delivers (`deliver_pending_steers`); cross-process
+    /// steers carry text only, file/data parts degrading to their text
+    /// projection. Refused, never silently continued, only when the task
+    /// has ended: absence of a local entry with a working row now means
+    /// "owned elsewhere (or not yet resumed)", not a refusal.
+    pub async fn steer(&self, id: &str, message: Message) -> Result<Task> {
+        let task = self
+            .store
+            .task(id)
+            .await?
+            .ok_or_else(|| Error::Tool(format!("no task `{id}`")))?;
+        if task.ended() {
+            return Err(Error::Tool(format!(
+                "task {} has ended ({}): a steered message cannot reach it; start a new task",
+                task.id, task.state
+            )));
+        }
+        // Captured before the message may move into the local path: the
+        // durable row carries exactly this text.
+        let text = message.text();
+        let local = self.inbox().is_ok() && self.steers.lock().await.contains_key(&task.id);
+        if local {
+            // Peeked, then delivered: deliver_local re-takes the locks
+            // itself, so the entry may vanish between the peek and the
+            // delivery (the runner's final drain). That rare race falls
+            // through to the durable path below, with the pre-captured
+            // text, rather than refusing a task that is still working.
+            match self.deliver_local(&task, message).await {
+                Ok(()) => return Ok(task),
+                Err(error) if error.to_string().contains("not running in this process") => {}
+                Err(error) => return Err(error),
+            }
+        }
+        self.store.steer(&task.id, &text).await?;
         Ok(task)
+    }
+
+    /// Deliver the pending cross-process steers this process owns, claimed
+    /// one by one so exactly one owner delivers each. Called on the
+    /// clock's tick (`clock.rs`); answers how many were delivered. A read
+    /// of the pending rows that itself fails propagates — the caller logs
+    /// it and the next tick retries — while one bad row never blocks the
+    /// rest of the batch.
+    pub async fn deliver_pending_steers(&self) -> Result<usize> {
+        let pending = self.store.pending_steers(32).await?;
+        let mut delivered = 0usize;
+        for steer in &pending {
+            if !self.steers.lock().await.contains_key(&steer.task) {
+                // Not running here: another process owns it and leaves it
+                // pending — unless the task is gone or ended, in which case
+                // no owner will ever take it and it is dropped here.
+                match self.store.task(&steer.task).await {
+                    Ok(None) => {
+                        let _ = self.store.drop_steer(&steer.id).await;
+                    }
+                    Ok(Some(task)) if task.ended() => {
+                        let _ = self.store.drop_steer(&steer.id).await;
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            // Running here: claim it across processes first; losing the
+            // race means another owner took it, and it is not ours to read.
+            match self.store.claim_steer(&steer.id).await {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(error) => {
+                    tracing::warn!(%error, task = %steer.task, steer = %steer.id, "a pending task steer could not be claimed");
+                    continue;
+                }
+            }
+            let task = match self.store.task(&steer.task).await {
+                Ok(Some(task)) if !task.ended() => task,
+                _ => {
+                    let _ = self.store.drop_steer(&steer.id).await;
+                    continue;
+                }
+            };
+            match self
+                .deliver_local(&task, Message::say(steer.text.clone()))
+                .await
+            {
+                Ok(()) => delivered += 1,
+                Err(error) => {
+                    // Claimed but not handed over: the runner drained its
+                    // entry between the peek and the ask, or the hub refused.
+                    // The task is still working, so the steer goes back to
+                    // pending for the next tick instead of being lost; only
+                    // an ended task's steer is dropped.
+                    tracing::warn!(%error, task = %steer.task, steer = %steer.id, "a pending task steer could not be delivered; it stays pending");
+                    let _ = self.store.requeue_steer(&steer.id).await;
+                }
+            }
+        }
+        Ok(delivered)
     }
 
     async fn stop_tree(&self, id: &str) -> Result<Task> {

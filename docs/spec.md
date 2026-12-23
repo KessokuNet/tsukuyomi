@@ -90,8 +90,9 @@ executes JSON calls; `RunStore` loads and saves a conversation's checkpoint/hist
 The loop must remain testable with a stub model and a counting tool, without a network.
 
 Assembly belongs to `tsukuyomi`, because only the program should need to know all those
-parts at once. `Parts::open` currently opens the older SurrealDB store and a socket tool host
-behind `CodeModeHost`; it does not construct a model. A native surface should drive that
+parts at once. `Parts::open` currently opens the older SurrealDB store and a tool host
+(a unix socket, or a WebSocket when the caller names one) behind `CodeModeHost`; it does not
+construct a model. A native surface should drive that
 same loop, not invent a second one. The A2A and `/v1` implementation lives in `tsukuyomi`
 today (`wire.rs`, `platforms/a2a.rs`, `platforms/openai.rs`); whether it moves to a crate of
 its own is not settled here.
@@ -290,8 +291,15 @@ continuation.
 A running child can be steered instead of stopped and restarted: a message naming it lands
 in its conversation — read mid-turn at its next step boundary when the turn takes it, or
 awaited by its runner as a continuation turn when it does not — and the child keeps working
-with its conversation and work intact. An ended child is refused a steered message outright;
-none is ever silently continued in its conversation.
+with its conversation and work intact. That holds whichever process runs the child: a steer
+naming a task whose runner is in another process sharing the store (or not yet resumed here)
+lands as a durable `task_steer` row (0032), and the owning process's clock delivers it into
+its hub on a tick — mid-turn at the next step boundary when the turn takes it, else a
+continuation turn, the same two fates as a local steer. Cross-process steers carry text only:
+file/data parts degrade to their text projection, as mid-turn steers already do. An ended
+child is refused a steered message outright; none is ever silently continued in its
+conversation, its pending steers are dropped at settle, and a steer that reaches an ended
+task is dropped, never delivered.
 
 A2A cancellation targets the child. The intended run stop lands at a step boundary, after
 the current model call or tool batch; it must not report that an irreversible tool action was
@@ -711,20 +719,28 @@ protocol 1, newline-delimited JSON: `hello`/`welcome` or `bye`, numbered `call`/
 catalogue; `tool.list` is the fallback, and `tool.call` carries a name and JSON arguments.
 The shared wire definition is in `tsukuyomi-toolhost`, used by both ends rather than copied.
 
-The server supports a Unix socket with a token in `<socket>.token` (both mode 0600), and
-stdio suitable for `ssh <host> tsukuyomi-toolserver --stdio`; SSH is the authentication in
-that mode. A trusted connection carries cwd, bot and shell environment. Those are execution
-context, not a filesystem sandbox. The built-ins are `read`, `write`, `edit`, `grep`, `find`
-and `bash`, with the established arguments/results and documented differences: exact-only edit,
-no image resizing, glob walking rather than `fd`, and streamed shell output with truncation
-and a spill file. The server also serves the environment RPC, including files, readers,
+The server supports a Unix socket with a token in `<socket>.token` (both mode 0600), stdio
+suitable for `ssh <host> tsukuyomi-toolserver --stdio` (SSH is the authentication in that
+mode), and the same wire over WebSocket on TCP. The WebSocket listener is mutual TLS: the
+host presents `[websocket.tls]`'s certificate and requires a client certificate signed by
+`client_ca_file`, and the caller's `[tools.tls]` (or a `[[tools.hosts]]` entry's `tls`)
+names the CA it checks the host against and the certificate and key it presents. The
+client certificate is the authorization; one that is missing or signed by another CA fails
+the handshake before a frame crosses. The client refuses a plaintext `ws://` endpoint
+unless it is loopback; the shipped toolserver never serves one. A trusted connection
+carries cwd, bot and shell environment. Those are execution context, not a filesystem
+sandbox. The built-ins are `read`, `write`, `edit`, `grep`, `find` and `bash`, with the
+established arguments/results and documented differences: exact-only edit, no image
+resizing, glob walking rather than `fd`, and streamed shell output with truncation and a
+spill file. The server also serves the environment RPC, including files, readers,
 commands and polled watches, so it is usable independently of the rewrite.
 
 The server can execute calls concurrently; `SocketToolHost` serialises access to its
 connection and the current driver executes batches sequentially. A bot may reach several
 servers, each on its own socket and token: `MultiToolHost` merges their catalogs, prefixes
-every tool with its host's name when there is more than one, and routes each call back to
-the host that served it. Do not infer parallel agent tool batches from the server's
+every tool with its host's name when there is more than one (`<host>__<tool>`; `__` because
+an MCP tool already carries one dot, and a provider may accept at most one), and routes each
+call back to the host that served it. Do not infer parallel agent tool batches from the server's
 concurrency. The current toolhost client discards
 `event` frames and returns only the completed result, so the server's shell-output stream
 does not yet reach the driver. Forwarding progress into a native surface needs another
@@ -781,8 +797,8 @@ today are not yet a complete bot-definition format:
 | webhook wake | `[webhook]` present (the section is the opt-in, as with `[discord]`) and a bearer token named by `env` or `file`; no listen of its own — `/wake` is served on the `[a2a]` listener, behind the webhook token, not the A2A one; absent section, no endpoint; a tokenless endpoint on a non-loopback shared address is refused (the `[a2a]` rule), and a section with no `[a2a]` listen to share is refused at start. `POST /wake` inserts a `webhook`-reason wake for the named place and answers `202` with its id |
 | provider token | where the token is, never the token: `env = "VAR"` for a variable, `file = "/path"` for a file another program keeps it in — one of the two, never both, and a provider that reaches an endpoint and names neither is refused rather than guessed at |
 | database auth | `SURREALDB_AUTH` or `SURREAL_AUTH`, and never the config file: the file is committed; the HTTP path accepts Basic/Bearer forms, the typed root-sign-in path does not yet accept Bearer tokens; a root sign-in token lives one hour (no server flag extends it, and the SDK has no per-request-Basic path for RPC sessions), so `typed::connect` re-signs-in every 15 minutes in the background — inside `connect`, on a timer no caller owns (the 2026-12-14 incident: untouched, every store call 401s from ~63 minutes after start) |
-| toolserver settings | `--config`, or `$XDG_CONFIG_HOME/tsukuyomi/toolserver.toml` (falling back under `~/.config`), with host name, socket and host-local MCP definitions; in socket mode the file is re-read live on `SIGWINCH`/`SIGHUP` (see Reloading) |
-| tool transport | `--socket` or `--stdio`; with `XDG_RUNTIME_DIR`, the server defaults to `tsukuyomi-tools.sock` there |
+| toolserver settings | `--config`, or `$XDG_CONFIG_HOME/tsukuyomi/toolserver.toml` (falling back under `~/.config`), with host name, socket, `[websocket] listen` and `[websocket.tls]` (certificate, key, client CA), and host-local MCP definitions; in socket and WebSocket mode the file is re-read live on `SIGWINCH`/`SIGHUP` (see Reloading) |
+| tool transport | `--socket`, `--stdio` or `--websocket ADDR` (the config's `[websocket] listen` when the flag is unset); with `XDG_RUNTIME_DIR`, the unix server defaults to `tsukuyomi-tools.sock` there. The client side names a socket, or a `url` with `[tools.tls]` (`ca_file`, `cert_file`, `key_file`), under `[tools]`/`[[tools.hosts]]`; `TSUKUYOMI_TOOLS` is colon-separated sockets, or comma-separated URLs when the value carries a scheme |
 | ACP bridge | `TSUKUYOMI_POTS_URL`, `TSUKUYOMI_POTS_TOKEN`, prefix/room/timeout and `TSUKUYOMI_TOOLS`, with corresponding flags |
 | `tsk` client | `--url`/`TSK_URL` (default `http://127.0.0.1:7420`) and `--token`/`TSK_TOKEN`, flags winning; `ask`'s context defaults to `$USER` (else `tsk`), the ACP shim's to the working directory |
 

@@ -5,9 +5,10 @@
 //! `SURREALDB_AUTH`; a skip is not a pass. This lives outside
 //! `tests/tasks.rs` because that suite is a deliberately disabled
 //! timing suite (`#![cfg(any())]`) — a regression test there would
-//! never run. The spawned-parent, parent-wake and revive scenarios
-//! below share this harness, each on its own database (`tasks_parent`,
-//! `tasks_wake`, `tasks_revive`) so they may run beside the resume one.
+//! never run. The spawned-parent, parent-wake, revive and
+//! cross-process-steer scenarios below share this harness, each on its
+//! own database (`tasks_parent`, `tasks_wake`, `tasks_revive`,
+//! `tasks_xsteer`) so they may run beside the resume one.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,7 +17,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use rig_core::completion::CompletionRequest;
 use serde_json::json;
-use tsukuyomi::channels::Hub;
+use tsukuyomi::channels::{Hub, Message};
 use tsukuyomi::offline::{ANSWER, NoteToolHost, OfflineModel};
 use tsukuyomi::schema;
 use tsukuyomi::tasks::TaskTools;
@@ -496,4 +497,152 @@ async fn a_dead_task_can_be_revived_and_wakes_its_parent_again() {
     );
 
     let _ = hub.shutdown().await;
+}
+
+/// A model whose first call blocks on a gate: it signals it was entered,
+/// waits until the test opens the gate, then answers from the request —
+/// "turned north" once the history carries the steer, and otherwise another
+/// `note` tool call, so every tool batch gives the driver another steer
+/// boundary to take the steer at (a bounded number, so a steer that never
+/// arrives fails the wait instead of looping for ever). The gate is what
+/// lets a second process steer the task while its first model call is still
+/// in flight.
+struct GatedModel {
+    entered: Arc<AtomicBool>,
+    gate: tokio::sync::watch::Receiver<bool>,
+    batches: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait]
+impl Model for GatedModel {
+    async fn complete(&self, request: CompletionRequest) -> tsukuyomi_core::Result<ModelReply> {
+        self.entered.store(true, Ordering::SeqCst);
+        let mut gate = self.gate.clone();
+        let _ = gate.wait_for(|open| *open).await;
+        let history: String = request
+            .chat_history
+            .iter()
+            .map(|message| serde_json::to_string(&**message).unwrap_or_default())
+            .collect::<Vec<_>>()
+            .join("\n");
+        if history.contains("head north") {
+            return Ok(ModelReply::text("turned north"));
+        }
+        let batch = self.batches.fetch_add(1, Ordering::SeqCst);
+        if batch < 20 {
+            return ModelReply::tool_call(
+                format!("call-{batch}"),
+                "note",
+                serde_json::json!({ "text": format!("waiting for the steer ({batch})") }),
+            );
+        }
+        Ok(ModelReply::text(ANSWER))
+    }
+}
+
+/// The cross-process steer regression, pinned: `TaskTools::steer` refused
+/// "task {id} is not running in this process" whenever the task's runner
+/// was not in the calling process, even though the task row was `working`
+/// and its owner was alive. A task running in a different process sharing
+/// the store must be steerable: the steerer writes a durable `task_steer`
+/// row, the owner's clock delivery (`deliver_pending_steers`) hands it to
+/// the live turn, and the task answers with the steer taken — while a
+/// steer to the now-ended task is still refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_task_running_in_another_process_can_be_steered() {
+    let Some((store, tasks)) = live("tasks_xsteer").await else {
+        return;
+    };
+    let entered = Arc::new(AtomicBool::new(false));
+    let (gate_tx, gate_rx) = tokio::sync::watch::channel(false);
+    let gated: Arc<dyn Model> = Arc::new(GatedModel {
+        entered: Arc::clone(&entered),
+        gate: gate_rx,
+        batches: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let (_owner_scratch, owner_tools, owner_hub) = rig(store.clone(), &tasks, gated).await;
+
+    let started = owner_tools
+        .start(
+            Some("discord:#xsteer"),
+            "Write one note.",
+            None,
+            "offline/offline",
+        )
+        .await
+        .expect("started");
+
+    // Bounded-poll until the owner is inside its first model call and the
+    // row reads working: the steer below is sent at a task that is alive
+    // but whose runner this second process does not hold.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let row = tasks.task(&started.id).await.expect("read");
+        let working = row.is_some_and(|task| task.state == "working");
+        if entered.load(Ordering::SeqCst) && working {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the task never entered its model call working within 10s"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // The steerer: a second runner over the same store tasks handle, its
+    // own hub never asked for this task — as another process sharing the
+    // store would be.
+    let offline: Arc<dyn Model> = Arc::new(OfflineModel);
+    let (_steerer_scratch, steerer_tools, steerer_hub) = rig(store.clone(), &tasks, offline).await;
+    steerer_tools
+        .steer(&started.id, Message::say("head north instead"))
+        .await
+        .expect("a task working in another process can be steered");
+    let pending = tasks.pending_steers(10).await.expect("pending steers");
+    assert!(
+        pending
+            .iter()
+            .any(|steer| steer.task == started.id && steer.text == "head north instead"),
+        "the steer landed as a durable pending row: {pending:?}"
+    );
+
+    // The owner claims and delivers it into its live turn.
+    assert_eq!(
+        owner_tools
+            .deliver_pending_steers()
+            .await
+            .expect("delivered"),
+        1
+    );
+
+    gate_tx.send(true).expect("the gate opens");
+    let waited = ToolHost::execute(
+        &*owner_tools,
+        "task",
+        &json!({ "action": "wait", "tasks": [started.id.clone()], "seconds": 30 }),
+    )
+    .await
+    .expect("waited");
+    let waited_text = waited.as_str().expect("wait text");
+    assert!(
+        waited_text.contains("turned north"),
+        "the task took the cross-process steer: {waited_text}"
+    );
+
+    let pending = tasks.pending_steers(10).await.expect("pending steers");
+    assert!(
+        !pending.iter().any(|steer| steer.task == started.id),
+        "no steer is left pending for the ended task: {pending:?}"
+    );
+    let refused = steerer_tools
+        .steer(&started.id, Message::say("head north again"))
+        .await
+        .expect_err("an ended task is refused a steer");
+    assert!(
+        refused.to_string().contains("ended"),
+        "the refusal names the end: {refused}"
+    );
+
+    let _ = owner_hub.shutdown().await;
+    let _ = steerer_hub.shutdown().await;
 }

@@ -25,6 +25,13 @@ use tsukuyomi_store::{SurrealConfig, TypedRunStore, typed};
 const NAMESPACE: &str = "tsukuyomi_typetest";
 const DATABASE: &str = "typed_runs";
 
+/// One test at a time on the shared scratch database: every test here
+/// removes and recreates `typed_runs`, so run in parallel one drops the
+/// tables the other is using (the first live CI run showed exactly that:
+/// `The table 'conversation' does not exist`, and a schema-sync
+/// transaction conflict). Held for a test's whole body.
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// The scratch database's address, or `None` when there is no credential to reach it with.
 fn address() -> Option<SurrealConfig> {
     tsukuyomi::env::load().expect("the .env, when there is one, is readable");
@@ -70,6 +77,7 @@ async fn rows<T: SurrealValue>(db: &Surreal<Any>, query: &str) -> Vec<T> {
 
 #[tokio::test]
 async fn a_turn_checkpointed_on_one_connection_finishes_on_another() {
+    let _serial = SERIAL.lock().await;
     let Some(config) = address() else {
         println!("typed_runs: SKIPPED — no SURREALDB_AUTH/SURREAL_AUTH in the environment");
         return;
@@ -149,6 +157,7 @@ async fn a_turn_checkpointed_on_one_connection_finishes_on_another() {
 /// `tsukuyomi-core`'s boundary tests; this pins what the row says.
 #[tokio::test]
 async fn a_failed_save_settles_the_run_failed_with_its_error() {
+    let _serial = SERIAL.lock().await;
     let Some(config) = address() else {
         println!("typed_runs: SKIPPED — no SURREALDB_AUTH/SURREAL_AUTH in the environment");
         return;

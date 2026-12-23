@@ -1,6 +1,6 @@
 //! The server: greet a client, then answer its calls until it goes away.
 //!
-//! # The two transports
+//! # The three transports
 //!
 //! [`Server::serve_unix`] listens on a unix socket: mode 0600, beside a token file mode
 //! 0600 that the greeting must carry, because a socket in a directory only its owner may
@@ -10,6 +10,10 @@
 //! `ssh <host> tsukuyomi-toolserver --stdio`. Nothing else changes: same frames, same
 //! greeting, same calls. There is no token because ssh has already decided who is on the
 //! other end — a token here would be a secret on a command line and no more than that.
+//!
+//! [`Server::serve_websocket`] serves the same wire over TCP, one message per frame. Its
+//! authentication is the transport's: TLS requiring a client certificate (mTLS) before a
+//! frame is read, because this wire runs the caller's commands.
 //!
 //! # One connection
 //!
@@ -41,11 +45,14 @@ use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::net::{UnixListener, UnixStream};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio_rustls::TlsAcceptor;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tsukuyomi_core::ToolDef;
 use tsukuyomi_toolhost::protocol::{Frame, MAX_FRAME_BYTES, PROTOCOL, WireError};
+use tsukuyomi_toolhost::wire::{FrameReader, FrameWriter, LineReader, LineWriter, websocket};
 
 use crate::tools::{EventSender, Registry, Session, ToolError};
 
@@ -284,64 +291,172 @@ impl Server {
         let token_path = token_path(socket);
         std::fs::write(&token_path, format!("{token}\n"))?;
         std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600))?;
-        let server = self.with_token(token);
+        let token: Arc<str> = token.into();
 
         loop {
             let (stream, _) = listener.accept().await?;
-            let connection = server.clone();
+            let connection = self.clone();
+            let token = Arc::clone(&token);
             tokio::spawn(async move {
                 let (reader, writer) = stream.into_split();
-                let _ = connection.serve_stream(reader, writer).await;
+                let _ = connection
+                    .serve_frames(
+                        LineReader::new(reader),
+                        LineWriter::new(writer),
+                        HalfClose::Cancel,
+                        Some(token),
+                    )
+                    .await;
             });
         }
+    }
+
+    /// Serve the wire over WebSocket on an already-bound TCP listener, one task per
+    /// connection, until the process ends.
+    ///
+    /// `tls` is the mTLS acceptor: the host presents its certificate and requires the
+    /// client's, signed by the configured CA. It is optional here so a test or an embedded
+    /// caller can serve plaintext on loopback; the shipped configuration always requires
+    /// it, because this wire runs the caller's commands.
+    pub async fn serve_websocket(
+        self,
+        listener: TcpListener,
+        tls: Option<TlsAcceptor>,
+    ) -> stable_eyre::Result<()> {
+        loop {
+            let (stream, peer) = listener.accept().await?;
+            let connection = self.clone();
+            let tls = tls.clone();
+            let token = self.configured_token();
+            tokio::spawn(async move {
+                if let Err(error) = connection.serve_websocket_one(stream, tls, token).await {
+                    tracing::warn!(%peer, %error, "tool websocket connection ended");
+                }
+            });
+        }
+    }
+
+    /// The token this server was explicitly given with [`Server::with_token`], if any.
+    ///
+    /// The unix transport's own generated token is per connection and is passed to
+    /// [`Server::serve_frames`] directly; it is never stored here, or a WebSocket client
+    /// sharing the process would be asked for a secret it cannot read.
+    fn configured_token(&self) -> Option<Arc<str>> {
+        lock_read(&self.shared.token).clone().map(Arc::from)
+    }
+
+    /// One WebSocket connection: terminate TLS when configured, accept the handshake,
+    /// and serve it until the peer goes away.
+    async fn serve_websocket_one(
+        self,
+        stream: TcpStream,
+        tls: Option<TlsAcceptor>,
+        token: Option<Arc<str>>,
+    ) -> stable_eyre::Result<()> {
+        match tls {
+            Some(acceptor) => {
+                let stream = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream))
+                    .await
+                    .map_err(|_| {
+                        stable_eyre::eyre::eyre!(
+                            "the tls handshake took longer than {HANDSHAKE_TIMEOUT:?}"
+                        )
+                    })??;
+                self.serve_websocket_stream(stream, token).await
+            }
+            None => self.serve_websocket_stream(stream, token).await,
+        }
+    }
+
+    /// The WebSocket handshake over an open stream, then the frame loop.
+    async fn serve_websocket_stream<S>(
+        self,
+        stream: S,
+        token: Option<Arc<str>>,
+    ) -> stable_eyre::Result<()>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        // The wire's own frame bound, so a large tool result is refused by the protocol's
+        // limit rather than by tungstenite's smaller default.
+        let mut config = WebSocketConfig::default();
+        config.max_message_size = Some(MAX_FRAME_BYTES);
+        config.max_frame_size = Some(MAX_FRAME_BYTES);
+        let socket = tokio::time::timeout(
+            HANDSHAKE_TIMEOUT,
+            tokio_tungstenite::accept_async_with_config(stream, Some(config)),
+        )
+        .await
+        .map_err(|_| {
+            stable_eyre::eyre::eyre!(
+                "the websocket handshake took longer than {HANDSHAKE_TIMEOUT:?}"
+            )
+        })??;
+        let (reader, writer) = websocket(socket);
+        self.serve_frames(reader, writer, HalfClose::Cancel, token)
+            .await?;
+        Ok(())
     }
 
     /// Serve one client on stdin and stdout, until it stops writing and its calls are done.
     pub async fn serve_stdio(self) -> std::io::Result<()> {
         let stdin = tokio::io::stdin();
         let stdout = tokio::io::stdout();
-        self.serve_half_close(stdin, stdout, HalfClose::Finish)
-            .await
+        let token = self.configured_token();
+        self.serve_frames(
+            LineReader::new(stdin),
+            LineWriter::new(stdout),
+            HalfClose::Finish,
+            token,
+        )
+        .await
     }
 
-    /// Serve one client on a pair of streams: what both transports do once they have one.
+    /// Serve one client on a pair of byte streams: what the socket and stdio transports
+    /// do once they have one.
     pub async fn serve_stream<R, W>(self, reader: R, writer: W) -> std::io::Result<()>
     where
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
     {
-        self.serve_half_close(reader, writer, HalfClose::Cancel)
-            .await
+        let token = self.configured_token();
+        self.serve_frames(
+            LineReader::new(reader),
+            LineWriter::new(writer),
+            HalfClose::Cancel,
+            token,
+        )
+        .await
     }
 
-    /// The one connection loop, told what the end of the client's input means.
-    async fn serve_half_close<R, W>(
+    /// The one connection loop, told what the end of the client's input means and which
+    /// token (if any) its greeting must carry.
+    async fn serve_frames<R, W>(
         self,
-        reader: R,
+        mut reader: R,
         writer: W,
         half_close: HalfClose,
+        token: Option<Arc<str>>,
     ) -> std::io::Result<()>
     where
-        R: AsyncRead + Unpin + Send + 'static,
-        W: AsyncWrite + Unpin + Send + 'static,
+        R: FrameReader + 'static,
+        W: FrameWriter + 'static,
     {
         let (frames, mut outbox) = mpsc::unbounded_channel::<Frame>();
         let writer_task = tokio::spawn(async move {
             let mut writer = writer;
             while let Some(frame) = outbox.recv().await {
-                let Ok(mut line) = serde_json::to_string(&frame) else {
+                let Ok(line) = serde_json::to_string(&frame) else {
                     continue;
                 };
-                line.push('\n');
-                if writer.write_all(line.as_bytes()).await.is_err() {
+                if writer.write_frame(line).await.is_err() {
                     break;
                 }
-                let _ = writer.flush().await;
             }
+            writer.close().await;
         });
 
-        let mut lines = BufReader::new(reader).lines();
-        let Some((session, env)) = self.greet(&mut lines, &frames).await? else {
+        let Some((session, env)) = self.greet(&mut reader, &frames, token.as_deref()).await? else {
             drop(frames);
             let _ = tokio::time::timeout(DRAIN, writer_task).await;
             return Ok(());
@@ -353,7 +468,7 @@ impl Server {
         // against the tool, and the connection end fires them all.
         let in_flight: Arc<Mutex<HashMap<u64, oneshot::Sender<()>>>> = Arc::default();
         loop {
-            let line = match lines.next_line().await {
+            let line = match reader.next_frame().await {
                 Ok(Some(line)) => line,
                 Ok(None) => break,
                 Err(_) => break,
@@ -388,6 +503,7 @@ impl Server {
                         env: Arc::clone(&env),
                         frames: frames.clone(),
                         in_flight: Arc::clone(&in_flight),
+                        token: token.clone(),
                     };
                     let server = self.clone();
                     tokio::spawn(async move { server.run_call(call, cancel_rx).await });
@@ -428,13 +544,14 @@ impl Server {
     /// `None` means the connection was refused, and the `bye` has been sent.
     async fn greet<R>(
         &self,
-        lines: &mut tokio::io::Lines<BufReader<R>>,
+        lines: &mut R,
         frames: &mpsc::UnboundedSender<Frame>,
+        token: Option<&str>,
     ) -> std::io::Result<Option<(Session, crate::env::Env)>>
     where
-        R: AsyncRead + Unpin,
+        R: FrameReader,
     {
-        let first = match tokio::time::timeout(HANDSHAKE_TIMEOUT, lines.next_line()).await {
+        let first = match tokio::time::timeout(HANDSHAKE_TIMEOUT, lines.next_frame()).await {
             Ok(Ok(Some(line))) => line,
             Ok(Ok(None)) => return Ok(None),
             Ok(Err(error)) => return Err(error),
@@ -456,7 +573,7 @@ impl Server {
         };
         let Frame::Hello {
             protocol,
-            token,
+            token: presented,
             bot,
             cwd,
             shell_env,
@@ -473,9 +590,8 @@ impl Server {
             });
             return Ok(None);
         }
-        let expected = lock_read(&self.shared.token).clone();
-        if let Some(expected) = &expected
-            && token.as_deref() != Some(expected.as_str())
+        if let Some(expected) = token
+            && presented.as_deref() != Some(expected)
         {
             let _ = frames.send(Frame::Bye {
                 reason: "not the owner of this socket".to_string(),
@@ -517,15 +633,19 @@ impl Server {
             env,
             frames,
             in_flight,
+            token,
         } = call;
         // This session's masker: the host's known values over the shell environment the
         // client greeted with. One per call, over the same values the registry masks
-        // with, plus this host's config file and socket token. Both this and the
+        // with, plus this host's config file and the transport's token. Both this and the
         // registry below are snapshots taken here: a reload mid-call swaps what the
         // next call sees, never what this one is running on.
         let registry = self.registry_snapshot();
+        let token_masker =
+            crate::mask::Masker::with_values(token.as_deref().map(str::to_string));
         let masker = Arc::new(
             self.effective_masker()
+                .merged(&token_masker)
                 .merged(&crate::mask::masker_for_session(&session.shell_env)),
         );
         let (events, mut streamed) = mpsc::unbounded_channel::<(crate::tools::Stream, String)>();
@@ -656,6 +776,9 @@ struct Call {
     env: Arc<crate::env::Env>,
     frames: mpsc::UnboundedSender<Frame>,
     in_flight: Arc<Mutex<HashMap<u64, oneshot::Sender<()>>>>,
+    /// The transport token this connection greeted with, masked from its output like the
+    /// rest of this host's known values.
+    token: Option<Arc<str>>,
 }
 
 /// `<socket>.token`: where the token that goes beside the socket lives.
