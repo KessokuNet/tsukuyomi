@@ -271,6 +271,20 @@ pub const PERSON_METADATA_KEY: &str = "from";
 /// rather than meant for the bot. Absent, a message is meant for it.
 pub const ADDRESSED_METADATA_KEY: &str = "addressed";
 
+/// The metadata key carrying the call id a tool-result history item answers:
+/// a [`Message::history`] item sent to the agent whose text is a tool's result,
+/// paired back to its call.
+pub const TOOL_CALL_ID_METADATA_KEY: &str = "tool_call_id";
+
+/// The metadata key carrying the name of the tool a tool-result history item
+/// answers (see [`TOOL_CALL_ID_METADATA_KEY`]).
+pub const TOOL_NAME_METADATA_KEY: &str = "tool_name";
+
+/// The metadata key carrying an assistant history item's tool calls: a list
+/// of `{"id", "name", "arguments"}` objects, as the wire that replayed them
+/// presented them.
+pub const TOOL_CALLS_METADATA_KEY: &str = "tool_calls";
+
 /// One thing that arrived for a context: a message, a button, a timer, a child's answer.
 ///
 /// This is the canonical internal message, A2A-shaped with owned types (no SDK
@@ -282,10 +296,12 @@ pub const ADDRESSED_METADATA_KEY: &str = "addressed";
 /// it. Platform facts that A2A has no field for ride in `metadata` under
 /// [`PERSON_METADATA_KEY`] and [`ADDRESSED_METADATA_KEY`]; attachments are
 /// file parts. `offered`, `tool_answers` and `withheld` are not A2A fields:
+/// are not A2A fields:
 /// they are the tool contract between a surface and the turn — a sender's
-/// own tools and their answers, and the agent's tools this turn must not
-/// offer — carried beside the A2A core because they are this process's
-/// contract with its callers, not a wire message's content.
+/// own tools and their answers, the agent's tools this turn must not
+/// offer, and the turns before this one the sender replayed — carried
+/// beside the A2A core because they are this process's contract with its
+/// callers, not a wire message's content.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Message {
     /// Who sent it.
@@ -341,6 +357,18 @@ pub struct Message {
     /// nothing.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub withheld: Vec<String>,
+    /// The turns before this one, as the sender replayed them: a stateless
+    /// surface (the OpenAI wires) carries its whole history this way, each
+    /// item a canonical message of its own — `User` for what was sent to the
+    /// agent, `Agent` for what it answered, a `User` item answering a call
+    /// (see [`TOOL_CALL_ID_METADATA_KEY`]) for a tool result. The agent
+    /// seeds the run's history with them verbatim, so the prompt grows by
+    /// turns and its prefix stands still across requests, instead of the
+    /// whole replay being re-told as one merged message every time. Empty
+    /// on every wire that keeps its conversations server-side, where the
+    /// store's transcript is the history.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history: Vec<Message>,
 }
 
 impl Message {
@@ -358,6 +386,7 @@ impl Message {
             offered: Vec::new(),
             tool_answers: Vec::new(),
             withheld: Vec::new(),
+            history: Vec::new(),
         }
     }
 

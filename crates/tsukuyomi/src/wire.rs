@@ -317,6 +317,7 @@ impl Wire {
             offered: Vec::new(),
             tool_answers: Vec::new(),
             withheld: Vec::new(),
+            history: Vec::new(),
         };
         if canonical.text().trim().is_empty() {
             return Err(A2AError::invalid_params("the message says nothing"));

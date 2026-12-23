@@ -535,10 +535,12 @@ the card's name), `POST /v1/chat/completions` and `POST /v1/responses`, streamed
 the A2A listener behind its token (`crates/tsukuyomi/src/platforms/openai.rs`). The API is
 stateless by default — a router into the agent, not a conversation store: every request
 is an arrival in a fresh ephemeral conversation under `openai:`, its prompt built from
-the client's own replay (every message headed, tool results embedded among them) plus
-the agent's memory, recalled for the turn under a shared scope — the recall question cut
-from the replay's tail and bounded, embedded only in a background refresh, never on the
-turn path — and the bot's prompt.
+the client's own replay carried as proper turns — user, assistant and tool-result
+messages seeded as the run's history, the fresh ask as the prompt — so the prompt grows
+by turns and its prefix stands still across requests (one merged retelling of the whole
+conversation caches nothing) — plus the agent's memory, recalled for the turn under a
+shared scope (the question asked of the fresh ask, bounded, embedded only in a
+background refresh, never on the turn path) — and the bot's prompt.
 Nothing is keyed, chained or recalled from earlier requests; `previous_response_id` is
 recorded and echoed, and resolves to a kept conversation only when it points into a
 durable one, so a compacted conversation can be continued by chaining from the compaction
@@ -553,7 +555,8 @@ own tools run on both wires: they are offered to the model under a `client__` pr
 client never sees, the turn checkpoints at a call the client must run, and the client's
 next request answers it by call id (`function_call_output` on Responses, a `tool`
 message on Chat Completions): on a durable conversation that resumes the checkpointed
-run by id; statelessly the result rides in the replay and is read as context. Answers
+run by id; statelessly the result rides in the replay as a tool-result turn in the
+history. Answers
 arriving where no run is waiting on them are likewise embedded in the turn's prompt
 as replayed history (warned in the log) rather than failing the turn. The agent's own
 calls are not shown on either wire, and `task` is not offered there at all: a spawned

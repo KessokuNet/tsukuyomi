@@ -499,6 +499,7 @@ pub fn incoming(from: &str, parts: Vec<Part>) -> Message {
         offered: Vec::new(),
         tool_answers: Vec::new(),
         withheld: Vec::new(),
+        history: Vec::new(),
     }
     .by(from.to_string())
 }

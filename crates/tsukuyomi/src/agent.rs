@@ -42,8 +42,10 @@ use base64::Engine as _;
 use rig_agent::run::RunSpec;
 use rig_core::completion::Document;
 use rig_core::completion::message::{
-    AssistantContent, DocumentSourceKind, Image, ImageMediaType, Message as RigMessage, UserContent,
+    AssistantContent, DocumentSourceKind, Image, ImageMediaType, Message as RigMessage,
+    ToolResultContent, UserContent,
 };
+use rig_core::message::{AssistantMessage, CallId, ToolName};
 use tsukuyomi_core::{
     Compacted, ContextBudget, Driver, Error as CoreError, Fragment, Model, RunConfig, RunStore,
     Stop, TASK_MAX_TURNS, ToolDef, ToolHost,
@@ -52,8 +54,9 @@ use tsukuyomi_store::verdict::Kept;
 use tsukuyomi_store::{Held, Memories, Received};
 
 use crate::channels::{
-    CompactError, ContextId, FilePart, FileSource, Message, PartContent, Role, Steer, TurnError,
-    Turns, Watchers, extension_mime_type, part_text,
+    CompactError, ContextId, FilePart, FileSource, Message, PartContent, Role, Steer,
+    TOOL_CALLS_METADATA_KEY, TOOL_CALL_ID_METADATA_KEY, TOOL_NAME_METADATA_KEY, TurnError, Turns,
+    Watchers, extension_mime_type, part_text,
 };
 use crate::judge::{Judge, Line, LineFile, Verdict};
 use crate::prompt::Prompt;
@@ -542,6 +545,77 @@ impl Agent {
         }
         RigMessage::User { content }
     }
+
+    /// One replayed turn as the rig message it was: what was sent to the
+    /// agent as a user turn, what it answered as an assistant turn (its
+    /// calls riding as tool-call content), and a result answering a call
+    /// as a tool result when the item names the call and its tool —
+    /// otherwise as the headed text it degrades to. The history a
+    /// stateless surface replays rides in whole, turn by turn, so the
+    /// prompt's prefix stands still across requests instead of the whole
+    /// conversation being re-told as one merged user message.
+    fn history_message(item: &Message) -> RigMessage {
+        let text = item.text();
+        match item.role {
+            Role::Agent => {
+                let mut content = Vec::new();
+                if !text.is_empty() {
+                    content.push(AssistantContent::text(text));
+                }
+                if let Some(calls) = item
+                    .metadata
+                    .get(TOOL_CALLS_METADATA_KEY)
+                    .and_then(serde_json::Value::as_array)
+                {
+                    for call in calls {
+                        let (Some(id), Some(name)) = (
+                            call.get("id").and_then(serde_json::Value::as_str),
+                            call.get("name").and_then(serde_json::Value::as_str),
+                        ) else {
+                            continue;
+                        };
+                        let Ok(name) = ToolName::new(name) else {
+                            continue;
+                        };
+                        let arguments = call
+                            .get("arguments")
+                            .cloned()
+                            .unwrap_or(serde_json::Value::Null);
+                        content.push(AssistantContent::tool_call(id, name, arguments));
+                    }
+                }
+                RigMessage::Assistant(AssistantMessage::new(content))
+            }
+            Role::User => {
+                let call = item
+                    .metadata
+                    .get(TOOL_CALL_ID_METADATA_KEY)
+                    .and_then(serde_json::Value::as_str);
+                let name = item
+                    .metadata
+                    .get(TOOL_NAME_METADATA_KEY)
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(|name| ToolName::new(name).ok());
+                match (call, name) {
+                    (Some(call), Some(name)) => RigMessage::User {
+                        content: vec![UserContent::tool_result(
+                            CallId::from_wire(call),
+                            name,
+                            vec![ToolResultContent::text(text)],
+                        )],
+                    },
+                    (Some(call), None) => RigMessage::User {
+                        content: vec![UserContent::text(format!(
+                            "[tool result for {call}]\n{text}"
+                        ))],
+                    },
+                    (None, _) => RigMessage::User {
+                        content: vec![UserContent::text(text)],
+                    },
+                }
+            }
+        }
+    }
 }
 
 /// What the gate decided, with the facts a `judge` span carries when it
@@ -943,9 +1017,9 @@ impl Agent {
         // its own to refresh into: stateless API turns share one recall
         // scope, and the agent's memory reaches them by the question
         // they ask — which is how an API client keeps the bot's memory
-        // without the bot keeping the API conversation. Their batch is one
-        // arrival carrying the whole replay, so their question comes from
-        // its tail, this turn's ask, not its oldest exchanges.
+        // without the bot keeping the API conversation. Their batch's text
+        // is only this request's fresh ask — the replay rides as history
+        // (see `history_message`) — so the question is asked of the ask.
         let ephemeral = is_ephemeral_api_context(context.as_str());
         let recall_scope;
         let recall_context = if ephemeral {
@@ -954,19 +1028,14 @@ impl Agent {
         } else {
             context
         };
-        if let Some(recall) = &self.recall {
-            let section = if ephemeral {
-                recall.section_recent(recall_context, &batch)
-            } else {
-                recall.section(recall_context, &batch)
-            };
-            if let Some(section) = section {
-                spec.static_context.push(Document {
-                    id: "memory".to_string(),
-                    text: section,
-                    additional_props: HashMap::new(),
-                });
-            }
+        if let Some(recall) = &self.recall
+            && let Some(section) = recall.section(recall_context, &batch)
+        {
+            spec.static_context.push(Document {
+                id: "memory".to_string(),
+                text: section,
+                additional_props: HashMap::new(),
+            });
         }
         // Tools a sender brought ride beside the agent's own in this turn's
         // catalogue, reserved for the sender to answer; tool answers it
@@ -1100,10 +1169,19 @@ impl Agent {
         }
         let cancel_hook = || steer.is_cancelled();
         driver = driver.with_cancel(&cancel_hook);
+        // Turns a sender replayed seed a fresh run's history verbatim, so
+        // the prompt is the conversation as turns — never one merged
+        // message re-told whole each request. A resumed run ignores the
+        // seed and carries its own (see `Driver::drive_with_history`).
+        let seed: Vec<RigMessage> = batch
+            .iter()
+            .flat_map(|arrival| arrival.history.iter().map(Self::history_message))
+            .collect();
         let outcome = match driver
-            .drive_with_answers(
+            .drive_with_history(
                 context.as_str(),
                 &config,
+                seed,
                 Self::user_message(&batch),
                 Stop::AtDone,
                 &answers,

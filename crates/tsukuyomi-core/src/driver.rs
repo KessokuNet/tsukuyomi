@@ -492,6 +492,27 @@ impl<'a> Driver<'a> {
         stop: Stop,
         answers: &[(String, String)],
     ) -> Result<Outcome> {
+        self.drive_with_history(conversation, config, Vec::new(), prompt, stop, answers)
+            .await
+    }
+
+    /// [`Driver::drive_with_answers`] with a history to seed a fresh run
+    /// from: `seed` stands in for the transcript the store keeps, for a
+    /// conversation that has none in flight — a stateless surface replaying
+    /// the turns its sender already holds. The seed goes through the same
+    /// projection (summary, trimming) a stored transcript does, and is
+    /// saved as the transcript this turn appends to. A run the store does
+    /// hold in flight ignores it: a resumed run carries its own prompt,
+    /// and the conversation's earlier turns come from the store.
+    pub async fn drive_with_history(
+        &self,
+        conversation: &str,
+        config: &RunConfig,
+        seed: Vec<Message>,
+        prompt: impl Into<Message>,
+        stop: Stop,
+        answers: &[(String, String)],
+    ) -> Result<Outcome> {
         let stored = self.store.load(conversation).await?;
         if stored.run.is_none() && !answers.is_empty() {
             let ids: Vec<&str> = answers.iter().map(|(id, _)| id.as_str()).collect();
@@ -501,10 +522,16 @@ impl<'a> Driver<'a> {
             )));
         }
         let mut answered_ids: HashSet<String> = HashSet::new();
-        // The transcript, whole: what the store keeps and what this turn is appended to.
-        // Leaked tool markup in already-stored answers is stripped on the way
-        // in, so it neither reaches the model again nor survives the next save.
-        let mut history = stored.messages;
+        // The transcript, whole: the seed when one was given for a fresh
+        // run, else what the store keeps — and what this turn is appended
+        // to. Leaked tool markup in already-stored answers is stripped on
+        // the way in, so it neither reaches the model again nor survives
+        // the next save.
+        let mut history = if stored.run.is_none() && !seed.is_empty() {
+            seed
+        } else {
+            stored.messages
+        };
         clean_assistant_texts(&mut history);
         let (resumed, mut run, compaction, summary, summary_error) = match stored.run {
             Some(checkpoint) => {
