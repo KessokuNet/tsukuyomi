@@ -328,6 +328,8 @@ pub struct Message {
     /// `(call id, output text)`: answered into that run by call id when its
     /// turn resumes, as any executed tool's result is read. Empty unless
     /// the sender is answering calls earlier turns of its own presented.
+    /// Answers arriving where no run is waiting are replayed history and
+    /// are dropped at the agent rather than failing the turn.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_answers: Vec<(String, String)>,
     /// Names of the agent's own tools this turn must not offer, and must not

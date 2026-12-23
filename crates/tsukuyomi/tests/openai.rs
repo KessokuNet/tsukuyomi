@@ -575,6 +575,61 @@ async fn a_response_client_tool_round_trips_by_call_id() {
     assert_eq!(message["content"][0]["text"], ANSWER);
 }
 
+/// Regression (forked Delta convo replaying its history): answers for
+/// calls no run in this conversation is waiting on are replayed history,
+/// not a failure — the turn answers the new user message instead of
+/// dying on the orphans. Pinned on both wires.
+#[tokio::test]
+async fn orphaned_tool_answers_are_replayed_history_not_a_failure() {
+    let served = quick().await;
+
+    let answered: Value = post(
+        &served,
+        "/v1/responses",
+        None,
+        &[],
+        json!({ "model": "tsukuyomi", "conversation": "forked", "input": [
+            { "type": "function_call", "call_id": "call_old", "name": "lookup",
+              "arguments": "{}" },
+            { "type": "function_call_output", "call_id": "call_old", "output": "42" },
+            { "role": "user", "content": "thanks, continue" },
+        ] }),
+    )
+    .await
+    .json()
+    .await
+    .expect("a response");
+    assert_eq!(answered["status"], "completed");
+    let message = answered["output"]
+        .as_array()
+        .expect("output items")
+        .last()
+        .unwrap();
+    assert_eq!(message["type"], "message");
+    assert_eq!(message["content"][0]["text"], ANSWER);
+
+    let answered: Value = post(
+        &served,
+        "/v1/chat/completions",
+        None,
+        &[("x-tsukuyomi-conversation", "forked-chat")],
+        json!({ "model": "tsukuyomi", "messages": [
+            { "role": "user", "content": "look it up" },
+            { "role": "assistant", "content": null, "tool_calls": [
+                { "id": "call_old", "type": "function",
+                  "function": { "name": "lookup", "arguments": "{}" } }] },
+            { "role": "tool", "tool_call_id": "call_old", "content": "42" },
+            { "role": "user", "content": "thanks, continue" },
+        ] }),
+    )
+    .await
+    .json()
+    .await
+    .expect("a chat.completion");
+    assert_eq!(answered["choices"][0]["message"]["content"], ANSWER);
+    assert_eq!(answered["choices"][0]["finish_reason"], "stop");
+}
+
 #[tokio::test]
 async fn a_second_request_for_a_conversation_in_a_turn_is_refused_with_retry_after() {
     let served = serve(None, Duration::from_millis(300), Duration::from_secs(15)).await;

@@ -939,10 +939,26 @@ impl Agent {
             .flat_map(|arrival| arrival.offered.iter())
             .map(|tool| tool.name.clone())
             .collect();
-        let answers: Vec<(String, String)> = batch
+        let mut answers: Vec<(String, String)> = batch
             .iter()
             .flat_map(|arrival| arrival.tool_answers.iter().cloned())
             .collect();
+        // Answers for calls no run here is waiting on are replayed history,
+        // not a failure: a forked or statelessly replayed conversation
+        // carries completed exchanges whose results were already consumed
+        // in the conversation they belong to, and refusing the turn for
+        // them answers nothing at all. Only a checkpointed run can be
+        // waited on, so with none stored the answers are dropped with a
+        // warning; answers that do meet a waiting run keep the driver's
+        // strict by-id matching.
+        if !answers.is_empty()
+            && let Ok(stored) = self.store.load(context.as_str()).await
+            && stored.run.is_none()
+        {
+            let ids: Vec<&str> = answers.iter().map(|(id, _)| id.as_str()).collect();
+            tracing::warn!(%context, calls = ids.join(", "), "tool results arrived for calls no run is waiting for; treating them as replayed history");
+            answers.clear();
+        }
         let config = RunConfig::new(spec)
             .with_tools(&catalogue)?
             .with_capabilities(
