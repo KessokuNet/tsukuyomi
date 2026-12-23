@@ -540,9 +540,11 @@ the agent's memory, recalled for the turn under a shared scope — the recall qu
 from the replay's tail and bounded, embedded only in a background refresh, never on the
 turn path — and the bot's prompt.
 Nothing is keyed, chained or recalled from earlier requests; `previous_response_id` is
-recorded and echoed but never resolved to a kept conversation. The one durable opt-in
-is naming a created conversation: Responses with `conversation` set to a `conv_…` id run
-in that durable conversation (its wire key, checkpointed runs, structured answers).
+recorded and echoed, and resolves to a kept conversation only when it points into a
+durable one, so a compacted conversation can be continued by chaining from the compaction
+response. The durable opt-in is naming a created conversation: Responses with
+`conversation` set to a `conv_…` id run in that durable conversation (its wire key,
+checkpointed runs, structured answers).
 Conversations (`/v1/conversations`, and `/v1/sessions` as the same handlers) are durable handles (`openai_conversation`, 0018): create, read, items and delete; a prompt is a Responses turn in that conversation, and `/v1/responses/compact` runs a summary compaction for the named
 conversation, answering the folded span as a `compaction` output item. Retain the earlier draft's session API as
 the target for what is not here: `POST /v1/sessions/<id>/prompt`,

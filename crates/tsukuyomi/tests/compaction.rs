@@ -186,7 +186,7 @@ async fn summary_compaction_persists_and_compact_endpoint_no_longer_501s() {
     let whole = long_transcript();
     let seeded = TypedRunStore::new(typed::connect(&config).await.expect("a connection"));
     seeded
-        .save("openai:c1", TurnState::finished(&whole))
+        .save("openai:conv_compactiontest", TurnState::finished(&whole))
         .await
         .expect("the conversation is stored");
 
@@ -195,7 +195,7 @@ async fn summary_compaction_persists_and_compact_endpoint_no_longer_501s() {
         &served,
         "POST",
         "/v1/responses/compact",
-        Some(json!({ "model": "tsukuyomi", "conversation": "c1" })),
+        Some(json!({ "model": "tsukuyomi", "conversation": "conv_compactiontest" })),
     )
     .await;
     assert_eq!(status, 200, "{compacted}");
@@ -211,7 +211,10 @@ async fn summary_compaction_persists_and_compact_endpoint_no_longer_501s() {
 
     // A fresh store handle resumes from the summary; the transcript is whole.
     let fresh = TypedRunStore::new(typed::connect(&config).await.expect("a connection"));
-    let stored = fresh.load("openai:c1").await.expect("the conversation");
+    let stored = fresh
+        .load("openai:conv_compactiontest")
+        .await
+        .expect("the conversation");
     let summary = stored.summary.clone().expect("the summary persisted");
     assert_eq!(summary.text, SUMMARY_TEXT);
     assert_eq!(stored.messages, whole, "compaction lost or reordered nothing");
@@ -249,7 +252,10 @@ async fn summary_compaction_persists_and_compact_endpoint_no_longer_501s() {
     drop(asked);
 
     // And the transcript still holds every seeded message after the turn.
-    let after = fresh.load("openai:c1").await.expect("the conversation");
+    let after = fresh
+        .load("openai:conv_compactiontest")
+        .await
+        .expect("the conversation");
     assert_eq!(&after.messages[..whole.len()], &whole[..]);
     assert_eq!(after.summary, stored.summary);
 }

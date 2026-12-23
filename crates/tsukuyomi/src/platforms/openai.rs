@@ -17,15 +17,20 @@
 //! every message headed into the prompt, tool results embedded among
 //! them — plus the agent's own memory, recalled per turn under a
 //! shared scope, and the bot's prompt, personality included, which
-//! every turn carries as on every other surface. `previous_response_id`
-//! is recorded and echoed but never resolved to a kept conversation;
-//! `conversation` names a created (`conv_…`) durable conversation only
-//! when it is one — that opt-in keeps its wire key, checkpointed runs
-//! and structured answers, behind the conversations API below.
+//! every turn carries as on every other surface. `conversation` names a
+//! created (`conv_…`) durable conversation only when it is one — that
+//! opt-in keeps its wire key, checkpointed runs and structured answers,
+//! behind the conversations API below. `previous_response_id` is
+//! recorded and echoed, and resolves to a kept conversation only when
+//! it points into a durable one, so a compacted conversation can be
+//! continued by chaining from the compaction response; a stateless
+//! response chains nowhere.
 //!
 //! A client's system prompt or `instructions` ride beside the bot's own
 //! prompt, never replacing it: they reach the turn as part of what the
-//! client said, on a replay with no assistant yet.
+//! client said — on every stateless request, since nothing carries them
+//! between requests, and on a durable conversation's opening request
+//! only.
 //!
 //! # What is the agent's, and what is not here
 //!
@@ -1374,8 +1379,9 @@ async fn parse_responses(
             ));
         }
     };
-    // Recorded and echoed, never keyed on: stateless requests do not
-    // resolve a previous response to a kept conversation.
+    // Recorded and echoed. A stateless request's previous response
+    // resolves nowhere; one that points into a durable conversation
+    // continues it, which is how a compacted conversation is carried on.
     let previous = body
         .get("previous_response_id")
         .and_then(Value::as_str)
@@ -1384,15 +1390,32 @@ async fn parse_responses(
     // `conv_…` id is the durable opt-in (its wire key, checkpointed
     // runs, structured answers); anything else is a fresh ephemeral
     // conversation whose prompt is the replay itself.
-    let session = conversation
+    let mut session = conversation
         .as_ref()
         .filter(|id| id.starts_with("conv_"))
         .cloned();
+    // Chaining from a response that lives in a durable conversation
+    // continues that conversation under its own wire key, whatever
+    // shape the key was minted in.
+    let mut resolved_key: Option<String> = None;
+    if session.is_none()
+        && let Some(previous) = &previous
+        && let Some(key) = state.conversation_of_durable(previous).await
+    {
+        let bare = key.strip_prefix("openai:").unwrap_or(&key);
+        if let Some(id) = named(Some(bare)).filter(|id| id.starts_with("conv_")) {
+            session = Some(id);
+            resolved_key = Some(key);
+        }
+    }
     let durable = session.is_some();
     let key = match &session {
-        Some(id) => match state.wire_key_of(id).await {
-            Some(wire_key) => wire_key,
-            None => id.clone(),
+        Some(id) => match resolved_key {
+            Some(key) => key,
+            None => match state.wire_key_of(id).await {
+                Some(wire_key) => wire_key,
+                None => id.clone(),
+            },
         },
         None => format!("response-{}", crate::id()),
     };
