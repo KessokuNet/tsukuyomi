@@ -2,11 +2,11 @@
 name: merge
 description: >-
   Merge a requested change into the tsukuyomi repository's main branch by
-  committing and pushing directly to main, with a feature-branch fallback when
-  the change conflicts with current main. Verify the exact commit, preserve
-  unrelated work, and confirm the destination. Invoke only when the user has
-  explicitly requested merging the change, not for review, preparation,
-  passing checks, or skill installation.
+  committing, merging current main in when needed, and pushing directly to
+  main. Verify the exact commit, preserve unrelated work, and confirm the
+  destination. Invoke only when the user has explicitly requested merging
+  the change, not for review, preparation, passing checks, or skill
+  installation.
 disable-model-invocation: true
 metadata:
   delta-action: land
@@ -20,16 +20,18 @@ post-push verification. Do not stop to ask whether to merge again. Stop only
 for a genuine blocker; if a blocker prevents the merge, say plainly that the
 changes were not merged and explain why.
 
-Repository: `KessokuNet/tsukuyomi` at `https://git.cappuchino.xyz` (Forgejo
-11.0.16). Default branch: `main`. The project is a Rust workspace. This
-workflow lands changes by pushing `main` directly; it does not open a pull
-request. At the time this skill was written, `main` was unprotected and the
-repository had no CI workflow. Re-read the branch settings at runtime; do not
-assume those facts still hold.
+Repository: `KessokuNet/tsukuyomi` on GitHub (`origin` is
+`https://github.com/KessokuNet/tsukuyomi.git`; the repo migrated there from
+Forgejo at `git.cappuchino.xyz`, which no longer resolves — trust `origin`,
+not this paragraph, and re-read branch settings at runtime). Default branch:
+`main`, unprotected at last check, with CI running the workspace tests on
+push. The project is a Rust workspace. This workflow lands changes by
+pushing `main` directly; it does not open a pull request.
 
-The conflict rule is deliberate: a change that applies cleanly to current
-`origin/main` goes to `main`; a change that conflicts goes to a feature branch
-and leaves `main` unpushed. Never resolve a conflict onto `main`.
+The landing rule is deliberate: changes land on `main`. Bring current
+`origin/main` into the working branch, resolve any conflicts there, and push
+`main` fast-forward. A feature branch is a working area for that merge, never
+the destination. Never force-push or rewrite published history to get there.
 
 ## 1. Preflight
 
@@ -39,8 +41,8 @@ and leaves `main` unpushed. Never resolve a conflict onto `main`.
   git remote get-url origin
   ```
 
-  It must be `https://git.cappuchino.xyz/KessokuNet/tsukuyomi.git` or the
-  equivalent SSH URL. If it names a different repository, stop.
+  It must name `KessokuNet/tsukuyomi` (GitHub today, HTTPS or SSH). If it
+  names a different repository, stop.
 
 - Fetch the current remote state:
 
@@ -53,8 +55,8 @@ and leaves `main` unpushed. Never resolve a conflict onto `main`.
   detached, stop. If it is unclear which branch holds the change, stop and ask.
 
 - If the change is uncommitted on `main` and `origin/main` has advanced, create
-  `feat/<slug>` before committing, so the branch owns the change if the
-  fallback is needed:
+  `feat/<slug>` before committing, so current `main` can be merged into the
+  working branch before anything is pushed:
 
   ```sh
   git switch -c feat/<slug>
@@ -78,9 +80,9 @@ and leaves `main` unpushed. Never resolve a conflict onto `main`.
 - Preserve existing commits. Do not amend published commits, rewrite published
   history, or force-push.
 
-- Write new commits in the repository's prose style: a sentence-case subject
-  describing the result, an optional body explaining why, and no Conventional
-  Commits prefix. `git log --oneline -20` is the reference.
+- Write new commits in the repository's actual style, per `git log --oneline
+  -20`: Conventional Commits subjects (`feat(<scope>): ...`, `fix(<scope>):
+  ...`), a body explaining why, and an `Assisted-by:` trailer.
 
 - If there is no change to land, report that and stop.
 
@@ -91,15 +93,13 @@ and leaves `main` unpushed. Never resolve a conflict onto `main`.
 
 ## 2. Verify the working commit locally
 
-- Run the workspace test suite on the commit that will be pushed:
-
-  ```sh
-  cargo test --workspace
-  ```
-
-  Source: `Cargo.toml:3` defines the workspace as `crates/*`;
-  `docs/storage.md:295` and `docs/storage.md:534-535` record this exact command
-  as the clean workspace check.
+- Run the tests related to the change on the commit that will be pushed,
+  plus clippy for the affected crates — e.g. `cargo test -p <crate> --test
+  <suite>` for the suites the change touches. The authoritative check is
+  remote: CI runs the workspace suite on the pushed commit, and monitoring
+  that run (step 4) is the gate — a local pass is a smoke check, not the
+  verdict. Run `cargo test --workspace` locally only when the change is
+  broad or shared enough that related tests cannot isolate its risk.
 
 - The roundtrip test skips loudly when no database credential is present:
   `crates/tsukuyomi/tests/roundtrip.rs:67-70` prints `roundtrip: SKIPPED` unless
@@ -116,127 +116,78 @@ and leaves `main` unpushed. Never resolve a conflict onto `main`.
   (`docs/storage.md:299`). Never print, commit, or write the credential to a
   file. If it is not already available, do not ask for or fabricate one.
 
-- If the suite fails, stop. Fix only failures caused by the change, then rerun
-  the full command. Do not merge with a failing suite.
+- If a related suite fails, stop. Fix only failures caused by the change,
+  then rerun it. Do not merge with a failing related suite.
 
 - `Cargo.lock` is committed on purpose (`.gitignore:7`). If the build updates it
   as part of the change, include the lock change in the commit. If the lock was
   already dirty for an unrelated reason, leave it untouched and report it.
 
-- Run the suite after the final commit that changes code, tests, or the lock.
+- Run the related tests after the final commit that changes code, tests, or
+  the lock.
 
-## 3. Land on `main`, or fall back to a branch
+## 3. Land on `main`
 
 Decide from the actual Git graph and a real merge attempt; do not guess whether
 the change will conflict.
 
-1. If the current branch is a feature branch, test it (step 2), then try to
-   bring it onto `main`. If the current branch is `main`, use it directly.
-
-2. Update local `main` to `origin/main` only by fast-forward when that does not
-   discard requested commits:
+1. Work wherever the change lives (usually a `feat/<slug>` branch, or `main`
+   itself when origin has not moved). Fetch first:
 
    ```sh
    GIT_TERMINAL_PROMPT=0 git fetch origin --prune
-   git switch main
-   GIT_EDITOR=true git merge --ff-only origin/main
    ```
 
-   If `main` has local requested commits and `origin/main` has advanced, do not
-   reset, rebase, or force anything. Take the branch fallback instead.
-
-3. Try to bring the change onto `main` cleanly. If the change is on a feature
-   branch:
+2. Bring current `origin/main` into the working branch and resolve any
+   conflicts there:
 
    ```sh
-   GIT_EDITOR=true git merge --no-edit <branch>
+   GIT_EDITOR=true git merge --no-edit -m "Merge origin/main into <branch>" origin/main
    ```
 
-   A fast-forward is fine. A clean merge commit is fine. If Git reports
-   conflicts, stop the merge immediately:
+   Read both sides; do not blindly choose `ours` or `theirs`; preserve
+   unrelated work. Stage only the resolved files and commit the merge.
+   Pause only when choosing a side would discard unrelated work, the intent
+   is genuinely ambiguous, or a conflict is in a generated lock file that
+   cannot be reconciled safely — then report the conflicting paths and both
+   sides, `main` unpushed, rather than guessing. Never reset, rebase, or
+   force anything to make the graph simpler.
+
+3. Run the related tests (step 2) on the resulting commit. If they fail for a
+   reason the change caused, fix and rerun; if they fail and it is not the
+   change's, say so plainly and do not push.
+
+4. Check whether `main` can be pushed directly:
 
    ```sh
-   git merge --abort
+   gh api repos/KessokuNet/tsukuyomi/branches/main --jq '{name, protected}'
    ```
 
-   Then take the branch fallback.
+   If it reports protected with required checks or approvals a direct push
+   cannot satisfy, stop and report that a direct push is blocked. Do not
+   bypass protection, do not force-push, and do not switch to a pull request
+   unless the user asks.
 
-4. On success, run the suite again on the resulting `main` commit:
-
-   ```sh
-   cargo test --workspace
-   ```
-
-   If it fails, do not push. Report the failure and leave `main` unpushed.
-
-5. Check whether `main` can be pushed directly. Read the public branch record:
-
-   ```sh
-   curl -sS 'https://git.cappuchino.xyz/api/v1/repos/KessokuNet/tsukuyomi/branches/main'
-   ```
-
-   If it reports `protected: true` with required status checks, required
-   approvals, or any other protection a direct push cannot satisfy, stop and
-   report that a direct push is blocked. Do not bypass protection, do not
-   force-push, and do not switch to a pull request unless the user asks. If it
-   reports `protected: false`, there are no required checks; the local suite is
-   the bar.
-
-6. Record the commit to push, then push `main` only when steps 3 and 5 allow
-   it:
+5. Record the commit to push, then push `main` as a fast-forward (the
+   working branch head, with `origin/main` as its ancestor):
 
    ```sh
    git rev-parse HEAD
-   GIT_TERMINAL_PROMPT=0 git push origin main
+   GIT_TERMINAL_PROMPT=0 git push origin HEAD:main
    ```
 
-   Never use `--force`.
+   Never use `--force`. If the push is rejected as non-fast-forward,
+   someone landed in the meantime: fetch, merge the new `origin/main` into
+   the working branch, resolve, rerun the related tests, and push again.
 
-### Branch fallback
-
-Use this when the change conflicts with current `main`, or when local `main`
-has requested commits and `origin/main` has advanced. The branch is how the
-work stays reviewable without disturbing `main`.
-
-- Create or keep a feature branch at the current working commit. If the change
-  is already on a feature branch, use it. If it is on `main`, create
-  `feat/<slug>` at the current `HEAD` before doing anything else.
-
-- Bring current `main` into the branch and resolve the conflict there:
-
-  ```sh
-  GIT_TERMINAL_PROMPT=0 git fetch origin --prune
-  GIT_EDITOR=true git merge --no-edit -m "Merge origin/main into <branch>" origin/main
-  ```
-
-  Resolve conflicts automatically when the intended result is clear from the
-  change and current `main`. Read both sides; do not blindly choose `ours` or
-  `theirs`; preserve unrelated work. Stage only the resolved files, commit with
-  a clear message, and rerun:
-
-  ```sh
-  cargo test --workspace
-  ```
-
-- Pause only when choosing a side would discard unrelated work, the intent is
-  genuinely ambiguous, or a conflict is in a generated lock file that cannot be
-  reconciled safely. Report the branch, the conflicting paths, and both sides;
-  do not guess.
-
-- Push the branch:
-
-  ```sh
-  GIT_TERMINAL_PROMPT=0 git push -u origin <branch>
-  ```
-
-  Do not push `main` from this path. Do not delete the branch. Report the branch
-  name, the conflicting files, the tests that ran, and that `main` was not
-  pushed. If local `main` still points at the requested commits, say so; the
-  branch is the deliverable.
+If `main` genuinely cannot be pushed (protection, a conflict whose
+resolution is ambiguous), stop and report the blocker with `main` unpushed.
+Pushing a feature branch for review is a fallback only when the user asks
+for it; it is not a landing.
 
 ## 4. Verify the destination
 
-- For a direct push to `main`:
+- For the push to `main`:
 
   ```sh
   GIT_TERMINAL_PROMPT=0 git fetch origin --prune
@@ -249,30 +200,31 @@ work stays reviewable without disturbing `main`.
   check must succeed. The diff must show the requested change. Spot-check the
   files named in the request on `origin/main` when the diff is not enough.
 
-- For the branch fallback:
+- Monitor the CI run for the pushed commit and report its result:
 
   ```sh
-  GIT_TERMINAL_PROMPT=0 git fetch origin --prune
-  git rev-parse origin/<branch>
+  gh run list --commit <pushed-sha> --limit 1
+  gh run watch <run-id> --exit-status   # in the background if it is slow
   ```
 
-  The remote branch must equal the commit that was tested. Confirm `main` was
-  not pushed and report the branch name and URL.
+  A red run means the change is on `main` but failing: report that plainly,
+  with the run link, rather than claiming success. A skipped local test is
+  not a pass, here or in CI.
 
-- Report the destination, the exact tests that ran and their results, the
-  `roundtrip: SKIPPED` line if it appeared, and any unrelated dirty files left
-  untouched. If the merge did not happen, say plainly that the changes were not
-  merged and give the blocker.
+- Report the destination, the exact tests that ran and their results (local
+  and CI), the `roundtrip: SKIPPED` line if it appeared, and any unrelated
+  dirty files left untouched. If the merge did not happen, say plainly that
+  the changes were not merged and give the blocker.
 
 ## Non-negotiables
 
 - Never force-push, rewrite published history, delete the source branch, or
   alter branch protection.
-- Never resolve a conflict onto `main`; use the branch fallback.
+- Land on `main`: resolve conflicts in the working branch, then push `main`
+  fast-forward. Never reset, rebase, or force to make the graph simpler.
 - Never bypass a failing, pending, missing, or unverifiable required check. A
   skipped local test is not a pass.
 - Never merge a working tree that would sweep in unrelated changes. Preserve
   work you did not create.
 - Never claim success from a prepared commit, a pushed branch, a green local
-  run, or an opened pull request. Success is a verified push to `origin/main`
-  or a reported, tested fallback branch.
+  run, or an opened pull request. Success is a verified push to `origin/main`.
