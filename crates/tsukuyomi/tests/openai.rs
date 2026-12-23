@@ -70,13 +70,16 @@ struct Served {
 }
 
 /// A model that calls the client's `lookup` while it is offered, and answers
-/// once its result is in the history: the client-tool round trip, offline.
+/// once its result is in the history — structured, on a resumed run, or
+/// embedded in the replay text on a stateless one: the client-tool round
+/// trip, offline.
 struct Probes;
 
 #[async_trait]
 impl Model for Probes {
     async fn complete(&self, request: CompletionRequest) -> tsukuyomi_core::Result<ModelReply> {
-        if has_tool_result(&request) {
+        let history = serde_json::to_string(&request.chat_history).unwrap_or_default();
+        if has_tool_result(&request) || history.contains("[tool result for call_probe]") {
             return Ok(ModelReply::text(ANSWER));
         }
         ModelReply::tool_call("call_probe", "client__lookup", json!({ "q": "x" }))
@@ -283,7 +286,7 @@ async fn models_lists_the_agent() {
 }
 
 #[tokio::test]
-async fn a_chat_completion_answers_with_the_turn_and_keeps_the_conversation() {
+async fn a_chat_completion_answers_with_the_turn_statelessly() {
     let served = quick().await;
     let answered: Value = post(
         &served,
@@ -302,11 +305,26 @@ async fn a_chat_completion_answers_with_the_turn_and_keeps_the_conversation() {
     assert_eq!(answered["choices"][0]["finish_reason"], "stop");
     assert!(answered["usage"]["total_tokens"].as_u64().unwrap() > 0);
 
+    // Stateless: the header names nothing kept — no conversation stands
+    // under the client's key. Continuity is the replay the client sends.
     let kept = served.store.load("openai:c1").await.expect("the store");
-    assert!(
-        !kept.messages.is_empty(),
-        "the conversation is the wire's own"
-    );
+    assert!(kept.messages.is_empty(), "no conversation kept under the client's key");
+    let answered: Value = post(
+        &served,
+        "/v1/chat/completions",
+        None,
+        &[],
+        json!({ "model": "tsukuyomi", "messages": [
+            { "role": "user", "content": "write one note" },
+            { "role": "assistant", "content": ANSWER },
+            { "role": "user", "content": "and again" },
+        ] }),
+    )
+    .await
+    .json()
+    .await
+    .expect("a chat.completion");
+    assert_eq!(answered["choices"][0]["message"]["content"], ANSWER);
 }
 
 #[tokio::test]
@@ -421,15 +439,21 @@ async fn a_response_answers_with_its_items_and_a_later_one_continues_it() {
     assert_eq!(second["previous_response_id"], first["id"]);
     assert_eq!(second["status"], "completed");
 
-    let unknown = post(
+    // Stateless: an unknown previous response is not resolved anywhere —
+    // the replay in `input` is the context, so the turn simply answers.
+    let unknown: Value = post(
         &served,
         "/v1/responses",
         None,
         &[],
         json!({ "model": "tsukuyomi", "input": "x", "previous_response_id": "resp_nope" }),
     )
-    .await;
-    assert_eq!(unknown.status(), reqwest::StatusCode::NOT_FOUND);
+    .await
+    .json()
+    .await
+    .expect("a response");
+    assert_eq!(unknown["status"], "completed");
+    assert_eq!(unknown["previous_response_id"], "resp_nope");
 }
 
 #[tokio::test]
@@ -486,15 +510,6 @@ async fn a_streamed_response_is_named_numbered_events_that_add_up_to_the_answer(
     assert_eq!(
         completed["output"].as_array().unwrap().last().unwrap()["content"][0]["text"],
         ANSWER
-    );
-    assert!(
-        !served
-            .store
-            .load("openai:r1")
-            .await
-            .expect("the store")
-            .messages
-            .is_empty()
     );
 }
 
@@ -650,38 +665,24 @@ async fn orphaned_tool_answers_are_replayed_history_not_a_failure() {
 
 #[tokio::test]
 async fn a_second_request_for_a_conversation_in_a_turn_is_refused_with_retry_after() {
+    // One turn per conversation binds the durable opt-in: a created
+    // (`conv_…`) conversation's key, claimed while its turn runs.
+    // Stateless requests each mint their own conversation and never
+    // collide.
     let served = serve(None, Duration::from_millis(300), Duration::from_secs(15)).await;
-    let headers = [("x-tsukuyomi-conversation", "busy")];
-    let running = post(
-        &served,
-        "/v1/chat/completions",
-        None,
-        &headers,
-        chat_body(true),
-    )
-    .await;
+    let body = |conversation: &str| {
+        json!({ "model": "tsukuyomi", "input": "write one note", "stream": true,
+                "conversation": conversation })
+    };
+    let running = post(&served, "/v1/responses", None, &[], body("conv_busy")).await;
     assert_eq!(running.status(), reqwest::StatusCode::OK);
 
-    let refused = post(
-        &served,
-        "/v1/chat/completions",
-        None,
-        &headers,
-        chat_body(false),
-    )
-    .await;
+    let refused = post(&served, "/v1/responses", None, &[], body("conv_busy")).await;
     assert_eq!(refused.status(), reqwest::StatusCode::CONFLICT);
     assert!(refused.headers().contains_key(reqwest::header::RETRY_AFTER));
 
     // Another conversation is not held up.
-    let other = post(
-        &served,
-        "/v1/chat/completions",
-        None,
-        &[("x-tsukuyomi-conversation", "free")],
-        chat_body(true),
-    )
-    .await;
+    let other = post(&served, "/v1/responses", None, &[], body("conv_free")).await;
     assert_eq!(other.status(), reqwest::StatusCode::OK);
     read(running).await;
     read(other).await;

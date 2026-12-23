@@ -8,24 +8,24 @@
 //! A request that did not ask to stream is answered from the same fragments once the turn is
 //! over, so the two shapes of one request say the same thing.
 //!
-//! # Which conversation a request continues
+//! # Stateless by default
 //!
-//! How a request picks its conversation, on a wire whose
-//! contexts live under `openai:` and never under another platform's name:
+//! This endpoint is a router into the agent, not a conversation store.
+//! A request mints a fresh ephemeral conversation of its own: nothing
+//! about the turn is keyed, chained or recalled from what earlier
+//! requests said. Continuity comes from the client replay itself —
+//! every message headed into the prompt, tool results embedded among
+//! them — plus the agent's own memory, recalled per turn under a
+//! shared scope, and the bot's prompt, personality included, which
+//! every turn carries as on every other surface. `previous_response_id`
+//! is recorded and echoed but never resolved to a kept conversation;
+//! `conversation` names a created (`conv_…`) durable conversation only
+//! when it is one — that opt-in keeps its wire key, checkpointed runs
+//! and structured answers, behind the conversations API below.
 //!
-//! * **Chat Completions** is stateless: a client sends its whole history every time, so the
-//!   conversation is a key — the `x-tsukuyomi-conversation` header (or the legacy
-//!   `x-pots-conversation`), then a `conversation` field, then `prompt_cache_key`, then a hash
-//!   of `user` and the first user message, which a replaying client sends unchanged for the
-//!   life of a chat. The turn is told what the client added after its last assistant message.
-//! * **Responses** names it: `conversation` (an id or `{"id"}`), else `previous_response_id`
-//!   (the conversation the response it names was in), else `prompt_cache_key`. A request with
-//!   none of them is a conversation of its own.
-//!
-//! The conversation keeps what the bot said; a client editing its own copy of the history
-//! cannot rewrite it, only add to it. A client's system prompt or `instructions` ride beside
-//! the bot's own prompt, never replacing it: they reach the turn as part of what the client
-//! said, on the request that opens the conversation as the client sees it.
+//! A client's system prompt or `instructions` ride beside the bot's own
+//! prompt, never replacing it: they reach the turn as part of what the
+//! client said, on a replay with no assistant yet.
 //!
 //! # What is the agent's, and what is not here
 //!
@@ -35,7 +35,8 @@
 //! A client's tools are advertised to the model under a
 //! `client__` prefix the client never sees, and answered by the client, never by the agent's
 //! host: when the model calls one, the turn stops at that call — checkpointed with it still
-//! open — and the response carries the call under the client's own name (`function_call` on
+//! open on a durable conversation, settled and carried in the replay on a stateless
+//! one — and the response carries the call under the client's own name (`function_call` on
 //! Responses, a `tool_calls` entry on Chat Completions). The agent's own calls are not the
 //! client's to run, so neither wire shows them: a client that sees a `function_call` runs it,
 //! whatever namespace it is tagged with. They stay in the conversation, the trace and the A2A
@@ -45,9 +46,14 @@
 //! model to the calling harness's tools instead — its filesystem, terminal, editing and
 //! subagent tools act where the caller is working, so they win over the agent's own
 //! overlapping tools; the rest of the agent's tools remain its to run. The
-//! client's next request answers the call it was given
-//! with a `function_call_output` (Responses) or a `tool` message (Chat Completions), which
-//! resumes the checkpointed run and is read by the model as any tool's result. A call is
+//! tool servers' tools are withheld the same way: a harness calling this
+//! API brings its own filesystem and terminal tools, so what passes
+//! through is the bot's internal tools — memory above all, so an API
+//! client keeps the bot's memory and personality without the bot keeping
+//! the API conversation. The client's next request answers the call it was given
+//! with a `function_call_output` (Responses) or a `tool` message (Chat Completions): on a
+//! durable conversation that resumes the checkpointed run by id; statelessly the result
+//! rides in the replay and is read as context. A call is
 //! written only once its id is known: both clients key the answer by it, and an item announced
 //! with an empty id is answered with one. `DELETE /v1/responses/{id}`
 //! (and `POST /v1/responses/{id}/cancel`) on a response still in progress cancels its turn:
@@ -55,7 +61,9 @@
 //! Conversations and sessions (`/v1/conversations`, `/v1/sessions`)
 //! are durable handles (0018): create, read, items and delete, with Responses
 //! read/delete by id; `/v1/responses/compact` runs a real summary compaction
-//! for the named conversation (see [`compact`]).
+//! for the named conversation (see [`compact`]). Response rows are kept
+//! for read-back and cancel, settled beside the response rather than
+//! ahead of it: storage is a log here, never a gate on the answer.
 //!
 //! One turn per conversation: a second request for a conversation this listener is already
 //! answering is refused with 409 and `Retry-After`, not folded into the running turn. That
@@ -74,14 +82,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use futures::StreamExt;
 use futures::stream;
 use serde_json::{Map, Value, json};
-use sha2::{Digest, Sha256};
 
 use tsukuyomi_core::ToolDef;
 use tsukuyomi_store::Memories;
@@ -92,10 +99,6 @@ use crate::wire::Wire;
 
 /// How long a stream may be quiet before a comment says it is still alive.
 pub const KEEPALIVE: Duration = Duration::from_secs(15);
-
-/// The headers a client names its conversation with: ours, and the legacy gateway's, so a client set up for
-/// it keeps its conversations.
-const CONVERSATION_HEADERS: [&str; 2] = ["x-tsukuyomi-conversation", "x-pots-conversation"];
 
 /// The longest key taken from a client, in characters.
 const LONGEST_KEY: usize = 200;
@@ -614,8 +617,9 @@ fn named(raw: Option<&str>) -> Option<String> {
     (!key.is_empty()).then(|| key.chars().take(LONGEST_KEY).collect())
 }
 
-/// What the turn is told: the client's instructions on the request that opens a conversation,
-/// then what the client said.
+/// What the turn is told: the client's instructions, then what the client said. A durable
+/// conversation carries them from its opening request on; a stateless request carries them
+/// itself, every time, because nothing server-side carries them between requests.
 fn told(instructions: Option<String>, said: String) -> String {
     match instructions {
         Some(instructions) => format!("Instructions from the client:\n{instructions}\n\n{said}"),
@@ -767,9 +771,19 @@ async fn whole<W: Writer>(
     if let Some(settle) = &settle
         && let Ok(body) = writer.body()
     {
-        let status = body.get("status").and_then(Value::as_str).unwrap_or("completed");
+        let status = body
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("completed")
+            .to_owned();
         let output = body.get("output").cloned().unwrap_or(Value::Array(vec![]));
-        settle.finish(status, &output).await;
+        // Stored, but never blocking: the row is a log of the turn, not
+        // part of its answer, so its write runs beside the response
+        // instead of ahead of it.
+        let settle = settle.clone();
+        tokio::spawn(async move {
+            settle.finish(&status, &output).await;
+        });
     }
     guard.disarm();
     drop(busy);
@@ -850,10 +864,17 @@ fn streamed<W: Writer>(
                     if let Some(settle) = &state.settle
                         && let Ok(body) = state.writer.body()
                     {
-                        let status =
-                            body.get("status").and_then(Value::as_str).unwrap_or("completed");
+                        let status = body
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .unwrap_or("completed")
+                            .to_owned();
                         let output = body.get("output").cloned().unwrap_or(Value::Array(vec![]));
-                        settle.finish(status, &output).await;
+                        // Stored, but never blocking (see `whole`).
+                        let settle = settle.clone();
+                        tokio::spawn(async move {
+                            settle.finish(&status, &output).await;
+                        });
                     }
                     state._guard.disarm();
                     return Some((frames, state));
@@ -915,11 +936,9 @@ struct ChatRequest {
     sent: usize,
     /// The client's own tools, prefixed as the model is offered them.
     tools: Vec<ToolDef>,
-    /// Results answering calls an earlier turn presented, by call id.
-    answers: Vec<(String, String)>,
 }
 
-fn parse_chat(body: &Map<String, Value>, headers: &HeaderMap) -> Result<ChatRequest, Refusal> {
+fn parse_chat(body: &Map<String, Value>) -> Result<ChatRequest, Refusal> {
     let tools = parse_client_tools(body)?;
     let Some(Value::Array(raw)) = body.get("messages") else {
         return Err(Refusal::invalid(
@@ -933,13 +952,17 @@ fn parse_chat(body: &Map<String, Value>, headers: &HeaderMap) -> Result<ChatRequ
             "messages",
         ));
     }
-    // The turn's text and the answers to earlier calls, position by position:
-    // a `tool` message is an answer, and only the ones after the last assistant
-    // message are this request's (an older exchange is already the
-    // conversation's).
-    let mut messages = Vec::with_capacity(raw.len());
-    let mut answers_at: Vec<(usize, String, String)> = Vec::new();
+    // Stateless: the replay is the conversation. Every message becomes a
+    // headed line of the one prompt this fresh turn is told — user and
+    // assistant words, calls the assistant made, and the results that
+    // answered them — so nothing a kept server conversation would have
+    // carried is lost by not keeping it. System/developer framing rides
+    // separately, as the client's instructions, while the replay has no
+    // assistant yet.
+    let mut lines: Vec<String> = Vec::with_capacity(raw.len());
     let mut sent = 0;
+    let mut saw_assistant = false;
+    let mut instructions: Option<String> = None;
     for message in raw {
         let role = message.get("role").and_then(Value::as_str).unwrap_or("");
         if !matches!(role, "system" | "developer" | "user" | "assistant" | "tool") {
@@ -950,96 +973,57 @@ fn parse_chat(body: &Map<String, Value>, headers: &HeaderMap) -> Result<ChatRequ
         }
         let text = content(message.get("content"), "messages")?;
         sent += text.chars().count();
-        if role == "tool" {
-            let call_id = message
-                .get("tool_call_id")
-                .and_then(Value::as_str)
-                .filter(|id| !id.trim().is_empty())
-                .ok_or_else(|| {
-                    Refusal::invalid(
-                        "a `tool` message names the call it answers with \"tool_call_id\"",
-                        "messages",
-                    )
-                })?;
-            answers_at.push((messages.len(), call_id.to_string(), text));
-            messages.push((role, String::new()));
-        } else {
-            // A call's arguments are what the client sent, too.
-            if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
-                for call in calls {
-                    if let Some(arguments) = call
-                        .get("function")
-                        .and_then(|function| function.get("arguments"))
-                        .and_then(Value::as_str)
-                    {
+        match role {
+            "system" | "developer" => {
+                if instructions.is_none() && !saw_assistant && !text.trim().is_empty() {
+                    instructions = Some(text.trim().to_string());
+                }
+            }
+            "user" => {
+                if !text.trim().is_empty() {
+                    lines.push(format!("User: {text}"));
+                }
+            }
+            "assistant" => {
+                saw_assistant = true;
+                if !text.trim().is_empty() {
+                    lines.push(format!("Assistant: {text}"));
+                }
+                if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
+                    for call in calls {
+                        let function = call.get("function");
+                        let name = function
+                            .and_then(|function| function.get("name"))
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        let arguments = function
+                            .and_then(|function| function.get("arguments"))
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
                         sent += arguments.chars().count();
+                        if !name.is_empty() {
+                            lines.push(format!("[assistant called {name}({arguments})]"));
+                        }
                     }
                 }
             }
-            messages.push((role, text));
+            "tool" => {
+                let call_id = message
+                    .get("tool_call_id")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.trim().is_empty())
+                    .unwrap_or("unknown");
+                lines.push(format!("[tool result for {call_id}]\n{text}"));
+            }
+            _ => {}
         }
     }
-
-    let last_assistant = messages.iter().rposition(|(role, _)| *role == "assistant");
-    let start = last_assistant.map_or(0, |index| index + 1);
-    let fresh = &messages[start..];
-    let answers: Vec<(String, String)> = answers_at
-        .into_iter()
-        .filter(|(at, _, _)| *at >= start)
-        .map(|(_, id, output)| (id, output))
-        .collect();
-    let said: Vec<&str> = fresh
-        .iter()
-        .filter(|(role, text)| *role == "user" && !text.trim().is_empty())
-        .map(|(_, text)| text.as_str())
-        .collect();
-    // A request that only answers earlier calls adds no user message and
-    // needs none: the checkpointed run it resumes is what the answers are for.
-    if said.is_empty() && answers.is_empty() {
+    if lines.is_empty() {
         return Err(Refusal::invalid(
-            "\"messages\" adds nothing after the last assistant message: it needs a user \
-             message or the results of the calls an earlier turn presented",
+            "\"messages\" adds nothing: it needs a user message or a tool result",
             "messages",
         ));
     }
-    // The client's framing, on the request that opens the conversation as the client sees it:
-    // a replay carries it every time, and the conversation already has it after the first.
-    let instructions = last_assistant
-        .is_none()
-        .then(|| {
-            messages
-                .iter()
-                .find(|(role, text)| {
-                    matches!(*role, "system" | "developer") && !text.trim().is_empty()
-                })
-                .map(|(_, text)| text.trim().to_string())
-        })
-        .flatten();
-
-    let header = CONVERSATION_HEADERS
-        .iter()
-        .find_map(|name| headers.get(*name).and_then(|value| value.to_str().ok()));
-    let key = named(header)
-        .or_else(|| named(body.get("conversation").and_then(Value::as_str)))
-        .or_else(|| named(body.get("prompt_cache_key").and_then(Value::as_str)))
-        .unwrap_or_else(|| {
-            // `user` alone is a person, not one chat, so it stays inside the hash; the first
-            // thing they said is what a replaying client sends unchanged.
-            let user = body
-                .get("user")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim();
-            let first = messages
-                .iter()
-                .find(|(role, _)| *role == "user")
-                .map_or("", |(_, text)| text.as_str());
-            let digest = Sha256::digest(format!("{user}\u{0}{first}").as_bytes());
-            digest[..16]
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect()
-        });
 
     let stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
     let include_usage = stream
@@ -1049,21 +1033,23 @@ fn parse_chat(body: &Map<String, Value>, headers: &HeaderMap) -> Result<ChatRequ
             .and_then(Value::as_bool)
             .unwrap_or(false);
     Ok(ChatRequest {
-        key,
-        text: told(instructions, said.join("\n\n")),
+        // Stateless: a fresh conversation per request, never keyed by
+        // anything the client sent. Continuity is the replay above plus
+        // the agent's memory, not server-side state.
+        key: format!("chat-{}", crate::id()),
+        text: told(instructions, lines.join("\n\n")),
         stream,
         include_usage,
         sent,
         tools,
-        answers,
     })
 }
 
-async fn chat(State(state): State<Arc<Openai>>, headers: HeaderMap, body: Bytes) -> Response {
+async fn chat(State(state): State<Arc<Openai>>, body: Bytes) -> Response {
     let served = async {
         let body = object(&body)?;
         state.check_model(&body)?;
-        let request = parse_chat(&body, &headers)?;
+        let request = parse_chat(&body)?;
         let client_tools: HashSet<String> =
             request.tools.iter().map(|tool| tool.name.clone()).collect();
         let writer = ChatWriter {
@@ -1087,7 +1073,9 @@ async fn chat(State(state): State<Arc<Openai>>, headers: HeaderMap, body: Bytes)
             request.stream,
             None,
             request.tools,
-            request.answers,
+            // Stateless: results ride in the replayed transcript itself
+            // (see `parse_chat`), never as checkpoint answers.
+            Vec::new(),
         )
         .await
     };
@@ -1374,66 +1362,6 @@ async fn parse_responses(
         .get("tools")
         .cloned()
         .unwrap_or_else(|| json!([]));
-    let mut answers_at: Vec<(usize, String, String)> = Vec::new();
-    let mut items: Vec<(String, String)> = Vec::new();
-    // Where the assistant last spoke on this wire, counting every item (its
-    // calls too, which are not messages): what came after it is this
-    // request's, and an older exchange replayed in the input is not.
-    let mut last_assistant = None;
-    match body.get("input") {
-        Some(Value::String(text)) => items.push(("user".to_string(), text.clone())),
-        Some(Value::Array(list)) => {
-            for (at, item) in list.iter().enumerate() {
-                match item.get("type").and_then(Value::as_str) {
-                    None | Some("message") => {
-                        let role = item.get("role").and_then(Value::as_str).unwrap_or("user");
-                        if role == "assistant" {
-                            last_assistant = Some(at);
-                        }
-                        items.push((role.to_string(), content(item.get("content"), "input")?));
-                    }
-                    Some("function_call_output") => {
-                        let call_id = item
-                            .get("call_id")
-                            .and_then(Value::as_str)
-                            .filter(|id| !id.trim().is_empty())
-                            .ok_or_else(|| {
-                                Refusal::invalid(
-                                    "a function_call_output names the call it answers \
-                                     with \"call_id\"",
-                                    "input",
-                                )
-                            })?;
-                        answers_at.push((at, call_id.to_string(), tool_output_text(item)?));
-                    }
-                    // What a client replays of an earlier response — its reasoning, the
-                    // agent's own calls — is already the conversation's; it still marks
-                    // where the assistant spoke last.
-                    Some("function_call" | "reasoning") => last_assistant = Some(at),
-                    Some(_) => {}
-                }
-            }
-        }
-        _ => {
-            return Err(Refusal::invalid(
-                "\"input\" is a string or a list of items",
-                "input",
-            ));
-        }
-    }
-    let answers: Vec<(String, String)> = answers_at
-        .into_iter()
-        .filter(|(at, _, _)| last_assistant.is_none_or(|last| *at > last))
-        .map(|(_, id, output)| (id, output))
-        .collect();
-    let sent = items
-        .iter()
-        .map(|(_, text)| text.chars().count())
-        .sum::<usize>()
-        + answers
-            .iter()
-            .map(|(_, text)| text.chars().count())
-            .sum::<usize>();
 
     let conversation = match body.get("conversation") {
         None | Some(Value::Null) => None,
@@ -1446,76 +1374,174 @@ async fn parse_responses(
             ));
         }
     };
+    // Recorded and echoed, never keyed on: stateless requests do not
+    // resolve a previous response to a kept conversation.
     let previous = body
         .get("previous_response_id")
         .and_then(Value::as_str)
         .map(str::to_string);
-    if conversation.is_some() && previous.is_some() {
-        return Err(Refusal::invalid(
-            "use either conversation or previous_response_id, not both",
-            "previous_response_id",
-        ));
-    }
-    // A created conversation's `conv_…` id stands for its wire key;
-    // anything else is its own key, as a stateless client expects.
-    let conversation_key = match &conversation {
-        Some(id) => match state.wire_key_of(id).await {
-            Some(wire_key) => Some(wire_key),
-            None => Some(id.clone()),
-        },
-        None => None,
-    };
-    let key = match (&conversation_key, &previous) {
-        (Some(conversation), _) => conversation.clone(),
-        (None, Some(previous)) => state
-            .conversation_of_durable(previous)
-            .await
-            .ok_or_else(|| Refusal {
-                status: StatusCode::NOT_FOUND,
-                message: format!("Previous response with id '{previous}' not found."),
-                kind: "invalid_request_error",
-                param: Some("previous_response_id"),
-                code: Some("previous_response_not_found"),
-            })?,
-        (None, None) => named(body.get("prompt_cache_key").and_then(Value::as_str))
-            .unwrap_or_else(|| format!("response-{}", crate::id())),
-    };
-    // The created conversation this turn belongs to, when it named one by
-    // its `conv_…` id — recorded on the response row for the items read.
+    // Stateless unless the client named a created conversation: a
+    // `conv_…` id is the durable opt-in (its wire key, checkpointed
+    // runs, structured answers); anything else is a fresh ephemeral
+    // conversation whose prompt is the replay itself.
     let session = conversation
         .as_ref()
         .filter(|id| id.starts_with("conv_"))
         .cloned();
+    let durable = session.is_some();
+    let key = match &session {
+        Some(id) => match state.wire_key_of(id).await {
+            Some(wire_key) => wire_key,
+            None => id.clone(),
+        },
+        None => format!("response-{}", crate::id()),
+    };
 
-    let last_assistant = items.iter().rposition(|(role, _)| role == "assistant");
-    let fresh = &items[last_assistant.map_or(0, |index| index + 1)..];
-    let said: Vec<&str> = fresh
-        .iter()
-        .filter(|(role, text)| role == "user" && !text.trim().is_empty())
-        .map(|(_, text)| text.as_str())
-        .collect();
-    // A turn that only answers earlier calls adds no user message and
-    // needs none: the checkpointed run it resumes is still carrying the
-    // conversation, and the answers are what it was waiting on.
-    if said.is_empty() && answers.is_empty() {
-        return Err(Refusal::invalid(
-            "\"input\" adds nothing after the last assistant message: it needs a user message \
-             or the results of the calls an earlier response presented",
-            "input",
-        ));
+    let mut answers_at: Vec<(usize, String, String)> = Vec::new();
+    let mut items: Vec<(String, String)> = Vec::new();
+    let mut lines: Vec<String> = Vec::new();
+    // Where the assistant last spoke on this wire, counting every item (its
+    // calls too, which are not messages): what came after it is this
+    // request's, and an older exchange replayed in the input is not. The
+    // durable path's slice-and-answers reading.
+    let mut last_assistant = None;
+    match body.get("input") {
+        Some(Value::String(text)) => {
+            items.push(("user".to_string(), text.clone()));
+            if !text.trim().is_empty() {
+                        lines.push(format!("User: {text}"));
+            }
+        }
+        Some(Value::Array(list)) => {
+            for (at, item) in list.iter().enumerate() {
+                match item.get("type").and_then(Value::as_str) {
+                    None | Some("message") => {
+                        let role = item.get("role").and_then(Value::as_str).unwrap_or("user");
+                        if role == "assistant" {
+                            last_assistant = Some(at);
+                        }
+                        let text = content(item.get("content"), "input")?;
+                        if !text.trim().is_empty() {
+                            let label = match role {
+                                "user" => "User",
+                                "assistant" => "Assistant",
+                                other => other,
+                            };
+                            lines.push(format!("{label}: {text}"));
+                        }
+                        items.push((role.to_string(), text));
+                    }
+                    Some("function_call_output") => {
+                        let output = tool_output_text(item)?;
+                        let call_id = item
+                            .get("call_id")
+                            .and_then(Value::as_str)
+                            .filter(|id| !id.trim().is_empty());
+                        lines.push(format!(
+                            "[tool result for {}]\n{output}",
+                            call_id.unwrap_or("unknown")
+                        ));
+                        if durable {
+                            let call_id = call_id.ok_or_else(|| {
+                                Refusal::invalid(
+                                    "a function_call_output names the call it answers \
+                                     with \"call_id\"",
+                                    "input",
+                                )
+                            })?;
+                            answers_at.push((at, call_id.to_string(), output));
+                        }
+                    }
+                    Some("function_call") => {
+                        last_assistant = Some(at);
+                        let name = item.get("name").and_then(Value::as_str).unwrap_or_default();
+                        let arguments =
+                            item.get("arguments").and_then(Value::as_str).unwrap_or_default();
+                        if !name.is_empty() {
+                            lines.push(format!("[assistant called {name}({arguments})]"));
+                        }
+                    }
+                    // What a client replays of an earlier response — its
+                    // reasoning, the agent's own calls — is already the
+                    // conversation's; it still marks where the assistant
+                    // spoke last.
+                    Some("reasoning") => last_assistant = Some(at),
+                    Some(_) => {}
+                }
+            }
+        }
+        _ => {
+            return Err(Refusal::invalid(
+                "\"input\" is a string or a list of items",
+                "input",
+            ));
+        }
     }
-    // A response that continues another already had the client's instructions.
-    let instructions = body
-        .get("instructions")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|text| !text.is_empty() && previous.is_none() && last_assistant.is_none())
-        .map(str::to_string);
+
+    let (text, answers, sent) = if durable {
+        let answers: Vec<(String, String)> = answers_at
+            .into_iter()
+            .filter(|(at, _, _)| last_assistant.is_none_or(|last| *at > last))
+            .map(|(_, id, output)| (id, output))
+            .collect();
+        let sent = items
+            .iter()
+            .map(|(_, text)| text.chars().count())
+            .sum::<usize>()
+            + answers
+                .iter()
+                .map(|(_, text)| text.chars().count())
+                .sum::<usize>();
+        let last_message = items.iter().rposition(|(role, _)| role == "assistant");
+        let fresh = &items[last_message.map_or(0, |index| index + 1)..];
+        let said: Vec<&str> = fresh
+            .iter()
+            .filter(|(role, text)| role == "user" && !text.trim().is_empty())
+            .map(|(_, text)| text.as_str())
+            .collect();
+        // A turn that only answers earlier calls adds no user message and
+        // needs none: the checkpointed run it resumes is still carrying the
+        // conversation, and the answers are what it was waiting on.
+        if said.is_empty() && answers.is_empty() {
+            return Err(Refusal::invalid(
+                "\"input\" adds nothing after the last assistant message: it needs a user message \
+                 or the results of the calls an earlier response presented",
+                "input",
+            ));
+        }
+        // A response that continues another already had the client's instructions.
+        let instructions = body
+            .get("instructions")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty() && previous.is_none() && last_message.is_none())
+            .map(str::to_string);
+        (told(instructions, said.join("\n\n")), answers, sent)
+    } else {
+        if lines.is_empty() {
+            return Err(Refusal::invalid(
+                "\"input\" adds nothing: it needs a user message or a tool result",
+                "input",
+            ));
+        }
+        let sent = lines.iter().map(|line| line.chars().count()).sum();
+        // Stateless keeps nothing between requests, so the client's
+        // instructions ride this request too, replayed turns and all:
+        // dropping them once the replay contained an assistant turn
+        // would silently un-instruct every later turn.
+        let instructions = body
+            .get("instructions")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_string);
+        (told(instructions, lines.join("\n\n")), Vec::new(), sent)
+    };
 
     Ok(ResponsesRequest {
         key,
         session,
-        text: told(instructions, said.join("\n\n")),
+        text,
         stream: body.get("stream").and_then(Value::as_bool).unwrap_or(false),
         store: body.get("store").and_then(Value::as_bool).unwrap_or(true),
         previous,
@@ -2502,54 +2528,41 @@ mod tests {
     }
 
     #[test]
-    fn a_chat_key_is_the_header_then_the_fields_then_a_hash_of_the_first_message() {
+    fn a_chat_request_is_stateless_and_carries_the_replay() {
         let messages = json!([
             { "role": "system", "content": "be brief" },
             { "role": "user", "content": "hello" },
             { "role": "assistant", "content": "hi" },
             { "role": "user", "content": [{ "type": "text", "text": "and again" }] },
         ]);
-        let mut headers = HeaderMap::new();
-        let plain = parse_chat(&body(json!({ "messages": messages })), &headers).unwrap();
-        assert_eq!(plain.key.len(), 32, "a hash, as pots keys a chat");
-        assert_eq!(
-            plain.text, "and again",
-            "only what came after the last answer"
+        let plain = parse_chat(&body(json!({ "messages": messages.clone() }))).unwrap();
+        assert!(plain.key.starts_with("chat-"), "fresh per request: {}", plain.key);
+        assert!(
+            plain.text.contains("User: hello")
+                && plain.text.contains("Assistant: hi")
+                && plain.text.ends_with("User: and again"),
+            "the whole replay, headed: {}",
+            plain.text
         );
 
-        // The same chat replayed one turn later keeps its key.
-        let later = json!([
-            { "role": "user", "content": "hello" },
-            { "role": "assistant", "content": "hi" },
-            { "role": "user", "content": "and again" },
-            { "role": "assistant", "content": "yes" },
-            { "role": "user", "content": "third" },
-        ]);
-        assert_eq!(
-            parse_chat(&body(json!({ "messages": later })), &headers)
-                .unwrap()
-                .key,
-            plain.key
-        );
-
-        let cached = json!({ "messages": messages, "prompt_cache_key": "thread-1" });
-        assert_eq!(
-            parse_chat(&body(cached.clone()), &headers).unwrap().key,
-            "thread-1"
-        );
-        headers.insert("x-pots-conversation", "named".parse().unwrap());
-        assert_eq!(parse_chat(&body(cached), &headers).unwrap().key, "named");
+        // The same chat replayed again gets a fresh key, not the old one:
+        // continuity is the replay itself, not a kept conversation.
+        let again = parse_chat(&body(json!({ "messages": messages }))).unwrap();
+        assert_ne!(again.key, plain.key);
     }
 
     #[test]
-    fn the_clients_instructions_ride_with_the_first_turn_only() {
+    fn a_stateless_clients_instructions_ride_every_request() {
+        // Stateless keeps nothing between requests, so the system prompt the
+        // client resends with its replay is the only copy there is: it rides
+        // every request, first and later alike.
         let first = json!({ "messages": [
             { "role": "system", "content": "answer in French" },
             { "role": "user", "content": "hello" },
         ]});
-        let told = parse_chat(&body(first), &HeaderMap::new()).unwrap().text;
+        let told = parse_chat(&body(first)).unwrap().text;
         assert!(
-            told.contains("answer in French") && told.ends_with("hello"),
+            told.contains("answer in French") && told.ends_with("User: hello"),
             "{told}"
         );
 
@@ -2559,14 +2572,15 @@ mod tests {
             { "role": "assistant", "content": "bonjour" },
             { "role": "user", "content": "again" },
         ]});
-        assert_eq!(
-            parse_chat(&body(later), &HeaderMap::new()).unwrap().text,
-            "again"
+        let told = parse_chat(&body(later)).unwrap().text;
+        assert!(
+            told.contains("answer in French") && told.ends_with("User: again"),
+            "instructions ride again, replay after: {told}"
         );
     }
 
     #[test]
-    fn a_chat_request_reads_client_tools_and_tool_answers() {
+    fn a_chat_request_reads_client_tools_and_embeds_tool_results() {
         let round_trip = json!({
             "messages": [
                 { "role": "user", "content": "look it up" },
@@ -2580,16 +2594,16 @@ mod tests {
                         "function": { "name": "lookup",
                                       "parameters": { "type": "object" } } }],
         });
-        let parsed = parse_chat(&body(round_trip), &HeaderMap::new()).expect("a tool round trip");
+        let parsed = parse_chat(&body(round_trip)).expect("a tool round trip");
         assert_eq!(parsed.tools[0].name, "client__lookup");
-        assert_eq!(
-            parsed.answers,
-            [("call_1".to_string(), "found".to_string())]
+        assert!(
+            parsed.text.contains("[assistant called lookup({\"q\": 1})]")
+                && parsed.text.contains("[tool result for call_1]\nfound"),
+            "call and result ride in the replay: {}",
+            parsed.text
         );
-        assert_eq!(parsed.text, "", "an answer is not chat text");
 
-        // A finished exchange in the replayed history is not this request's
-        // answer: it was consumed by the turn that ran it.
+        // A finished exchange stays in the replay, headed like the rest.
         let later = json!({ "messages": [
             { "role": "user", "content": "look it up" },
             { "role": "assistant", "content": null, "tool_calls": [
@@ -2599,18 +2613,22 @@ mod tests {
             { "role": "assistant", "content": "it was found" },
             { "role": "user", "content": "thanks" },
         ]});
-        let parsed = parse_chat(&body(later), &HeaderMap::new()).expect("a replay");
-        assert!(parsed.answers.is_empty(), "old answers stay in the history");
-        assert_eq!(parsed.text, "thanks");
+        let parsed = parse_chat(&body(later)).expect("a replay");
+        assert!(
+            parsed.text.contains("Assistant: it was found")
+                && parsed.text.ends_with("User: thanks"),
+            "{}",
+            parsed.text
+        );
 
+        // An unnamed result still rides, headed unknown, rather than
+        // failing a replay it cannot be paired in anyway.
         let unnamed = json!({ "messages": [
             { "role": "assistant", "content": "hi" },
             { "role": "tool", "content": "found" },
         ]});
-        assert!(
-            parse_chat(&body(unnamed), &HeaderMap::new()).is_err(),
-            "a tool message names its call"
-        );
+        let parsed = parse_chat(&body(unnamed)).expect("a tolerant replay");
+        assert!(parsed.text.contains("[tool result for unknown]"), "{}", parsed.text);
     }
 
     #[test]

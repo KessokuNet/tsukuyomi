@@ -204,6 +204,12 @@ pub struct Agent {
     /// What a platform shows while a woken overheard turn works — Discord's
     /// typing sign. `None` (no Discord wired) shows nothing, as before.
     wake_hook: Option<WakeHook>,
+    /// Toolserver tool names an API turn must not offer: the OpenAI wires
+    /// are a router into this agent for a harness that brings its own
+    /// filesystem and terminal tools, so the socket tool servers' tools
+    /// stay with the surfaces that have no harness of their own. Empty
+    /// unless wired (see `with_api_withheld`).
+    api_withheld: Vec<String>,
 }
 
 impl Agent {
@@ -230,6 +236,7 @@ impl Agent {
             recall: None,
             rules: None,
             wake_hook: None,
+            api_withheld: Vec::new(),
         })
     }
 
@@ -265,6 +272,13 @@ impl Agent {
     /// The same bot, given what `recall` says bears on each turn.
     pub fn with_recall(mut self, recall: Recall) -> Self {
         self.recall = Some(recall);
+        self
+    }
+
+    /// The same bot, withholding `names` — the tool servers' tools — from
+    /// OpenAI API turns (see the field). Internal tools pass through.
+    pub fn with_api_withheld(mut self, names: Vec<String>) -> Self {
+        self.api_withheld = names;
         self
     }
 
@@ -887,10 +901,21 @@ impl Agent {
         // model nor run for it (see `WithheldTools` below), and withholding
         // `task` turns the prompt's delegation paragraph off — it would
         // send the model to a tool that is not there.
-        let withheld: Vec<String> = batch
+        let mut withheld: Vec<String> = batch
             .iter()
             .flat_map(|arrival| arrival.withheld.iter().cloned())
             .collect();
+        // An API turn also withholds the tool servers' tools (see
+        // `with_api_withheld`): the harness calling the API brings its
+        // own filesystem and terminal tools, and the bot's internal
+        // tools — memory above all — are what pass through.
+        if is_openai_context(context.as_str()) {
+            for name in &self.api_withheld {
+                if !withheld.contains(name) {
+                    withheld.push(name.clone());
+                }
+            }
+        }
         let delegate = !withheld.iter().any(|name| name == crate::tasks::TASK_TOOL);
 
         let mut spec = self.spec.clone();
@@ -913,15 +938,35 @@ impl Agent {
         // rig places after the system preamble; a resumed run keeps the prompt it was
         // checkpointed with, so this is the new run's. The section is the conversation's
         // cached one (stale-while-revalidate, `crate::recall`): read at once, refreshed
-        // in the background for this batch's question.
-        if let Some(recall) = &self.recall
-            && let Some(section) = recall.section(context, &batch)
-        {
-            spec.static_context.push(Document {
-                id: "memory".to_string(),
-                text: section,
-                additional_props: HashMap::new(),
-            });
+        // in the background for this batch's question. An ephemeral API
+        // conversation is a first turn every time, so it has no cache of
+        // its own to refresh into: stateless API turns share one recall
+        // scope, and the agent's memory reaches them by the question
+        // they ask — which is how an API client keeps the bot's memory
+        // without the bot keeping the API conversation. Their batch is one
+        // arrival carrying the whole replay, so their question comes from
+        // its tail, this turn's ask, not its oldest exchanges.
+        let ephemeral = is_ephemeral_api_context(context.as_str());
+        let recall_scope;
+        let recall_context = if ephemeral {
+            recall_scope = ContextId::new("openai:api");
+            &recall_scope
+        } else {
+            context
+        };
+        if let Some(recall) = &self.recall {
+            let section = if ephemeral {
+                recall.section_recent(recall_context, &batch)
+            } else {
+                recall.section(recall_context, &batch)
+            };
+            if let Some(section) = section {
+                spec.static_context.push(Document {
+                    id: "memory".to_string(),
+                    text: section,
+                    additional_props: HashMap::new(),
+                });
+            }
         }
         // Tools a sender brought ride beside the agent's own in this turn's
         // catalogue, reserved for the sender to answer; tool answers it
@@ -1207,6 +1252,14 @@ pub(crate) fn is_task_context(context: &str) -> bool {
 /// costs — the chat backstop, behind the same loop breaker.
 pub(crate) fn is_openai_context(context: &str) -> bool {
     context.starts_with("openai:")
+}
+
+/// Whether `context` is an ephemeral API conversation: an OpenAI wire
+/// context that is not a created (`conv_…`) durable conversation's key.
+/// The stateless API mints a fresh one per request (`response-…`,
+/// `chat-…`), so there is no kept conversation to recall into.
+pub(crate) fn is_ephemeral_api_context(context: &str) -> bool {
+    is_openai_context(context) && !context.contains(":conv_")
 }
 
 /// The accumulated text lines as one text block, in place: consecutive

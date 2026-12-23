@@ -178,9 +178,13 @@ async fn run_bot(
         }
     }
     let sending = crate::platforms::Sending::new(Some(memories.clone()));
+    // The tool servers' own tools, kept by name beside the host that
+    // serves them: API turns withhold exactly these (see
+    // `Agent::with_api_withheld`), everything layered on top is internal.
+    let (base_tools, toolserver_names) = tools(config).await?;
     let actions = Arc::new(Actions::with_sending(
         &platforms,
-        tools(config).await?,
+        base_tools,
         sending.clone(),
     ));
     let written = Arc::new(tokio::sync::Notify::new());
@@ -341,7 +345,8 @@ async fn run_bot(
     let mut agent = Agent::new(Arc::clone(&model), tools, run_store, spec)
         .await
         .map_err(|error| eyre!("the agent cannot start: {error}"))?
-        .with_prompt(prompt);
+        .with_prompt(prompt)
+        .with_api_withheld(toolserver_names);
     if let Some(budget) = budget(config, prefix)? {
         agent = agent.with_budget(budget);
     }
@@ -632,7 +637,10 @@ async fn platforms(
 }
 
 /// The tool servers' tools, or none when no server was asked for and none is listening.
-async fn tools(config: &Config) -> Result<Arc<dyn ToolHost>> {
+/// The tool servers' merged host and the names it advertises: the names
+/// are kept so API turns can withhold exactly the tool servers' tools
+/// and pass the bot's internal tools through (see `Agent::with_api_withheld`).
+async fn tools(config: &Config) -> Result<(Arc<dyn ToolHost>, Vec<String>)> {
     let hello = Hello {
         bot: Some("tsukuyomi".to_string()),
         cwd: std::env::current_dir()
@@ -669,7 +677,7 @@ async fn tools(config: &Config) -> Result<Arc<dyn ToolHost>> {
         }
     }
     if hosts.is_empty() {
-        return Ok(Arc::new(NoTools));
+        return Ok((Arc::new(NoTools), Vec::new()));
     }
     // One host keeps its bare names. Several are prefixed by host, because two `bash`es are
     // two different machines and a bare name would quietly pick one.
@@ -714,7 +722,7 @@ async fn tools(config: &Config) -> Result<Arc<dyn ToolHost>> {
         .map(|tool| tool.name)
         .collect();
     tracing::info!(tools = ?names, "tools connected");
-    Ok(Arc::new(host))
+    Ok((Arc::new(host), names))
 }
 
 /// Say how a platform ended.

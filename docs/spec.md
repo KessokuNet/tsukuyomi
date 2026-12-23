@@ -532,29 +532,40 @@ parent-place normalizer lands for wake answers.
 The OpenAI-compatible surface is a requirement from 2026-12-10. Chat Completions and
 Responses are the first usable wire target, and they run: `GET /v1/models` (the agent, by
 the card's name), `POST /v1/chat/completions` and `POST /v1/responses`, streamed or not, on
-the A2A listener behind its token (`crates/tsukuyomi/src/platforms/openai.rs`). A request is
-an arrival in a conversation under `openai:`, chosen by this rule: for Chat Completions
-the `x-tsukuyomi-conversation` (or `x-pots-conversation`) header, a `conversation` field,
-`prompt_cache_key`, else a hash of `user` and the first user message; for Responses
-`conversation`, `previous_response_id` (durable: `openai_response` rows, 0018), else
-`prompt_cache_key`, else a conversation of its own. Conversations (`/v1/conversations`, and `/v1/sessions` as the same handlers) are durable handles (`openai_conversation`, 0018): create, read, items and delete; a prompt is a Responses turn in that conversation, and `/v1/responses/compact` runs a summary compaction for the named
+the A2A listener behind its token (`crates/tsukuyomi/src/platforms/openai.rs`). The API is
+stateless by default — a router into the agent, not a conversation store: every request
+is an arrival in a fresh ephemeral conversation under `openai:`, its prompt built from
+the client's own replay (every message headed, tool results embedded among them) plus
+the agent's memory, recalled for the turn under a shared scope — the recall question cut
+from the replay's tail and bounded, embedded only in a background refresh, never on the
+turn path — and the bot's prompt.
+Nothing is keyed, chained or recalled from earlier requests; `previous_response_id` is
+recorded and echoed but never resolved to a kept conversation. The one durable opt-in
+is naming a created conversation: Responses with `conversation` set to a `conv_…` id run
+in that durable conversation (its wire key, checkpointed runs, structured answers).
+Conversations (`/v1/conversations`, and `/v1/sessions` as the same handlers) are durable handles (`openai_conversation`, 0018): create, read, items and delete; a prompt is a Responses turn in that conversation, and `/v1/responses/compact` runs a summary compaction for the named
 conversation, answering the folded span as a `compaction` output item. Retain the earlier draft's session API as
 the target for what is not here: `POST /v1/sessions/<id>/prompt`,
 `GET /v1/sessions/<id>/stream` and `POST /v1/sessions/<id>/tool_result`. A client's
 own tools run on both wires: they are offered to the model under a `client__` prefix the
 client never sees, the turn checkpoints at a call the client must run, and the client's
 next request answers it by call id (`function_call_output` on Responses, a `tool`
-message on Chat Completions), resuming that run. Answers arriving where no run is
-waiting on them — a forked or statelessly replayed history carrying completed
-exchanges — are embedded in the turn's prompt as replayed history (warned in the
-log) rather than failing the turn; answers that meet a waiting run keep strict
-by-id matching. The agent's own calls are not shown on
-either wire, and `task` is not offered there at all: a spawned task would work in the
-background while its caller waits on the response, and its end could never reach them.
-Those turns' prompts say so, and send the model to the calling harness's tools instead
-— its filesystem, terminal, editing and subagent tools act where the caller is working,
-so they win over the agent's own overlapping tools; the agent's remaining tools stay
-its to run. “Compatible” must not silently mean every OpenAI
+message on Chat Completions): on a durable conversation that resumes the checkpointed
+run by id; statelessly the result rides in the replay and is read as context. Answers
+arriving where no run is waiting on them are likewise embedded in the turn's prompt
+as replayed history (warned in the log) rather than failing the turn. The agent's own
+calls are not shown on either wire, and `task` is not offered there at all: a spawned
+task would work in the background while its caller waits on the response, and its end
+could never reach them. The tool servers' tools are withheld the same way — the calling
+harness brings its own filesystem and terminal tools — so what passes through is the
+bot's internal tools, memory above all (`recall`, `remember`, `memory_sql`), which is
+how an API client keeps the bot's memory and personality without the bot keeping the
+API conversation. Those turns' prompts say so, and send the model to the calling
+harness's tools instead — its filesystem, terminal, editing and subagent tools act
+where the caller is working, so they win over the agent's own overlapping tools.
+Response rows are stored for read-back and cancel, settled beside the response rather
+than ahead of it: storage is a log here, never a gate on the answer. “Compatible” must
+not silently mean every OpenAI
 endpoint exists.
 
 **Streaming is passthrough.** The fragments become one canonical `TurnEvent` sequence (`streaming.rs`); A2A `message/stream` renders it natively and the OpenAI `/v1` SSE dialects render the same events — neither reinterprets fragments. Reasoning deltas, text deltas and tool-call **argument
@@ -589,9 +600,10 @@ alone creates caching.
 Client instructions ride **beside** the bot's own prompt, never replacing it. A client can
 supply instructions for its request; it cannot erase the runtime's identity, policy and
 context assembly by choosing a system/developer message or the Responses instructions
-field. Today they reach the turn as part of what the client said, headed as the client's,
-on the request that opens the conversation as the client sees it (no assistant message in
-its history, no `previous_response_id`); the bot's preamble is untouched. A resumed run's
+field. Today they reach the turn as part of what the client said, headed as the client's: on a
+stateless request, every time, because nothing server-side carries them between requests;
+on a durable conversation, on its opening request only (no assistant message in its
+history, no `previous_response_id`); the bot's preamble is untouched. A resumed run's
 saved prompt is never overwritten.
 
 There is **one turn per conversation**. A concurrent `/v1` turn is refused with **409 and

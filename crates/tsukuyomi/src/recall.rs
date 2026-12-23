@@ -158,14 +158,32 @@ impl Recall {
     ///
     /// Synchronous but for the spawn: it must be called where a tokio runtime is
     /// running, as every turn is.
+    pub fn section(&self, context: &ContextId, arrivals: &[Message]) -> Option<String> {
+        self.serve(context, arrivals, false)
+    }
+
+    /// The cached section for `context`, as [`Recall::section`], but with the
+    /// question taken from the tail of what arrived: an arrival that is a whole
+    /// replayed conversation (a stateless API turn) asks about its oldest
+    /// exchanges at its head, and about this turn at its tail. The embedding
+    /// still never happens on the turn path; only the cached section is read.
+    pub fn section_recent(&self, context: &ContextId, arrivals: &[Message]) -> Option<String> {
+        self.serve(context, arrivals, true)
+    }
+
     #[tracing::instrument(
         name = "recall.turn",
         level = "debug",
         skip_all,
         fields(question = tracing::field::Empty, hits = tracing::field::Empty, cached_question = tracing::field::Empty, cached_age_ms = tracing::field::Empty)
     )]
-    pub fn section(&self, context: &ContextId, arrivals: &[Message]) -> Option<String> {
-        let question = question(arrivals)?;
+    fn serve(
+        &self,
+        context: &ContextId,
+        arrivals: &[Message],
+        recent: bool,
+    ) -> Option<String> {
+        let question = question_from(arrivals, recent)?;
         let span = tracing::Span::current();
         span.record("question", question.as_str());
         // Reserve the single-flight slot and read the cached section under one lock, so
@@ -326,8 +344,12 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// What the batch asks: the last few things people said, in order, cut to [`QUESTION_CHARS`].
-/// `None` when there is nothing to ask about.
-fn question(arrivals: &[Message]) -> Option<String> {
+/// The cut keeps an arrival's head, where a long message states its topic. With `recent`
+/// it keeps the tail instead, for an arrival that is a replayed conversation whole: its
+/// head is the oldest exchanges and its tail is this turn's ask. Either way the question
+/// is bounded at [`QUESTION_CHARS`], so an embedding never sees more than that, however
+/// long the replay was. `None` when there is nothing to ask about.
+fn question_from(arrivals: &[Message], recent: bool) -> Option<String> {
     let said: Vec<String> = arrivals
         .iter()
         .map(|arrival| arrival.text().trim().to_string())
@@ -337,7 +359,16 @@ fn question(arrivals: &[Message]) -> Option<String> {
         return None;
     }
     let tail = &said[said.len().saturating_sub(QUESTION_EVENTS)..];
-    Some(cut(&tail.join("\n"), QUESTION_CHARS))
+    let joined = tail.join("\n");
+    let count = joined.chars().count();
+    if recent && count > QUESTION_CHARS {
+        let kept: String = joined
+            .chars()
+            .skip(count - QUESTION_CHARS.saturating_sub(1))
+            .collect();
+        return Some(format!("…{kept}"));
+    }
+    Some(cut(&joined, QUESTION_CHARS))
 }
 
 /// Whether a text has something to be about: enough of a sentence to carry a topic, and not
@@ -437,6 +468,24 @@ mod tests {
         assert!(worth_asking("デプロイ終わった？"));
         // Two words is a fragment, not a question.
         assert!(!worth_asking("deploy done?"));
+    }
+
+    #[test]
+    fn a_recent_question_comes_from_the_tail_of_a_replay() {
+        // A replayed conversation as one arrival: its head is the oldest
+        // exchanges, its tail is this turn's ask, and the question is bounded
+        // either way.
+        let replay = Message::say(format!(
+            "User: the old topic was sourdough starters and levain feeding schedules\n{}\nAssistant: noted. User: now about the kayak trailer bearing replacement",
+            "word ".repeat(400)
+        ));
+        let recent = question_from(std::slice::from_ref(&replay), true).expect("a question");
+        assert!(recent.contains("kayak trailer bearing"), "{recent}");
+        assert!(!recent.contains("sourdough"), "{recent}");
+        assert!(recent.chars().count() <= QUESTION_CHARS, "{recent}");
+        // The plain question keeps the head, as a long message states its topic.
+        let plain = question_from(std::slice::from_ref(&replay), false).expect("a question");
+        assert!(plain.contains("sourdough"), "{plain}");
     }
 
     #[test]
