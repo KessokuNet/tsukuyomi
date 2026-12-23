@@ -956,11 +956,16 @@ impl Agent {
         // The step budget follows what kind of conversation this is: a task
         // (a subagent working a brief in its own conversation) gets the task
         // tier, because "fix this and run the tests" legitimately spends
-        // dozens of model calls; a chat turn keeps the chat tier. The loop
-        // breaker bounds both — a task repeating itself is answered with a
-        // warning long before either cap — and exhaustion is answered
-        // visibly on both (below).
-        let config = if is_task_context(context.as_str()) {
+        // dozens of model calls; an OpenAI API conversation gets it too,
+        // because its steps stream to the caller as they happen and the
+        // caller can cancel the turn by dropping the response — the stop
+        // is the caller's, not a budget's. A chat turn keeps the chat tier.
+        // The loop breaker bounds every tier — a repeating run is answered
+        // with a warning long before any cap — and exhaustion is answered
+        // visibly where a cap remains (below).
+        let config = if is_task_context(context.as_str())
+            || is_openai_context(context.as_str())
+        {
             config.with_max_turns(TASK_MAX_TURNS)
         } else {
             config
@@ -1161,6 +1166,18 @@ pub(crate) fn is_task_context(context: &str) -> bool {
     let tail = context.rsplit('/').next().unwrap_or(context);
     let tail = tail.strip_prefix("task:").unwrap_or(tail);
     tail.parse::<ulid::Ulid>().is_ok()
+}
+
+/// Whether `context` is an OpenAI API conversation: one the `/v1` endpoint
+/// (`platforms/openai.rs`) handed to its `openai:` wire, whose contexts
+/// therefore all start `openai:`. Detection is by that minted prefix, as
+/// with task contexts above: the wire forms the context and this crate
+/// drives the turn, so the string already states the fact. A context that
+/// already states the fact. A context that
+/// merely starts so without being one costs what a misread task context
+/// costs — the chat backstop, behind the same loop breaker.
+pub(crate) fn is_openai_context(context: &str) -> bool {
+    context.starts_with("openai:")
 }
 
 /// The accumulated text lines as one text block, in place: consecutive

@@ -14,7 +14,10 @@
 //! * an ordinary failure still fails the turn — visibility is for the
 //!   step limit, not a blanket;
 //! * a task conversation does not share the chat tier: it may spend past
-//!   the chat budget and finish, nested or root.
+//!   the chat budget and finish, nested or root;
+//! * neither does an OpenAI API conversation: its steps stream to the
+//!   caller and dropping the response cancels the turn, so it finishes
+//!   past the chat budget too.
 
 use std::fmt::Debug;
 use std::sync::{Arc, Mutex, Once, OnceLock};
@@ -248,6 +251,19 @@ async fn a_non_exhaustion_error_still_fails_the_turn() {
     assert!(
         error.contains("the turn failed") && !error.contains("step limit"),
         "an ordinary failure still fails the turn (the hub's generic failure, not a visible step-limit answer): {error}"
+    );
+}
+
+#[tokio::test]
+async fn an_api_turn_may_spend_past_the_chat_budget_and_finish() {
+    // 40 distinct tool calls, then an answer: past the chat tier's 32, in
+    // an OpenAI API conversation (`openai:<key>`), whose caller sees every
+    // step stream and can cancel by dropping the response.
+    let model = Scripted::tooling(40);
+    let (result, _store, _scratch) = turn("openai:steps", model).await;
+    assert_eq!(
+        result.expect("an API turn finishes past the chat budget"),
+        "done"
     );
 }
 

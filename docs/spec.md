@@ -230,7 +230,10 @@ task conversation does not share the chat tier: the forms the task runner mints
 with no finite budget (`usize::MAX`; rig has no unbounded setting — zero emits no
 calls at all — so max-int is the disable equivalent), because a brief like "fix
 this and run the tests" legitimately spends dozens of model calls and the loop
-breaker is the runaway defense. The agent reads the tier off that minted shape —
+breaker is the runaway defense. An OpenAI API conversation (`openai:<key>`) runs with
+no finite budget likewise: its steps stream to the caller as they happen, and the caller
+can cancel the turn by dropping the response, so the stop there is the caller's own,
+behind the loop breaker. The agent reads the tier off that minted shape —
 the same crate forms the context and drives the turn — and misreading a chat fork
 that merely ends in a ULID-shaped segment costs only the loss of the chat
 backstop behind the same loop breaker. Spending the chat tier ends the same way
