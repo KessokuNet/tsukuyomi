@@ -978,10 +978,25 @@ enum Replay {
     },
 }
 
+/// A replayed call's name as the model was offered it: a tool the client
+/// declared this request by that wire name was offered under the
+/// `client__` prefix, so history must speak the prefixed name or the
+/// model imitates the bare wire name from its own past turns and calls a
+/// tool that does not exist in its catalogue ("unknown function").
+fn model_name(name: &str, declared: &HashSet<String>) -> String {
+    if declared.contains(name) {
+        format!("{CLIENT}__{name}")
+    } else {
+        name.to_string()
+    }
+}
+
 impl Replay {
     /// The turn as a canonical message, its call facts in metadata — the
-    /// agent renders it back as the rig turn it was.
-    fn canonical(&self) -> Message {
+    /// agent renders it back as the rig turn it was. Call names a client
+    /// tool declared this request ride under their prefixed model name
+    /// (see [`model_name`]); the agent's own calls keep theirs.
+    fn canonical(&self, declared: &HashSet<String>) -> Message {
         match self {
             Self::User(text) => Message::say(text.clone()),
             Self::Agent { text, calls } => {
@@ -994,7 +1009,7 @@ impl Replay {
                             .iter()
                             .map(|(id, name, arguments)| json!({
                                 "id": id,
-                                "name": name,
+                                "name": model_name(name, declared),
                                 "arguments": serde_json::from_str::<Value>(arguments)
                                     .unwrap_or_else(|_| Value::String(arguments.clone())),
                             }))
@@ -1009,9 +1024,10 @@ impl Replay {
                     .metadata
                     .insert(TOOL_CALL_ID_METADATA_KEY.to_string(), json!(call));
                 if let Some(name) = name {
-                    message
-                        .metadata
-                        .insert(TOOL_NAME_METADATA_KEY.to_string(), json!(name));
+                    message.metadata.insert(
+                        TOOL_NAME_METADATA_KEY.to_string(),
+                        json!(model_name(name, declared)),
+                    );
                 }
                 message
             }
@@ -1045,7 +1061,7 @@ const UNANSWERED_CALL: &str = "error: this tool call was not executed by the cli
 /// failure and retries differently instead of re-issuing a call into a
 /// placeholder. (A durable conversation needs no such synthesis: its
 /// suspended run simply stays waiting for the answer.)
-fn replay_history(items: &[Replay], split: usize) -> Vec<Message> {
+fn replay_history(items: &[Replay], split: usize, declared: &HashSet<String>) -> Vec<Message> {
     let answered: std::collections::HashSet<&str> = items
         .iter()
         .filter_map(|item| match item {
@@ -1055,7 +1071,7 @@ fn replay_history(items: &[Replay], split: usize) -> Vec<Message> {
         .collect();
     let mut history = Vec::with_capacity(split);
     for item in &items[..split] {
-        history.push(item.canonical());
+        history.push(item.canonical(declared));
         if let Replay::Agent { calls, .. } = item {
             for (id, name, _) in calls {
                 if !answered.contains(id.as_str()) {
@@ -1070,7 +1086,7 @@ fn replay_history(items: &[Replay], split: usize) -> Vec<Message> {
                             call: id.clone(),
                             name: Some(name.clone()),
                         }
-                        .canonical(),
+                        .canonical(declared),
                     );
                 }
             }
@@ -1197,7 +1213,16 @@ fn parse_chat(body: &Map<String, Value>) -> Result<ChatRequest, Refusal> {
             "messages",
         ));
     }
-    let history = replay_history(&items, split);
+    let declared: HashSet<String> = tools
+        .iter()
+        .map(|tool| {
+            tool.name
+                .strip_prefix(&format!("{CLIENT}__"))
+                .unwrap_or(&tool.name)
+                .to_string()
+        })
+        .collect();
+    let history = replay_history(&items, split, &declared);
     let fresh = &items[split..];
     let asked: Vec<String> = fresh.iter().map(Replay::as_ask).collect();
 
@@ -1770,7 +1795,16 @@ async fn parse_responses(
                 "input",
             ));
         }
-        let history = replay_history(&replay, split);
+        let declared: HashSet<String> = tools
+            .iter()
+            .map(|tool| {
+                tool.name
+                    .strip_prefix(&format!("{CLIENT}__"))
+                    .unwrap_or(&tool.name)
+                    .to_string()
+            })
+            .collect();
+        let history = replay_history(&replay, split, &declared);
         let fresh = &replay[split..];
         let asked: Vec<String> = fresh.iter().map(Replay::as_ask).collect();
         let sent = lines.iter().map(|line| line.chars().count()).sum();
@@ -2877,9 +2911,12 @@ mod tests {
             parsed.history[1].metadata[TOOL_CALLS_METADATA_KEY][0]["id"],
             "call_1"
         );
+        // Under the name the model was offered it, not the wire name:
+        // history imitating the bare name is what produced
+        // "unknown function" calls against the prefixed catalogue.
         assert_eq!(
             parsed.history[1].metadata[TOOL_CALLS_METADATA_KEY][0]["name"],
-            "lookup"
+            "client__lookup"
         );
         assert_eq!(
             parsed.history[1].metadata[TOOL_CALLS_METADATA_KEY][0]["arguments"]["q"],
@@ -2889,7 +2926,10 @@ mod tests {
 
         // A finished exchange stays in the replay as turns: the result a
         // tool-result turn naming its call and tool, the answer after it.
-        let later = json!({ "messages": [
+        let later = json!({
+            "tools": [{ "type": "function",
+                        "function": { "name": "lookup", "parameters": { "type": "object" } } }],
+            "messages": [
             { "role": "user", "content": "look it up" },
             { "role": "assistant", "content": null, "tool_calls": [
                 { "id": "call_1", "type": "function",
@@ -2906,7 +2946,10 @@ mod tests {
             parsed.history[2].metadata[TOOL_CALL_ID_METADATA_KEY],
             "call_1"
         );
-        assert_eq!(parsed.history[2].metadata[TOOL_NAME_METADATA_KEY], "lookup");
+        assert_eq!(
+            parsed.history[2].metadata[TOOL_NAME_METADATA_KEY],
+            "client__lookup"
+        );
         assert_eq!(parsed.history[3].text(), "it was found");
 
         // An unnamed result still rides, headed unknown, rather than
@@ -2921,7 +2964,10 @@ mod tests {
         // A call the client never answered — handed over, then skipped or
         // unrun in its session — rides in history as a failed result, so
         // the model retries from an explicit failure, not a placeholder.
-        let unanswered = json!({ "messages": [
+        let unanswered = json!({
+            "tools": [{ "type": "function",
+                        "function": { "name": "lookup", "parameters": { "type": "object" } } }],
+            "messages": [
             { "role": "user", "content": "look it up" },
             { "role": "assistant", "content": null, "tool_calls": [
                 { "id": "call_9", "type": "function",
@@ -2933,7 +2979,10 @@ mod tests {
         assert_eq!(parsed.history.len(), 3, "{:?}", parsed.history);
         assert!(parsed.history[2].text().contains("not executed by the client"));
         assert_eq!(parsed.history[2].metadata[TOOL_CALL_ID_METADATA_KEY], "call_9");
-        assert_eq!(parsed.history[2].metadata[TOOL_NAME_METADATA_KEY], "lookup");
+        assert_eq!(
+            parsed.history[2].metadata[TOOL_NAME_METADATA_KEY],
+            "client__lookup"
+        );
     }
 
     #[test]
