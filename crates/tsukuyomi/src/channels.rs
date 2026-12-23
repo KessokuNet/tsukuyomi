@@ -329,7 +329,8 @@ pub struct Message {
     /// turn resumes, as any executed tool's result is read. Empty unless
     /// the sender is answering calls earlier turns of its own presented.
     /// Answers arriving where no run is waiting are replayed history and
-    /// are dropped at the agent rather than failing the turn.
+    /// are embedded in the turn's prompt at the agent, not run into a
+    /// checkpoint and not failing the turn.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_answers: Vec<(String, String)>,
     /// Names of the agent's own tools this turn must not offer, and must not
@@ -1691,12 +1692,28 @@ async fn serve<T: Turns>(
         let reply: Reply = match turn {
             Ok(text) => Ok(Arc::new(Answer::new(crate::id().to_string(), text))),
             Err(error) => {
-                tracing::error!(
-                    context = %context,
-                    arrivals = arrivals.len(),
-                    error = %error,
-                    "a turn failed; the context stays open"
-                );
+                // An intentional cancel (a dropped response, a cancel
+                // route) is not a failure: the driver settled the run
+                // exactly as asked. Typed, not text-matched: rig's
+                // Cancelled variant inside core's Rig refusal.
+                let cancelled = error.downcast_ref::<tsukuyomi_core::Error>().is_some_and(|e| {
+                    matches!(e, tsukuyomi_core::Error::Rig(rig) if matches!(**rig, rig_agent::run::PromptError::Cancelled { .. }))
+                });
+                if cancelled {
+                    tracing::warn!(
+                        context = %context,
+                        arrivals = arrivals.len(),
+                        error = %error,
+                        "a turn was cancelled; the context stays open"
+                    );
+                } else {
+                    tracing::error!(
+                        context = %context,
+                        arrivals = arrivals.len(),
+                        error = %error,
+                        "a turn failed; the context stays open"
+                    );
+                }
                 Err(Arc::from("the turn failed; the context is still open"))
             }
         };

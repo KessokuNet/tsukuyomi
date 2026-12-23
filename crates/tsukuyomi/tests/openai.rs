@@ -118,6 +118,21 @@ impl Model for Gated {
     }
 }
 
+/// Answers only if the orphaned result reached its prompt as history.
+struct SeesOrphan;
+
+#[async_trait]
+impl Model for SeesOrphan {
+    async fn complete(&self, request: CompletionRequest) -> tsukuyomi_core::Result<ModelReply> {
+        let history = serde_json::to_string(&request.chat_history).unwrap_or_default();
+        if history.contains("42") {
+            Ok(ModelReply::text(ANSWER))
+        } else {
+            Ok(ModelReply::text("lost it"))
+        }
+    }
+}
+
 async fn serve(token: Option<&str>, pace: Duration, keepalive: Duration) -> Served {
     serve_with(Arc::new(Paced { pace }), token, keepalive).await
 }
@@ -582,9 +597,12 @@ async fn a_response_client_tool_round_trips_by_call_id() {
 #[tokio::test]
 async fn orphaned_tool_answers_are_replayed_history_not_a_failure() {
     let served = quick().await;
+    // The Responses half runs on a model that answers only if the
+    // orphaned result was embedded in its prompt.
+    let orphaned = serve_with(Arc::new(SeesOrphan), None, Duration::from_secs(15)).await;
 
     let answered: Value = post(
-        &served,
+        &orphaned,
         "/v1/responses",
         None,
         &[],

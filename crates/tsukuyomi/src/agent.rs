@@ -877,7 +877,7 @@ impl Agent {
                 held.push(held_message);
             }
         }
-        let batch: Vec<Message> = held
+        let mut batch: Vec<Message> = held
             .iter()
             .cloned()
             .chain(arrivals.iter().cloned())
@@ -948,15 +948,28 @@ impl Agent {
         // carries completed exchanges whose results were already consumed
         // in the conversation they belong to, and refusing the turn for
         // them answers nothing at all. Only a checkpointed run can be
-        // waited on, so with none stored the answers are dropped with a
-        // warning; answers that do meet a waiting run keep the driver's
-        // strict by-id matching.
+        // waited on, so with none stored the answers are embedded in this
+        // turn's prompt instead — as context the model can use, rather
+        // than dropped and redone; answers that do meet a waiting run
+        // keep the driver's strict by-id matching.
         if !answers.is_empty()
             && let Ok(stored) = self.store.load(context.as_str()).await
             && stored.run.is_none()
         {
             let ids: Vec<&str> = answers.iter().map(|(id, _)| id.as_str()).collect();
-            tracing::warn!(%context, calls = ids.join(", "), "tool results arrived for calls no run is waiting for; treating them as replayed history");
+            tracing::warn!(%context, calls = ids.join(", "), "tool results arrived for calls no run is waiting for; embedding them as replayed history");
+            if let Some(last) = batch.last_mut() {
+                for (id, output) in &answers {
+                    let total = output.chars().count();
+                    let mut shown: String = output.chars().take(8_000).collect();
+                    if total > 8_000 {
+                        shown.push('…');
+                    }
+                    last.parts.push(crate::channels::Part::text(format!(
+                        "[earlier tool result for call {id}]\n{shown}"
+                    )));
+                }
+            }
             answers.clear();
         }
         let config = RunConfig::new(spec)

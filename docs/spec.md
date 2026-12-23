@@ -546,8 +546,9 @@ client never sees, the turn checkpoints at a call the client must run, and the c
 next request answers it by call id (`function_call_output` on Responses, a `tool`
 message on Chat Completions), resuming that run. Answers arriving where no run is
 waiting on them — a forked or statelessly replayed history carrying completed
-exchanges — are dropped with a warning as replayed history rather than failing the
-turn; answers that meet a waiting run keep strict by-id matching. The agent's own calls are not shown on
+exchanges — are embedded in the turn's prompt as replayed history (warned in the
+log) rather than failing the turn; answers that meet a waiting run keep strict
+by-id matching. The agent's own calls are not shown on
 either wire, and `task` is not offered there at all: a spawned task would work in the
 background while its caller waits on the response, and its end could never reach them.
 Those turns' prompts say so, and send the model to the calling harness's tools instead
