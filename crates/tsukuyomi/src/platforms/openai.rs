@@ -1029,6 +1029,56 @@ impl Replay {
     }
 }
 
+/// What a client call that was never answered rides as in the history:
+/// the client was handed the call and produced no result for it — the
+/// tool is not available in its session — so the model is told it failed
+/// rather than calling into the void again.
+const UNANSWERED_CALL: &str = "error: this tool call was not executed by the client (the tool is \
+     not available in the client session). Do not repeat it unchanged; use another approach.";
+
+/// The replay's history as canonical turns, up to `split`.
+///
+/// A call in that history no later turn answers — neither in the history
+/// nor in the fresh ask that follows it — never ran on the client: it is
+/// recorded right after its call as a failed tool result
+/// ([`UNANSWERED_CALL`]), so the next model call reads an explicit
+/// failure and retries differently instead of re-issuing a call into a
+/// placeholder. (A durable conversation needs no such synthesis: its
+/// suspended run simply stays waiting for the answer.)
+fn replay_history(items: &[Replay], split: usize) -> Vec<Message> {
+    let answered: std::collections::HashSet<&str> = items
+        .iter()
+        .filter_map(|item| match item {
+            Replay::Tool { call, .. } => Some(call.as_str()),
+            _ => None,
+        })
+        .collect();
+    let mut history = Vec::with_capacity(split);
+    for item in &items[..split] {
+        history.push(item.canonical());
+        if let Replay::Agent { calls, .. } = item {
+            for (id, name, _) in calls {
+                if !answered.contains(id.as_str()) {
+                    tracing::warn!(
+                        tool = %name,
+                        call = %id,
+                        "a replayed client call was never answered; recording it as failed"
+                    );
+                    history.push(
+                        Replay::Tool {
+                            text: UNANSWERED_CALL.to_string(),
+                            call: id.clone(),
+                            name: Some(name.clone()),
+                        }
+                        .canonical(),
+                    );
+                }
+            }
+        }
+    }
+    history
+}
+
 /// Where a replay's history ends and its fresh ask begins: just after the
 /// last turn the agent answered, counting its calls. Everything after is
 /// what this request adds — a user message, or the results answering the
@@ -1147,8 +1197,8 @@ fn parse_chat(body: &Map<String, Value>) -> Result<ChatRequest, Refusal> {
             "messages",
         ));
     }
-    let (earlier, fresh) = items.split_at(split);
-    let history: Vec<Message> = earlier.iter().map(Replay::canonical).collect();
+    let history = replay_history(&items, split);
+    let fresh = &items[split..];
     let asked: Vec<String> = fresh.iter().map(Replay::as_ask).collect();
 
     let stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
@@ -1720,8 +1770,8 @@ async fn parse_responses(
                 "input",
             ));
         }
-        let (earlier, fresh) = replay.split_at(split);
-        let history: Vec<Message> = earlier.iter().map(Replay::canonical).collect();
+        let history = replay_history(&replay, split);
+        let fresh = &replay[split..];
         let asked: Vec<String> = fresh.iter().map(Replay::as_ask).collect();
         let sent = lines.iter().map(|line| line.chars().count()).sum();
         // Stateless keeps nothing between requests, so the client's
@@ -2867,6 +2917,23 @@ mod tests {
         ]});
         let parsed = parse_chat(&body(unnamed)).expect("a tolerant replay");
         assert!(parsed.text.contains("[tool result for unknown]"), "{}", parsed.text);
+
+        // A call the client never answered — handed over, then skipped or
+        // unrun in its session — rides in history as a failed result, so
+        // the model retries from an explicit failure, not a placeholder.
+        let unanswered = json!({ "messages": [
+            { "role": "user", "content": "look it up" },
+            { "role": "assistant", "content": null, "tool_calls": [
+                { "id": "call_9", "type": "function",
+                  "function": { "name": "lookup", "arguments": "{}" } }] },
+            { "role": "user", "content": "thanks" },
+        ]});
+        let parsed = parse_chat(&body(unanswered)).expect("a replay with a skipped call");
+        assert!(parsed.text.ends_with("thanks"), "{}", parsed.text);
+        assert_eq!(parsed.history.len(), 3, "{:?}", parsed.history);
+        assert!(parsed.history[2].text().contains("not executed by the client"));
+        assert_eq!(parsed.history[2].metadata[TOOL_CALL_ID_METADATA_KEY], "call_9");
+        assert_eq!(parsed.history[2].metadata[TOOL_NAME_METADATA_KEY], "lookup");
     }
 
     #[test]

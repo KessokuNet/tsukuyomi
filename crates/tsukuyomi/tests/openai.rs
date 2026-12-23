@@ -121,6 +121,23 @@ impl Model for Gated {
     }
 }
 
+/// Calls the client's `ghost` tool, and answers only once a call it made
+/// is recorded failed in its history: the client was handed the call, its
+/// session has no such tool, and no result ever came back — the replay
+/// must say so, or the model calls into the void again.
+struct Ghost;
+
+#[async_trait]
+impl Model for Ghost {
+    async fn complete(&self, request: CompletionRequest) -> tsukuyomi_core::Result<ModelReply> {
+        let history = serde_json::to_string(&request.chat_history).unwrap_or_default();
+        if history.contains("not executed by the client") {
+            return Ok(ModelReply::text(ANSWER));
+        }
+        ModelReply::tool_call("call_ghost", "client__ghost", json!({}))
+    }
+}
+
 /// Answers only if the orphaned result reached its prompt as history.
 struct SeesOrphan;
 
@@ -544,6 +561,56 @@ async fn a_chat_client_tool_round_trips_by_call_id() {
             { "role": "user", "content": "look it up" },
             { "role": "assistant", "content": null, "tool_calls": [call] },
             { "role": "tool", "tool_call_id": "call_probe", "content": "42" },
+        ] }),
+    )
+    .await
+    .json()
+    .await
+    .expect("a chat.completion");
+    assert_eq!(second["choices"][0]["message"]["content"], ANSWER);
+    assert_eq!(second["choices"][0]["finish_reason"], "stop");
+}
+
+/// Regression (a client tool its session cannot run): the call is handed
+/// over, the client never answers it, and the next replay records it as a
+/// failed tool result — the model retries from an explicit failure
+/// instead of the call vanishing into a placeholder.
+#[tokio::test]
+async fn an_unanswered_client_call_rides_back_as_a_failure() {
+    let served = serve_with(Arc::new(Ghost), None, Duration::from_secs(15)).await;
+    let ghost_tools = json!([{
+        "type": "function",
+        "function": { "name": "ghost", "parameters": { "type": "object" } },
+    }]);
+    let first: Value = post(
+        &served,
+        "/v1/chat/completions",
+        None,
+        &[],
+        json!({ "model": "tsukuyomi", "tools": ghost_tools, "messages": [
+            { "role": "user", "content": "look it up" }] }),
+    )
+    .await
+    .json()
+    .await
+    .expect("a chat.completion");
+    let choice = &first["choices"][0];
+    assert_eq!(choice["finish_reason"], "tool_calls");
+    let call = &choice["message"]["tool_calls"][0];
+    assert_eq!(call["id"], "call_ghost");
+    assert_eq!(call["function"]["name"], "ghost");
+
+    // The client sends the next turn without ever answering the call: its
+    // session has no such tool, so there was nothing to answer with.
+    let second: Value = post(
+        &served,
+        "/v1/chat/completions",
+        None,
+        &[],
+        json!({ "model": "tsukuyomi", "tools": ghost_tools, "messages": [
+            { "role": "user", "content": "look it up" },
+            { "role": "assistant", "content": null, "tool_calls": [call] },
+            { "role": "user", "content": "again" },
         ] }),
     )
     .await

@@ -556,7 +556,8 @@ client never sees, the turn checkpoints at a call the client must run, and the c
 next request answers it by call id (`function_call_output` on Responses, a `tool`
 message on Chat Completions): on a durable conversation that resumes the checkpointed
 run by id; statelessly the result rides in the replay as a tool-result turn in the
-history. Answers
+history — and a call the client never answered (its session has no such tool) rides as a
+failed tool result there, so the model retries from an explicit failure. Answers
 arriving where no run is waiting on them are likewise embedded in the turn's prompt
 as replayed history (warned in the log) rather than failing the turn. The agent's own
 calls are not shown on either wire, and `task` is not offered there at all: a spawned
