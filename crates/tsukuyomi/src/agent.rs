@@ -999,19 +999,27 @@ impl Agent {
         let delegate = !withheld.iter().any(|name| name == crate::tasks::TASK_TOOL);
 
         let mut spec = self.spec.clone();
-        if let Some(prompt) = &self.prompt {
-            // The rules that bear on this batch, RAG'd from the store: served
-            // from the per-conversation cache at once, refreshed in the
-            // background. `None` keeps the base prompt alone.
-            let block = match &self.rule_recall {
+        // The rules that bear on this batch, RAG'd from the store: served
+        // from the per-conversation cache at once, refreshed in the
+        // background. Kept as their own system message, separate from the
+        // stable preamble, so a change in which rules match invalidates only
+        // that message and the cached prefix before it stays put.
+        let rules_block: Option<String> = if self.prompt.is_some() {
+            match &self.rule_recall {
                 Some(rule_recall) => rule_recall.section(context, &batch),
                 None => None,
-            };
+            }
+        } else {
+            None
+        };
+        if let Some(prompt) = &self.prompt {
             // A run already in flight keeps the prompt it was checkpointed with; this is the
             // one a new run starts from.
-            spec.preamble = Some(
-                prompt.conversation_with_rules(context.as_str(), block.as_deref(), delegate)?,
-            );
+            spec.preamble = Some(prompt.conversation_with_rules(
+                context.as_str(),
+                None,
+                delegate,
+            )?);
         }
         // What the store says bears on this batch goes into the prompt as a document, which
         // rig places after the system preamble; a resumed run keeps the prompt it was
@@ -1178,10 +1186,16 @@ impl Agent {
         // the prompt is the conversation as turns — never one merged
         // message re-told whole each request. A resumed run ignores the
         // seed and carries its own (see `Driver::drive_with_history`).
-        let seed: Vec<RigMessage> = batch
+        let mut seed: Vec<RigMessage> = batch
             .iter()
             .flat_map(|arrival| arrival.history.iter().map(Self::history_message))
             .collect();
+        // Rules ride as their own leading system message, after the stable
+        // preamble and before any replayed history, so they stay instructions
+        // while the preamble's cache stays stable.
+        if let Some(block) = &rules_block {
+            seed.insert(0, RigMessage::System { content: block.clone() });
+        }
         let outcome = match driver
             .drive_with_history(
                 context.as_str(),
