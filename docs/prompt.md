@@ -163,24 +163,16 @@ goes last in the prompt, where a change invalidates the least of the cache.
 when a new run starts; a run resumed from its checkpoint keeps the one it was
 saved with.
 
-**Standing rules are data, not prompt text.** The built-in template above is
+**Standing rules are data, and RAG'd, not prompt text.** The built-in template above is
 all the code says; behavior the bot must always follow lives in `rule` rows
-(0026, one rule per row), amended with `memory_sql` and read again for every
-turn, so an amendment is the next turn's with no redeploy. The composed block
-sits last in the preamble, after the skills: still inside the cached prefix,
-and as late in it as a standing instruction can sit, so an amended rule
-invalidates only the block itself. For a given set of rows the bytes are fixed
-(oldest first, trimmed, nothing that moves), so the prefix is byte-stable
-until the rows change. A bot folder's own template may place `{{ rules }}`
-where it likes; one that never mentions it still gets the block appended, so a
-rule cannot be templated away.
-
-The prompt design assumes a window of at least 32k tokens. Below that floor
-the block is capped at a quarter of the conversation's allowance and the
-oldest rules are dropped first (the block says how many went); the newest rule
-is kept whole even alone over the cap. With no window known, nothing is
-truncated. A store that cannot answer within 2.5s costs the turn its rules,
-not its answer.
+(0026, one rule per row), amended with `memory_sql`. Instead of carrying every
+row in the cached prefix, a turn is given the few rules that bear on its batch,
+the same way auto-recall gives it the memories that bear on it: a per-conversation
+cache served at once, refreshed in the background, so the turn path never waits
+on the store. A bot folder's own template may place `{{ rules }}` where it
+likes; one that never mentions it still gets the block appended, so a rule
+cannot be templated away. A store that cannot answer within 2.5s costs the turn
+its rules, not its answer.
 
 **Memory**, when the bot has its tools (`with_memory`; the bot always does, since
 it always has its database): recall before you guess, keep facts with

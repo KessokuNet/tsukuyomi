@@ -10,7 +10,7 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 use tsukuyomi_core::{Error, Result};
 
-use crate::memory::{Memories, at, reason};
+use crate::memory::{Hit, Memories, at, plain, reason, terms};
 
 /// One standing rule, as its row stands.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,6 +63,68 @@ impl Memories {
             })?);
         }
         Ok(rules)
+    }
+
+    /// The standing rules that bear on `question`, best first, at most `limit`.
+    ///
+    /// BM25 over `rule.text` only — rules are short standing instructions, so
+    /// words are enough and there is no vector pass. An empty question (or one
+    /// with no searchable terms) answers nothing.
+    pub async fn search_rules(&self, question: &str, limit: usize) -> Result<Vec<Hit>> {
+        let terms = terms(question);
+        if terms.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let matches: Vec<String> = (0..terms.len())
+            .map(|index| format!("text @{}@ $t{}", index, index))
+            .collect();
+        let score: Vec<String> = (0..terms.len())
+            .map(|index| format!("search::score({})", index))
+            .collect();
+        let query = format!(
+            "SELECT <string> id AS id, text, {} AS score, <string> at AS at \
+             FROM rule WHERE {} ORDER BY score DESC LIMIT {};",
+            score.join(" + "),
+            matches.join(" OR "),
+            limit
+        );
+        let vars: Vec<(String, Value)> = terms
+            .iter()
+            .enumerate()
+            .map(|(index, term)| (format!("t{}", index), Value::String(term.clone())))
+            .collect();
+        let answers = self.sql(&query, &vars).await?;
+        let answer = answers
+            .last()
+            .ok_or_else(|| Error::Tool("the store answered nothing".into()))?;
+        if !answer.ok() {
+            return Err(Error::Tool(format!(
+                "the rules were not searched: {}",
+                reason(answer)
+            )));
+        }
+        let mut hits = Vec::new();
+        for row in answer.result.as_array().cloned().unwrap_or_default() {
+            let id = match row.get("id").and_then(Value::as_str) {
+                Some(id) => id.to_string(),
+                None => continue,
+            };
+            let text = row.get("text").map(plain).unwrap_or_default();
+            if text.trim().is_empty() {
+                continue;
+            }
+            hits.push(Hit {
+                id,
+                column: "text".to_string(),
+                text,
+                score: row.get("score").and_then(Value::as_f64).unwrap_or(0.0),
+                bm25: row.get("score").and_then(Value::as_f64),
+                vector: None,
+                hits: 0,
+                at: row.get("at").and_then(Value::as_str).and_then(at),
+            });
+        }
+        Ok(hits)
     }
 }
 

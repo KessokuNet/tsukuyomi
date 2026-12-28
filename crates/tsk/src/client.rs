@@ -252,6 +252,64 @@ impl Client {
             ))
         }
     }
+
+    /// Begin a streaming send (`SendStreamingMessage`): the turn as SSE,
+    /// framed as task + artifact + status updates. The caller reads the
+    /// body as it arrives and parses each SSE frame's data as JSON.
+    pub async fn streaming_response(
+        &self,
+        context_id: &str,
+        text: &str,
+    ) -> Result<reqwest::Response, String> {
+        let url = format!("{}/", self.base);
+        let payload = send_streaming_request(context_id, text, &next_message_id(), &next_id());
+        let mut request = self
+            .http
+            .post(&url)
+            .header("accept", "text/event-stream")
+            .header("A2A-Version", "1.0")
+            .json(&payload);
+        if let Some(token) = &self.token {
+            request = request.bearer_auth(token);
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|error| describe(&url, &error))?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(response);
+        }
+        let body = response.text().await.unwrap_or_default();
+        if status.as_u16() == 401 || status.as_u16() == 403 {
+            Err(format!(
+                "the bot refused this caller (HTTP {status}): set its bearer token with --token or TSK_TOKEN{}",
+                snippet(&body)
+            ))
+        } else {
+            Err(format!(
+                "the bot answered HTTP {status} to SendStreamingMessage{}",
+                snippet(&body)
+            ))
+        }
+    }
+}
+
+/// A streaming send, as JSON: `SendStreamingMessage` in the caller's context.
+fn send_streaming_request(context_id: &str, text: &str, message_id: &str, id: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "SendStreamingMessage",
+        "params": {
+            "message": {
+                "messageId": message_id,
+                "contextId": context_id,
+                "role": "ROLE_USER",
+                "parts": [{ "text": text }],
+            },
+        },
+    })
 }
 
 /// A JSON-RPC envelope's `error` as one line: its message, and its code when it

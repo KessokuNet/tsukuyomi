@@ -34,6 +34,7 @@ cargo run -p tsk -- check                 # the agent card: name, skills, interf
 cargo run -p tsk -- ask say hello         # one message (context $USER), answer printed
 cargo run -p tsk -- steer <task-id> <words>  # a message to a running task, read at its next step boundary
 cargo run -p tsk -- trace                 # the bot's trace stream: TUI on a TTY, lines piped
+cargo run -p tsk -- tui                  # interactive chat window (ratatui) over A2A
 cargo run -p tsk -- acp                   # ACP on stdio for an editor, over A2A
 cargo run -p tsk -- mcp auth <name>       # authorize an OAuth MCP server on this host's toolserver (local: no bot contact)
 ```

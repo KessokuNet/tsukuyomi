@@ -56,12 +56,15 @@ const PAGE: usize = 20;
 /// How far one mouse-wheel notch scrolls, in lines.
 const WHEEL: usize = 3;
 
+/// How long to wait before retrying a dropped trace stream.
+const RECONNECT: Duration = Duration::from_secs(2);
+
 /// The stream's state, as the header prints it.
 #[derive(Debug, Clone)]
 enum ConnState {
     Connecting,
+    Reconnecting,
     Live,
-    Closed,
     Failed(String),
 }
 
@@ -69,8 +72,8 @@ impl ConnState {
     fn label(&self) -> String {
         match self {
             ConnState::Connecting => "connecting".to_string(),
+            ConnState::Reconnecting => "reconnecting".to_string(),
             ConnState::Live => "live".to_string(),
-            ConnState::Closed => "stream ended".to_string(),
             ConnState::Failed(error) => format!("failed: {error}"),
         }
     }
@@ -170,64 +173,139 @@ impl View {
 /// The connect happens before the alternate screen is entered, so a refused
 /// caller is an ordinary error line, not a screen full of escape codes.
 pub async fn run(client: &Client, after: Option<&str>, limit: usize) -> Result<()> {
-    let mut response = client
-        .trace_response(after, Some(limit))
-        .await
-        .map_err(|error| eyre!(error))?;
     let _guard = Restore::enter().context("entering the terminal")?;
     let mut terminal =
         Terminal::new(CrosstermBackend::new(io::stdout())).context("creating the terminal")?;
     let mut view = View::new(client.base().to_string());
-    view.state = ConnState::Live;
     let mut keys = EventStream::new();
-    let mut sse = Sse::default();
-    let mut stream_done = false;
     let mut keys_done = false;
     let mut tick = tokio::time::interval(TICK);
-    loop {
-        terminal
-            .draw(|frame| draw(frame, &view))
-            .context("drawing the terminal")?;
+    let mut after = after.map(str::to_string);
+    let mut last_after = after.clone();
+    'outer: while !view.quit {
+        // Connect (retrying on failure).
+        view.state = if after.is_some() && last_after.is_some() {
+            ConnState::Reconnecting
+        } else {
+            ConnState::Connecting
+        };
+        let mut response = loop {
+            match client.trace_response(after.as_deref(), Some(limit)).await {
+                Ok(r) => break r,
+                Err(error) => {
+                    view.state = ConnState::Failed(error);
+                    // Wait, but keep the UI live and allow quit.
+                    let deadline = tokio::time::Instant::now() + RECONNECT;
+                    while tokio::time::Instant::now() < deadline && !view.quit {
+                        terminal
+                            .draw(|frame| draw(frame, &view))
+                            .context("drawing the terminal")?;
+                        tokio::select! {
+                            _ = tokio::signal::ctrl_c() => { view.quit = true; }
+                            key = keys.next(), if !keys_done => {
+                                match key {
+                                    Some(Ok(Event::Key(k))) if k.kind != KeyEventKind::Release => view.on_key(k),
+                                    Some(Ok(Event::Mouse(m))) => view.on_mouse(m.kind),
+                                    Some(Ok(_)) => {}
+                                    Some(Err(_)) | None => keys_done = true,
+                                }
+                            }
+                            _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+                        }
+                    }
+                    if view.quit {
+                        break 'outer;
+                    }
+                }
+            }
+        };
         if view.quit {
             break;
         }
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => break,
-            key = keys.next(), if !keys_done => {
-                match key {
-                    Some(Ok(Event::Key(key))) if key.kind != KeyEventKind::Release => {
-                        view.on_key(key);
+        view.state = ConnState::Live;
+        let mut sse = Sse::default();
+        let mut stream_done = false;
+        while !stream_done && !view.quit {
+            terminal
+                .draw(|frame| draw(frame, &view))
+                .context("drawing the terminal")?;
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => { view.quit = true; }
+                key = keys.next(), if !keys_done => {
+                    match key {
+                        Some(Ok(Event::Key(key))) if key.kind != KeyEventKind::Release => {
+                            view.on_key(key);
+                        }
+                        Some(Ok(Event::Mouse(mouse))) => view.on_mouse(mouse.kind),
+                        Some(Ok(_)) => {}
+                        _ => keys_done = true,
                     }
-                    Some(Ok(Event::Mouse(mouse))) => view.on_mouse(mouse.kind),
-                    Some(Ok(_)) => {}
-                    _ => keys_done = true,
+                }
+                _ = tick.tick() => {}
+                chunk = response.chunk(), if !stream_done => {
+                    match chunk {
+                        Ok(Some(bytes)) => {
+                            let text = String::from_utf8_lossy(&bytes);
+                            for frame in sse.feed(&text) {
+                                if let Some(ts) = trace_started_at(&frame) {
+                                    last_after = Some(ts);
+                                }
+                                apply_frame(&mut view, &frame);
+                            }
+                        }
+                        Ok(None) => {
+                            for frame in sse.finish() {
+                                if let Some(ts) = trace_started_at(&frame) {
+                                    last_after = Some(ts);
+                                }
+                                apply_frame(&mut view, &frame);
+                            }
+                            stream_done = true;
+                        }
+                        Err(error) => {
+                            view.state = ConnState::Failed(error.to_string());
+                            stream_done = true;
+                        }
+                    }
                 }
             }
-            _ = tick.tick() => {}
-            chunk = response.chunk(), if !stream_done => {
-                match chunk {
-                    Ok(Some(bytes)) => {
-                        let text = String::from_utf8_lossy(&bytes);
-                        for frame in sse.feed(&text) {
-                            apply_frame(&mut view, &frame);
-                        }
-                    }
-                    Ok(None) => {
-                        for frame in sse.finish() {
-                            apply_frame(&mut view, &frame);
-                        }
-                        view.state = ConnState::Closed;
-                        stream_done = true;
-                    }
-                    Err(error) => {
-                        view.state = ConnState::Failed(error.to_string());
-                        stream_done = true;
+        }
+        if view.quit {
+            break;
+        }
+        // Prepare to reconnect from the last seen episode.
+        if let Some(ts) = &last_after {
+            after = Some(ts.clone());
+        }
+        view.state = ConnState::Reconnecting;
+        // brief pause, UI live
+        let deadline = tokio::time::Instant::now() + RECONNECT;
+        while tokio::time::Instant::now() < deadline && !view.quit {
+            terminal
+                .draw(|frame| draw(frame, &view))
+                .context("drawing the terminal")?;
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => { view.quit = true; }
+                key = keys.next(), if !keys_done => {
+                    match key {
+                        Some(Ok(Event::Key(k))) if k.kind != KeyEventKind::Release => view.on_key(k),
+                        Some(Ok(Event::Mouse(m))) => view.on_mouse(m.kind),
+                        Some(Ok(_)) => {}
+                        Some(Err(_)) | None => keys_done = true,
                     }
                 }
+                _ = tokio::time::sleep(Duration::from_millis(100)) => {}
             }
         }
     }
     Ok(())
+}
+
+fn trace_started_at(frame: &Frame) -> Option<String> {
+    let body: Value = serde_json::from_str(&frame.data).ok()?;
+    let trace = body.get("trace")?;
+    trace.get("started_at").and_then(Value::as_str).map(str::to_string)
+        .or_else(|| body.get("trace")?.get("startedAt").and_then(Value::as_str).map(str::to_string))
 }
 
 /// One SSE frame as a store event: the frame's event name, else the body's

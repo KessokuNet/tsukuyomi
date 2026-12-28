@@ -50,6 +50,7 @@ mod mcp;
 mod trace;
 mod trace_state;
 mod trace_tui;
+mod tui;
 
 use std::io::{IsTerminal, Write};
 use std::time::Duration;
@@ -164,6 +165,19 @@ enum Command {
         limit: Option<usize>,
     },
 
+    /// Open an interactive chat window (ratatui) over the bot's A2A wire.
+    ///
+    /// Streams each turn as it happens: the answer grows in place, tool
+    /// calls show as cards with their arguments, and subagent tasks are
+    /// followed through the ids the stream names. Reconnects on a dropped
+    /// stream.
+    Tui {
+        /// The conversation to chat in, as a contextId. Defaults to `$USER`
+        /// (or `tsk`), as `ask` does.
+        #[arg(long)]
+        context: Option<String>,
+    },
+
     /// Speak ACP on stdin and stdout, over A2A: the editor shim.
     ///
     /// A session is a bot conversation named for the session's working
@@ -252,6 +266,7 @@ async fn main() -> Result<()> {
             )
             .await
         }
+        Command::Tui { context } => tui::run(bot_client(&url, &token)?, context).await,
         Command::Acp {
             context,
             turn_timeout,

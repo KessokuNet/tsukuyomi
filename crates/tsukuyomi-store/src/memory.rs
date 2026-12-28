@@ -35,11 +35,12 @@ use tsukuyomi_core::{Error, Result};
 
 use crate::{StatementResult, SurrealRunStore};
 
-/// Tables recall never searches by words: the loop's own bookkeeping, the conversation
+/// Tables recall never searches by words: the loop's own bookkeeping and the conversation
 /// log (whose lines are reachable through the vector pass alone, and for a turn not at
-/// all: `recall_known` keeps them out of that pass too), and `rule` — standing rules are
-/// always in the prompt whole, so a word-match pass over them would only ever suggest
-/// showing a rule the turn already reads. The bot reads the log with SQL when it wants it.
+/// all: `recall_known` keeps them out of that pass too). `rule` is excluded too, but for
+/// a different reason: standing rules are RAG'd into the prompt by their own path
+/// (`crate::rules`), not by the memory card. The bot reads the log with SQL when it
+/// wants it.
 const UNSEARCHED: &[&str] = &["entry", "span", "trace", "step", "tool_call", "rule"];
 
 /// Reciprocal rank fusion's constant, the literature's and this store's.
@@ -517,7 +518,7 @@ pub(crate) fn identifier(name: &str) -> bool {
 }
 
 /// The words of a question worth searching on: lowercase, no stop words, no repeats.
-fn terms(question: &str) -> Vec<String> {
+pub(crate) fn terms(question: &str) -> Vec<String> {
     let mut terms: Vec<String> = Vec::new();
     for word in question
         .split(|c: char| !c.is_alphanumeric())

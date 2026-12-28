@@ -59,7 +59,7 @@ use crate::platforms::terminal::Terminal;
 use crate::platforms::{Actions, Platform};
 use crate::provider::Provider;
 use crate::recall::Recall;
-use crate::rules::Rules;
+use crate::rules::RuleRecall;
 use crate::scheduler::NatsTrigger;
 use crate::wake_tools::WakeTools;
 use crate::wire::Wire;
@@ -370,11 +370,11 @@ async fn run_bot(
     if let Some(wake_hook) = wake_hook {
         agent = agent.with_wake_hook(wake_hook);
     }
-    // The standing rules live in the store (`rule`, 0026), so the bot always
-    // has them to read: amending a row is the next turn's behavior, with no
-    // redeploy. Read every turn in `Agent::turn`, throttled and never fatal.
-    tracing::info!("each turn reads the standing rules from the store");
-    agent = agent.with_rules(Rules::new(memories.clone()));
+    // Standing rules live in the store (`rule`, 0026) and are RAG'd into each
+    // turn's prompt from there, so an amendment is the next turn's behavior,
+    // with no redeploy.
+    tracing::info!("each turn RAGs the standing rules from the store");
+    agent = agent.with_rule_recall(RuleRecall::new(memories.clone()));
     // A reconnecting platform (Discord) resumes from where the stored
     // arrivals end, so the bot can always say that — judge or no judge.
     agent = agent.with_arrivals(memories.clone());

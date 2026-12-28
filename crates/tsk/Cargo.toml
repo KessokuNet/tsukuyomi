@@ -17,6 +17,7 @@ path = "src/main.rs"
 # client of the wire, not part of the bot. The one tsukuyomi crate linked is the toolserver
 # library, and only for the LOCAL `tsk mcp auth` command (this host's toolserver config types
 # and its oauth login; see src/mcp.rs) — it never pulls the bot's store or loop in.
+a2a = { workspace = true }
 agent-client-protocol = { version = "5.7.0", features = ["stdio"] }
 clap.workspace = true
 crossterm = { version = "0.29", features = ["event-stream"] }

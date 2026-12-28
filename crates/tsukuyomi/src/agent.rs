@@ -21,7 +21,7 @@
 //! What the judge answered is kept per message in the store when there is one, so a message
 //! judged before — delivered again, or still unread after a restart — is not paid for twice.
 //! What the store says bears on a batch is put into its prompt before the run ([`Recall`]),
-//! the standing rules the store keeps are composed into the prompt's prefix ([`Rules`]),
+//! the rules that bear on the batch are RAG'd from the store into the prompt ([`crate::rules::RuleRecall`]),
 //! and what the bot answered is read back after it when `[memory].extract` names a model
 //! ([`Extractor`]).
 //!
@@ -61,7 +61,7 @@ use crate::channels::{
 use crate::judge::{Judge, Line, LineFile, Verdict};
 use crate::prompt::Prompt;
 use crate::recall::Recall;
-use crate::rules::Rules;
+use crate::rules::RuleRecall;
 
 /// How many of the transcript's last messages the judge is shown, the
 /// `judgeContextMessages` count.
@@ -201,9 +201,9 @@ pub struct Agent {
     arrivals: Option<Memories>,
     /// What the store says bears on a turn, put into its prompt. `None` asks nothing.
     recall: Option<Recall>,
-    /// The standing rules the store keeps, composed into the prompt's prefix.
-    /// `None` keeps the base prompt alone, as before they were data.
-    rules: Option<Rules>,
+    /// The rules that bear on a turn, RAG'd from the store and set into the prompt.
+    /// `None` keeps the base prompt alone.
+    rule_recall: Option<RuleRecall>,
     /// What a platform shows while a woken overheard turn works — Discord's
     /// typing sign. `None` (no Discord wired) shows nothing, as before.
     wake_hook: Option<WakeHook>,
@@ -237,7 +237,7 @@ impl Agent {
             verdicts: None,
             arrivals: None,
             recall: None,
-            rules: None,
+            rule_recall: None,
             wake_hook: None,
             api_withheld: Vec::new(),
         })
@@ -285,12 +285,9 @@ impl Agent {
         self
     }
 
-    /// The same bot, its standing rules read from the store and composed into
-    /// every new run's prompt prefix. Amendable in the store, taken up on the
-    /// next turn; a run already in flight keeps the prompt it was checkpointed
-    /// with, rules and all.
-    pub fn with_rules(mut self, rules: Rules) -> Self {
-        self.rules = Some(rules);
+    /// The same bot, RAG'ing standing rules from the store into each turn's prompt.
+    pub fn with_rule_recall(mut self, rule_recall: RuleRecall) -> Self {
+        self.rule_recall = Some(rule_recall);
         self
     }
 
@@ -1003,12 +1000,11 @@ impl Agent {
 
         let mut spec = self.spec.clone();
         if let Some(prompt) = &self.prompt {
-            // The standing rules, read anew so an amendment is this turn's:
-            // a store that cannot answer costs the block, not the turn (see
-            // `Rules`). The budget is this turn's, so the window floor and
-            // its truncation order are decided here, where the window is known.
-            let block = match &self.rules {
-                Some(rules) => rules.block(self.budget).await,
+            // The rules that bear on this batch, RAG'd from the store: served
+            // from the per-conversation cache at once, refreshed in the
+            // background. `None` keeps the base prompt alone.
+            let block = match &self.rule_recall {
+                Some(rule_recall) => rule_recall.section(context, &batch),
                 None => None,
             };
             // A run already in flight keeps the prompt it was checkpointed with; this is the

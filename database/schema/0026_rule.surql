@@ -23,3 +23,4 @@ DEFINE FIELD IF NOT EXISTS at ON rule TYPE datetime DEFAULT time::now() READONLY
   COMMENT 'When this rule was made; the read and truncation order is this, then the record id.';
 
 DEFINE INDEX IF NOT EXISTS rule_at ON rule FIELDS at;
+DEFINE INDEX IF NOT EXISTS rule_text_ft ON rule FIELDS text FULLTEXT ANALYZER tsukuyomi_text BM25(1.2,0.75);

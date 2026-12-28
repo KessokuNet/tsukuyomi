@@ -8104,6 +8104,7 @@ dependencies = [
 name = "tsk"
 version = "0.1.0"
 dependencies = [
+ "a2a-lf",
  "agent-client-protocol",
  "clap",
  "crossterm",
