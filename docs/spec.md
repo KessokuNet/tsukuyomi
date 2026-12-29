@@ -247,8 +247,9 @@ streamed (`Model::stream`) and its fragments leave as they arrive, while the rep
 settled is still the one complete `ModelReply`. A batch is every call that model turn
 asked for. The current driver executes them sequentially, not in parallel. A malformed call
 is not run; a tool error becomes a failed tool result the model can read, rather than killing
-the run merely because a tool failed. Unsupported Rig recovery/retry outcomes are returned
-as errors rather than simulated.
+the run merely because a tool failed. A call the model was not offered (a renamed or
+unknown tool) is skipped as a failed result the model reads, not a turn that fails;
+rig's retry/recovery outcomes beyond that are returned as errors rather than simulated.
 
 **A checkpoint may be made only before the first model call, or after every call in a tool
 batch has an answer and before the next model call.** `Run<Unsettled>` has no serialised
