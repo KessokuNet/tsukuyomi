@@ -242,7 +242,7 @@ fn spaced_script(c: char) -> bool {
 }
 
 fn section(hits: &[Hit]) -> Option<String> {
-    const HEAD: &str = "[rules] Standing rules that bear on these events (background, amendable in the store):";
+    const HEAD: &str = "[rules] Standing rules to follow (amendable in the store):";
     let mut used = HEAD.chars().count();
     let mut lines: Vec<String> = Vec::new();
     for hit in hits.iter().filter(|hit| !hit.text.trim().is_empty()) {

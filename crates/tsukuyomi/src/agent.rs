@@ -1002,8 +1002,10 @@ impl Agent {
         if let Some(prompt) = &self.prompt {
             // The rules that bear on this batch, RAG'd from the store: served
             // from the per-conversation cache at once, refreshed in the
-            // background. Composed into the prompt's preamble, last, so they
-            // read as standing instructions.
+            // background. Carried as a document (a user message after the
+            // leading system messages) rather than in the preamble, so the
+            // cached system prefix stays byte-stable across turns; phrased
+            // as instructions so they still read as standing rules.
             let block = match &self.rule_recall {
                 Some(rule_recall) => rule_recall.section(context, &batch),
                 None => None,
@@ -1012,9 +1014,16 @@ impl Agent {
             // one a new run starts from.
             spec.preamble = Some(prompt.conversation_with_rules(
                 context.as_str(),
-                block.as_deref(),
+                None,
                 delegate,
             )?);
+            if let Some(block) = block {
+                spec.static_context.push(Document {
+                    id: "rules".to_string(),
+                    text: block,
+                    additional_props: HashMap::new(),
+                });
+            }
         }
         // What the store says bears on this batch goes into the prompt as a document, which
         // rig places after the system preamble; a resumed run keeps the prompt it was
