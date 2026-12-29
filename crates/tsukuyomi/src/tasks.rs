@@ -186,7 +186,8 @@ impl TaskTools {
              empty conversation and the brief, has this tool too, and runs \
              asynchronously: start returns at once and the task works in the \
              background with longer timeouts than this conversation's. \
-             list: your tasks. result: a task's last final message (task: its ID). \
+             list: your tasks. result: a task's last final message (task: its ID); \
+             a running task's progress reads with read_context at its context. \
              wait: blocks until the tasks listed in tasks have ended (any: true for any \
              one of them), then gives each one's end and final message — capped \
              at 30s unless seconds says longer (max 3600), and while you wait \

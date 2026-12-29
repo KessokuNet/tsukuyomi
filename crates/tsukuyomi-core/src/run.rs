@@ -648,6 +648,14 @@ impl Checkpoint {
     pub fn is_done(&self) -> bool {
         self.inner.is_done()
     }
+
+    /// The turn the run is working on: its prompt and every assistant turn and
+    /// tool result so far, excluding the history it was seeded with. This is what
+    /// a reader shows while the turn is still in flight, before its messages
+    /// become entries.
+    pub fn messages(&self) -> Vec<rig_core::completion::Message> {
+        self.inner.messages().iter().map(|m| (**m).clone()).collect()
+    }
 }
 
 #[cfg(test)]

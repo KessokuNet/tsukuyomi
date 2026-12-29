@@ -105,9 +105,15 @@ impl ContextTools {
                 ))
             })?
             .map_err(|error| unanswered(place, error))?;
+        // A turn still in flight holds its own transcript in the checkpoint:
+        // a child task's work in progress is read from there, before its
+        // messages become entries.
+        let mut messages = stored.messages;
+        if let Some(run) = &stored.run {
+            messages.extend(run.messages());
+        }
         let now = chrono::Utc::now();
-        let mut lines: Vec<String> = stored
-            .messages
+        let mut lines: Vec<String> = messages
             .iter()
             .filter_map(|message| stored_line(message, &self.bot, now))
             .map(|line| {
@@ -365,5 +371,29 @@ mod tests {
             .await
             .expect_err("`place` is required");
         assert!(error.to_string().contains("place"), "{error}");
+    }
+
+    /// A child task at work: its turn is in flight, so its words live in the
+    /// checkpoint and not in entries yet. The parent should still be able to
+    /// read what it has done so far.
+    #[tokio::test]
+    async fn an_in_flight_turn_is_readable_before_it_is_saved() {
+        let (_scratch, store) = seeded().await;
+        let run = tsukuyomi_core::run::Run::start("the brief: look it up")
+            .checkpoint();
+        let context = "discord:#999/01M9T3DAZ8T5K6Z3E67D8V0H55";
+        store
+            .save(context, TurnState::in_flight(&run, &[]))
+            .await
+            .expect("the running turn stored");
+        let tools = ContextTools::new(store, Arc::new(Inner), "Kaguya");
+        let read = tools
+            .execute("read_context", &json!({ "place": context }))
+            .await
+            .expect("a running task's context reads");
+        assert!(
+            text_of(&read).contains("the brief: look it up"),
+            "{read}"
+        );
     }
 }
