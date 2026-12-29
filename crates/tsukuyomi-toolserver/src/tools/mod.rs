@@ -498,6 +498,29 @@ impl Registry {
                 return Some(entry);
             }
         }
+        // Retroactive migration: older tool calls used `<server>.<tool>`
+        // (and any other non-`[a-zA-Z0-9_-]` spelling); the registry now
+        // serves `<server>__<tool>` with the rest sanitized. Map the old
+        // name onto the new one so a run suspended on the old spelling still
+        // resolves.
+        let mut migrated = String::new();
+        for c in name.chars() {
+            if c == '.' {
+                migrated.push_str("__");
+            } else if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                migrated.push(c);
+            } else {
+                migrated.push('_');
+            }
+        }
+        if migrated != name
+            && let Some(entry) = self
+                .entries
+                .iter()
+                .find(|entry| entry.definition.name == migrated.as_str())
+        {
+            return Some(entry);
+        }
         None
     }
 

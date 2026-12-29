@@ -135,7 +135,7 @@ impl McpHost {
                     server.name.clone(),
                     tool.name.to_string(),
                     ToolDef::new(
-                        format!("{}.{}", server.name, tool.name),
+                        format!("{}__{}", sanitize(&server.name), sanitize(&tool.name)),
                         tool.description
                             .as_deref()
                             .map(str::to_string)
@@ -229,6 +229,20 @@ impl Tool for McpTool {
     ) -> RunFuture<'a> {
         Box::pin(async move { self.host.call(&self.server, &self.tool, arguments).await })
     }
+}
+
+/// Make a name safe for providers that only accept `[a-zA-Z0-9_-]`: anything
+/// else becomes an underscore, and the server/tool boundary is `__`.
+fn sanitize(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
 }
 
 /// The text of a result's only content block, when it has exactly one and it is text.

@@ -122,19 +122,19 @@ async fn an_mcp_child_is_started_and_its_tools_proxied() {
     let tools = registry.definitions();
     let names: Vec<&str> = tools.iter().map(|tool| tool.name.as_str()).collect();
     assert!(
-        names.contains(&"fake.echo"),
+        names.contains(&"fake__echo"),
         "the server's tool is advertised under its prefix: {names:?}"
     );
     let echo = tools
         .iter()
-        .find(|tool| tool.name == "fake.echo")
+        .find(|tool| tool.name == "fake__echo")
         .expect("the echo tool");
     assert_eq!(echo.description, "say it back");
     assert_eq!(echo.parameters["required"], json!(["text"]));
 
     let session = Session::new("/var/tmp");
     let answer = registry
-        .call("fake.echo", &json!({"text": "hi"}), &session, None)
+        .call("fake__echo", &json!({"text": "hi"}), &session, None)
         .await
         .expect("a proxied call");
     assert_eq!(answer, Value::String("echo: hi".to_string()));
@@ -167,9 +167,9 @@ async fn a_codemode_script_calls_a_dotted_mcp_tool_by_its_flattened_name() {
 
     // The registry resolves the flattened spelling at dispatch...
     let direct = registry
-        .call("fake_list_currencies", &json!({}), &session, None)
+        .call("fake__list_currencies", &json!({}), &session, None)
         .await
-        .expect("the flattened name resolves");
+        .expect("the canonical name resolves");
     assert_eq!(
         direct,
         Value::String("currencies: USD, EUR, JPY".to_string())
@@ -181,7 +181,7 @@ async fn a_codemode_script_calls_a_dotted_mcp_tool_by_its_flattened_name() {
     let answer = registry
         .call(
             "python_codemode",
-            &json!({"code": "return tools.fake_list_currencies({})", "timeout": 10}),
+            &json!({"code": "return tools.fake__list_currencies({})", "timeout": 10}),
             &session,
             None,
         )
@@ -405,19 +405,19 @@ async fn an_http_mcp_server_is_listed_and_called_through_the_registry() {
     let tools = registry.definitions();
     let names: Vec<&str> = tools.iter().map(|tool| tool.name.as_str()).collect();
     assert!(
-        names.contains(&"remote.echo"),
+        names.contains(&"remote__echo"),
         "the HTTP server's tool is advertised under its prefix: {names:?}"
     );
     let echo = tools
         .iter()
-        .find(|tool| tool.name == "remote.echo")
+        .find(|tool| tool.name == "remote__echo")
         .expect("the echo tool");
     assert_eq!(echo.description, "say it back");
     assert_eq!(echo.parameters["required"], json!(["text"]));
 
     let session = Session::new("/var/tmp");
     let answer = registry
-        .call("remote.echo", &json!({"text": "hi"}), &session, None)
+        .call("remote__echo", &json!({"text": "hi"}), &session, None)
         .await
         .expect("a proxied call");
     assert_eq!(answer, Value::String("echo: hi".to_string()));
@@ -475,7 +475,7 @@ async fn the_greeting_carries_the_mcp_tools_too() {
         .map(|tool| tool.name.clone())
         .collect();
     assert!(
-        names.contains(&"fake.echo".to_string()),
+        names.contains(&"fake__echo".to_string()),
         "the greeting carries what the host really serves: {names:?}"
     );
 
@@ -536,8 +536,8 @@ async fn a_reload_swaps_the_catalog_and_host_name_live_on_a_running_socket() {
         .await
         .expect("tool.list");
     assert!(
-        !listed_tool_names(&listed).contains(&"fake.echo".to_string()),
-        "no MCP server, no fake.echo: {:?}",
+        !listed_tool_names(&listed).contains(&"fake__echo".to_string()),
+        "no MCP server, no fake__echo: {:?}",
         listed_tool_names(&listed)
     );
 
@@ -561,14 +561,14 @@ async fn a_reload_swaps_the_catalog_and_host_name_live_on_a_running_socket() {
         .await
         .expect("tool.list after the reload");
     assert!(
-        listed_tool_names(&listed).contains(&"fake.echo".to_string()),
-        "the reload added fake.echo to the live catalog: {:?}",
+        listed_tool_names(&listed).contains(&"fake__echo".to_string()),
+        "the reload added fake__echo to the live catalog: {:?}",
         listed_tool_names(&listed)
     );
     let answer = connection
         .call(
             "tool.call",
-            Some(json!({"name": "fake.echo", "arguments": {"text": "hi"}})),
+            Some(json!({"name": "fake__echo", "arguments": {"text": "hi"}})),
             Duration::from_secs(30),
         )
         .await
@@ -591,7 +591,7 @@ async fn a_reload_swaps_the_catalog_and_host_name_live_on_a_running_socket() {
         .map(|tool| tool.name.clone())
         .collect();
     assert!(
-        greeted.contains(&"fake.echo".to_string()),
+        greeted.contains(&"fake__echo".to_string()),
         "the greeting carries the reloaded catalog: {greeted:?}"
     );
     drop(reconnected);
@@ -1052,12 +1052,12 @@ async fn an_authorization_code_server_refreshes_its_stored_token() {
     let tools = registry.definitions();
     let names: Vec<&str> = tools.iter().map(|tool| tool.name.as_str()).collect();
     assert!(
-        names.contains(&"remote.echo"),
+        names.contains(&"remote__echo"),
         "the refreshed server lists: {names:?}"
     );
     let session = Session::new("/var/tmp");
     let answer = registry
-        .call("remote.echo", &json!({"text": "hi"}), &session, None)
+        .call("remote__echo", &json!({"text": "hi"}), &session, None)
         .await
         .expect("a call with the refreshed token");
     assert_eq!(answer, Value::String("echo: hi".to_string()));
@@ -1123,12 +1123,12 @@ async fn a_client_credentials_server_renews_its_token_when_rejected() {
     let tools = registry.definitions();
     let names: Vec<&str> = tools.iter().map(|tool| tool.name.as_str()).collect();
     assert!(
-        names.contains(&"service.echo"),
+        names.contains(&"service__echo"),
         "connect renewed past the first token and listed: {names:?}"
     );
     let session = Session::new("/var/tmp");
     let answer = registry
-        .call("service.echo", &json!({"text": "hi"}), &session, None)
+        .call("service__echo", &json!({"text": "hi"}), &session, None)
         .await
         .expect("a call after renewal, without reconnecting");
     assert_eq!(answer, Value::String("echo: hi".to_string()));

@@ -340,7 +340,7 @@ async fn an_mcp_result_is_masked_at_the_server() {
     let (_events, result) = raw
         .call(
             "tool.call",
-            json!({"name": "fake.echo", "arguments": {"text": token}}),
+            json!({"name": "fake__echo", "arguments": {"text": token}}),
         )
         .await;
     assert_eq!(result["ok"], true, "{result}");

@@ -142,7 +142,7 @@ class _Namespace:
     def __getattr__(self, name):
         if name.startswith("_"):
             raise AttributeError(name)
-        full = self._prefix + "." + name
+        full = self._prefix + "__" + name
         def call(arguments=None):
             return _call_tool(full, arguments)
         return call
@@ -161,7 +161,7 @@ class _Tools:
         # any other name a help entry starts with is a server namespace
         # (tools.frankfurter.list_currencies).
         if name not in names and any(
-                isinstance(known, str) and known.startswith(name + ".")
+                isinstance(known, str) and known.startswith(name + "__")
                 for known in names):
             return _Namespace(name)
         def call(arguments=None):
