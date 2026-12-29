@@ -303,6 +303,15 @@ impl Run<Unsettled> {
         Ok(self.inner.model_response(turn)?)
     }
 
+    /// Treat a model-emitted call to a tool it was not offered as skipped, so
+    /// the model reads a failed result and retries from an explicit refusal
+    /// rather than the turn failing.
+    pub fn skip_invalid_tool_call(&mut self, reason: impl Into<String>) -> Result<ModelTurnOutcome> {
+        Ok(self
+            .inner
+            .resolve_invalid_tool_call(rig_agent::run::InvalidToolCallAction::skip(reason))?)
+    }
+
     /// The cancellation error, carrying the repaired history (`None` when no run is in
     /// flight to cancel).
     pub fn cancel(&mut self, reason: impl Into<String>) -> Error {

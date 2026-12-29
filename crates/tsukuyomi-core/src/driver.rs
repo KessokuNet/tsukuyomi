@@ -687,14 +687,40 @@ impl<'a> Driver<'a> {
                     };
                     match run.accept(reply)? {
                         ModelTurnOutcome::Continue { .. } => {}
-                        other => {
-                            return Err(Error::Unsupported {
-                                what: match other {
-                                    ModelTurnOutcome::NeedsResolution(_) => {
-                                        "invalid tool-call resolution"
+                        // The model called a tool it was not offered, or a name
+                        // the registry no longer has (a renamed MCP tool, say).
+                        // Answer it as a failed call the model can read rather
+                        // than failing the turn: skipping records a synthetic
+                        // result and suppresses the turn's other calls, so the
+                        // model retries from an explicit refusal.
+                        outcome @ ModelTurnOutcome::NeedsResolution(_) => {
+                            let mut outcome = outcome;
+                            loop {
+                                match outcome {
+                                    ModelTurnOutcome::NeedsResolution(context) => {
+                                        let reason = format!(
+                                            "`{}` is not a tool you can call here; it was not run.",
+                                            context.tool_name
+                                        );
+                                        outcome = run.skip_invalid_tool_call(reason)?;
                                     }
-                                    _ => "a retried or repaired turn",
-                                },
+                                    ModelTurnOutcome::Continue { .. } => break,
+                                    other => {
+                                        return Err(Error::Unsupported {
+                                            what: match other {
+                                                ModelTurnOutcome::TurnRetried => {
+                                                    "a retried or repaired turn"
+                                                }
+                                                _ => "an unsupported model-turn outcome",
+                                            },
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        _ => {
+                            return Err(Error::Unsupported {
+                                what: "a retried or repaired turn",
                             });
                         }
                     }
