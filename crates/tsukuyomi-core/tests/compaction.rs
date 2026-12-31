@@ -93,7 +93,13 @@ impl Model for Summarizing {
                 .map(|message| serde_json::to_string(&**message).unwrap_or_default())
                 .collect::<Vec<_>>()
                 .join("\n");
-            assert!(body.contains("[User]:"), "serialized as a transcript: {body:.200}");
+            // The oldest lines are dropped first when the span does not fit the
+            // summarizer's own window, so the check is that *a* labelled line of the
+            // transcript reached it, not that a particular one survived.
+            assert!(
+                body.contains("<conversation>") && body.contains("]: "),
+                "serialized as a transcript: {body:.200}"
+            );
             return Ok(ModelReply::text(SUMMARY_TEXT));
         }
         self.asked.lock().expect("a lock").push(
@@ -210,11 +216,14 @@ async fn a_full_window_shortens_the_request_and_never_the_transcript() {
         .await
         .expect("the conversation is stored");
 
-    let model = Remembers::default();
-    // A window far too small for the conversation, with nothing reserved: every result that
-    // may go, goes.
-    let config =
-        RunConfig::new(RunSpec::default()).with_budget(ContextBudget::new(2_000).with_reserve(0));
+    // The summarizer is down, so what is left is the soft trim. A conversation whose summary
+    // cannot be had is sent at the brim of the window rather than not at all, and the
+    // transcript stays whole — the property this test has always pinned.
+    let model = Summarizing::new(true);
+    // Window far too small for the conversation, nothing reserved, a small tail kept verbatim
+    // so there is a span to summarize: every result that may go, goes.
+    let config = RunConfig::new(RunSpec::default())
+        .with_budget(ContextBudget::new(2_000).with_reserve(0).with_keep_recent_tokens(800));
     let outcome = Driver::new(&model, &NoTools, &store)
         .drive(CONVERSATION, &config, "and now?", Stop::AtDone)
         .await
@@ -226,17 +235,24 @@ async fn a_full_window_shortens_the_request_and_never_the_transcript() {
         .expect("a conversation this long is trimmed");
     assert_eq!(compaction.results, EXCHANGES - 3, "the newest three stay");
     assert!(compaction.after < compaction.before);
+    assert_eq!(
+        *model.summarized.lock().expect("a lock"),
+        1,
+        "the summary was tried before the trim"
+    );
+    assert!(outcome.summary_error.is_some(), "and failed");
 
     // What the model read: the older results replaced by markers, the newest ones whole.
-    let seen = payloads(&model.seen.lock().expect("a lock"));
-    assert_eq!(seen.len(), EXCHANGES);
+    let asked = model.asked_texts();
+    assert_eq!(asked.len(), 1);
     assert!(
-        seen[0].starts_with("[read returned"),
-        "the oldest went: {}",
-        seen[0]
+        asked[0].contains("[read returned"),
+        "the oldest result went from the request"
     );
-    assert!(seen[0].len() < PAYLOAD, "and it went from the request");
-    assert_eq!(seen[EXCHANGES - 1].len(), PAYLOAD, "the newest is whole");
+    assert!(
+        asked[0].contains(&"x".repeat(PAYLOAD)),
+        "and only what had to go, went"
+    );
 
     // What the store kept: the conversation, every result whole, plus the turn that just
     // ended. Compaction is a projection, so this is the property that matters.
@@ -246,6 +262,45 @@ async fn a_full_window_shortens_the_request_and_never_the_transcript() {
     for payload in &kept {
         assert_eq!(payload.len(), PAYLOAD, "and nothing was shortened");
     }
+}
+
+/// Regression for kaguya@bocchi on 2026-12-31: a conversation that no longer fit the window
+/// verbatim was sent at the brim of it anyway, because the decision to summarize was taken
+/// after `soft` had trimmed the projection to fit. The endpoint refused every turn for length
+/// and nothing could shrink the request. Trimming is a projection, so a history that only fits
+/// that way is summarized first.
+#[tokio::test]
+async fn a_conversation_that_only_trimming_fits_is_summarized_first() {
+    let scratch = tempfile::tempdir().expect("a scratch directory");
+    let store = FileRunStore::new(scratch.path().join("store"));
+    let mut whole = vec![Message::user("what is in this file?")];
+    whole.extend(transcript());
+    store
+        .save(CONVERSATION, TurnState::finished(&whole))
+        .await
+        .expect("the conversation is stored");
+
+    // A window the conversation fits only once its oldest results are marked: over the limit
+    // verbatim, under it after the trim. The kept tail is small enough that the span before it
+    // is worth summarizing.
+    let model = Summarizing::new(false);
+    let config = RunConfig::new(RunSpec::default())
+        .with_budget(ContextBudget::new(2_000).with_reserve(0).with_keep_recent_tokens(800));
+    let outcome = Driver::new(&model, &NoTools, &store)
+        .drive(CONVERSATION, &config, "and now?", Stop::AtDone)
+        .await
+        .expect("the turn");
+
+    assert_eq!(
+        *model.summarized.lock().expect("a lock"),
+        1,
+        "the summary is asked for, not skipped for a trimmed projection"
+    );
+    assert!(outcome.summary.is_some(), "a summary was recorded");
+    assert!(outcome.summary_error.is_none());
+    let asked = model.asked_texts();
+    assert_eq!(asked.len(), 1);
+    assert!(asked[0].contains(SUMMARY_HEAD), "the turn read the summary");
 }
 
 #[tokio::test]

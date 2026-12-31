@@ -555,18 +555,24 @@ impl<'a> Driver<'a> {
                 let mut trimmed = config
                     .budget
                     .map(|budget| compact::soft(&mut projected, &budget));
-                // Soft trimming was not enough: ask the model to turn the page.
-                // Once per drive, before the run starts — never mid-turn, where
-                // the history in flight is rig's. A failure leaves the old
-                // context standing and the turn runs on it, told why. The
-                // decision is taken first, on a copied budget, so the arm may
-                // assign `trimmed` (a match scrutinee borrowing it would forbid
-                // the assignment; a pattern binding of the same name would
-                // shadow it).
+                // The conversation no longer fits verbatim: ask the model to turn
+                // the page. Once per drive, before the run starts — never
+                // mid-turn, where the history in flight is rig's. A failure
+                // leaves the old context standing and the turn runs on the
+                // trimmed copy, told why. The decision is taken first, on a
+                // copied budget, so the arm may assign `trimmed` (a match
+                // scrutinee borrowing it would forbid the assignment; a pattern
+                // binding of the same name would shadow it).
+                //
+                // `before`, not `after`: `soft` trims until the projection fits,
+                // so asking it afterwards makes this branch unreachable and sends
+                // the conversation at the brim of the window instead of
+                // compacting it — which wedges a conversation whose real token
+                // count sits above the estimate the budget is measured in.
                 let budget = config.budget;
                 let needs_summary = matches!(
                     (budget, &trimmed),
-                    (Some(budget), Some(current)) if current.after > budget.limit()
+                    (Some(budget), Some(current)) if current.before > budget.limit()
                 );
                 let (recorded, failed) = if needs_summary {
                     let budget = budget.expect("checked by needs_summary");

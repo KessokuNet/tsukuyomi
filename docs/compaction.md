@@ -171,12 +171,13 @@ deleted; only a projection changes.
 | stage | runs | needs | record when `entry` lands |
 | --- | --- | --- | --- |
 | soft | every turn it has a window for, and on manual request (`/compact mode:soft`) | an estimate of the tokens | nothing — the projection is derived, not stored |
-| summary | when the soft pass is not enough | one model call | a `compaction` row: the summary, the entry range it replaced, tokens before and after |
+| summary | when the conversation does not fit the window whole | one model call | a `compaction` row: the summary, the entry range it replaced, tokens before and after |
 | provider | when the profile's model supports it | provider capability | whatever the provider reports in `applied_edits` |
 
-**Order:** soft first, and it is now built. Summary second, because it costs a call and cannot be
-undone. Provider last, behind a capability check, because it is one vendor's API and it
-invalidates the cache prefix.
+**Order:** ask once, up front, whether the whole conversation fits the window; if it does not,
+summarize. Soft is the fallback for a summary that cannot be had (the turn still runs, at the
+brim), and the manual pass. Provider last, behind a capability check, because it is one vendor's
+API and it invalidates the cache prefix.
 
 ## What is built
 
@@ -197,10 +198,14 @@ would send twice — and this module has no business knowing which is which. The
 tools and can judge.
 ### Summary compaction (built)
 
-When the soft pass still leaves the projected context over the budget's limit, the driver
-asks the configured model — the same `Model` the turn itself uses, never a stand-in — to
-summarize the span before a kept tail, records the summary, and seeds the turn from summary
-+ tail. The pieces, all in `compact.rs` beside `soft`:
+When the conversation does not fit the window whole, the driver asks the configured model —
+the same `Model` the turn itself uses, never a stand-in — to summarize the span before a kept
+tail, records the summary, and seeds the turn from summary + tail. The question is asked of the
+*untrimmed* projection, not of what the soft pass left: `soft` trims until the projection fits,
+so asking it afterwards makes this branch unreachable and sends the conversation at the brim of
+the window instead — which is how a conversation whose real token count sits above the estimate
+the budget is measured in wedges with every turn refused for length. Soft is the fallback for a
+summary that cannot be had. The pieces, all in `compact.rs` beside `soft`:
 
 * **`plan`**: the cut walks back from the newest message over a kept tail of about
   `keep_recent_tokens` (20,000 by default, Pi's number). A cut never lands on a message
