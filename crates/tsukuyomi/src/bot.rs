@@ -67,6 +67,11 @@ use crate::wire::Wire;
 /// The longest one memory tool waits on the database: a slow query must not hold a turn.
 const MEMORY_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// How long a person's name is trusted before the store is asked again: a name
+/// changed in the database lands within this, and a busy channel asks about an
+/// address once per window rather than once per message.
+const NAME_TTL: std::time::Duration = std::time::Duration::from_secs(600);
+
 /// The live tracing filter's reload handle, set when the subscriber is
 /// installed in [`run`]. [`reload_config`] swaps the filter through it;
 /// `None` until then (offline/tests never install the subscriber).
@@ -613,7 +618,14 @@ async fn platforms(
     if let Some(token) = config.discord()? {
         let mut discord = Discord::new(token)
             .with_admins(config.admins().to_vec())
-            .with_form_source(Arc::new(StoredForms(forms)));
+            .with_form_source(Arc::new(StoredForms(forms)))
+            .with_name_source(Arc::new(StoredNames {
+                memories: Memories::new(store.as_ref().clone(), MEMORY_WAIT),
+                names: moka::future::Cache::builder()
+                    .time_to_live(NAME_TTL)
+                    .max_capacity(1024)
+                    .build(),
+            }));
         if let Some(folder) = config.folder() {
             discord = discord.with_forms(folder.join("forms"));
         }
@@ -963,6 +975,34 @@ impl crate::platforms::FormSource for StoredForms {
             .await
             .map(|form| form.map(|form| form.modal))
             .map_err(|error| -> crate::platforms::Error { error.to_string().into() })
+    }
+}
+
+/// Discord's name source over the store's `person` rows: the glue between
+/// the platform seam (`platforms::NameSource`) and the store handle, keeping
+/// the platform itself store-free. The answer is kept per address for
+/// [`NAME_TTL`], so a chat that says a hundred things asks once; a store
+/// refusal is no name, logged, because a message must arrive without one.
+struct StoredNames {
+    memories: Memories,
+    names: moka::future::Cache<String, Option<String>>,
+}
+
+#[async_trait]
+impl crate::platforms::NameSource for StoredNames {
+    async fn name(&self, address: &str) -> Result<Option<String>, crate::platforms::Error> {
+        Ok(self
+            .names
+            .get_with(address.to_string(), async {
+                self.memories
+                    .person_name(address)
+                    .await
+                    .unwrap_or_else(|error| {
+                        tracing::warn!(%error, address, "a person's name was not read");
+                        None
+                    })
+            })
+            .await)
     }
 }
 

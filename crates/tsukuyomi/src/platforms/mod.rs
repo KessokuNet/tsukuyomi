@@ -184,6 +184,21 @@ pub trait FormSource: Send + Sync + 'static {
     async fn form(&self, name: &str) -> Result<Option<String>, Error>;
 }
 
+/// What a person is called, behind the store: the `name` their `person` row
+/// holds, or `None` when it holds none.
+///
+/// The seam a platform is handed at wiring, so a speaker arrives named instead
+/// of arriving as the id the platform handed out, which a model cannot tell
+/// from another id. The platform never touches the store itself; a name the
+/// store does not hold is its cue to use the name the wire gave instead. An
+/// error is the source not answering, which the platform carries on without.
+#[async_trait]
+pub trait NameSource: Send + Sync + 'static {
+    /// The name `address` (`discord:@2545…`) is known by, when the store holds
+    /// one.
+    async fn name(&self, address: &str) -> Result<Option<String>, Error>;
+}
+
 /// Why a platform stopped, when it was not asked to.
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 

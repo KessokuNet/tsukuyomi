@@ -119,7 +119,8 @@ Your folder is {folder}. Its AGENTS.md, above, and its skills/ are yours to
 change.
 
 This is one conversation, on {platform}, at {here}. Each message in it comes
-headed with its address and who sent it.
+headed with its id and who sent it, a person by name rather than by the
+platform's own id for them. Answer in plain prose, not in that headed form.
 
 What you write at the end of a turn is posted in this conversation, as a message
 of its own. If you should say nothing in reply — nothing to add, or someone else

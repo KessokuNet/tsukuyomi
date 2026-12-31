@@ -150,7 +150,7 @@ use twilight_model::id::marker::{
 };
 use twilight_model::user::User;
 
-use super::{Error, FormSource, Platform, Seen, Stop, incoming, incoming_text, stopped};
+use super::{Error, FormSource, NameSource, Platform, Seen, Stop, incoming, incoming_text, stopped};
 use crate::agent::{WakeGuard, WakeHook};
 use crate::channels::{
     CompactError, ContextId, FileSource, MAX_INLINE_FILE_BYTES, Part, PartContent,
@@ -205,6 +205,9 @@ pub struct Discord {
     /// The runtime-created forms, behind the store ([`FormSource`]): a stored form of a
     /// name overrides the folder file of that name. `None` in a bot wired without one.
     stored_forms: Option<Arc<dyn FormSource>>,
+    /// What a speaker is called, behind the store ([`NameSource`]): the name a
+    /// `person` row holds for their address. `None` in a bot wired without one.
+    names: Option<Arc<dyn NameSource>>,
     /// `[agent].admins`: people whose clicks go through on anyone's components.
     admins: Arc<[String]>,
     /// Where image attachments are fetched at ingestion (see [`ImageFetcher`]).
@@ -228,6 +231,7 @@ impl Discord {
             dms: Mutex::default(),
             forms: None,
             stored_forms: None,
+            names: None,
             admins: Arc::from([]),
             images: Arc::new(HttpImages::new()),
             typing: Arc::new(Typing::default()),
@@ -269,6 +273,14 @@ impl Discord {
     /// this platform only ever asks it for a name's modal text ([`FormSource`]).
     pub fn with_form_source(mut self, source: Arc<dyn FormSource>) -> Self {
         self.stored_forms = Some(source);
+        self
+    }
+
+    /// The same connection, naming a speaker from `source` before the name the wire
+    /// gave: the store's `person` rows, behind [`NameSource`], so this platform only
+    /// asks an address for its name and never touches the store.
+    pub fn with_name_source(mut self, source: Arc<dyn NameSource>) -> Self {
+        self.names = Some(source);
         self
     }
 
@@ -390,6 +402,7 @@ impl Platform for Discord {
                             Arc::clone(&typing),
                             Arc::clone(&roles),
                             Arc::clone(&self.images),
+                            self.names.clone(),
                             Arc::clone(&high_water),
                             ready.user.id,
                             high_water.places(),
@@ -421,13 +434,14 @@ impl Platform for Discord {
                     }
                     let message_id =
                         format!("#{}/{}", created.message.channel_id, created.message.id);
-                    let (wire, http, seen, typing, roles, images) = (
+                    let (wire, http, seen, typing, roles, images, names) = (
                         Arc::clone(&wire),
                         Arc::clone(http),
                         Arc::clone(&seen),
                         Arc::clone(&typing),
                         Arc::clone(&roles),
                         Arc::clone(&self.images),
+                        self.names.clone(),
                     );
                     let message = created.message;
                     sends.spawn(async move {
@@ -441,7 +455,15 @@ impl Platform for Discord {
                         // A mention of a role the bot has is a mention of the bot.
                         let addressed = addressed || roles.mentioned(&http, &message, me).await;
                         answer(
-                            wire, http, seen, typing, &message, parts, message_id, addressed,
+                            wire,
+                            http,
+                            seen,
+                            typing,
+                            names.as_deref(),
+                            &message,
+                            parts,
+                            message_id,
+                            addressed,
                         )
                         .await;
                     });
@@ -456,13 +478,14 @@ impl Platform for Discord {
                         updated_arrival(&message, &mut updates)
                     };
                     let Some(arrival) = arrival else { continue };
-                    let (wire, http, seen, typing, roles, images) = (
+                    let (wire, http, seen, typing, roles, images, names) = (
                         Arc::clone(&wire),
                         Arc::clone(http),
                         Arc::clone(&seen),
                         Arc::clone(&typing),
                         Arc::clone(&roles),
                         Arc::clone(&self.images),
+                        self.names.clone(),
                     );
                     match arrival {
                         // An edit is the person speaking again: heard in the spawned task
@@ -479,7 +502,14 @@ impl Platform for Discord {
                                 let addressed =
                                     addressed || roles.mentioned(&http, &message, me).await;
                                 answer(
-                                    wire, http, seen, typing, &message, parts, message_id,
+                                    wire,
+                                    http,
+                                    seen,
+                                    typing,
+                                    names.as_deref(),
+                                    &message,
+                                    parts,
+                                    message_id,
                                     addressed,
                                 )
                                 .await;
@@ -490,7 +520,15 @@ impl Platform for Discord {
                         Updated::Preview { parts, message_id } => {
                             sends.spawn(async move {
                                 answer(
-                                    wire, http, seen, typing, &message, parts, message_id, false,
+                                    wire,
+                                    http,
+                                    seen,
+                                    typing,
+                                    names.as_deref(),
+                                    &message,
+                                    parts,
+                                    message_id,
+                                    false,
                                 )
                                 .await;
                             });
@@ -848,18 +886,30 @@ fn route(method: &str, params: &Value) -> Result<(Method, String), Error> {
 /// `message_id` is the arrival's own: a create's plain `#<channel>/<message>`, an edit's with
 /// its edit time, a preview's with `:preview` — creates, edits and previews of one message are
 /// three arrivals the judge must not confuse.
-fn answer(
+async fn answer(
     wire: Arc<Wire>,
     http: Arc<Client>,
     seen: Arc<Mutex<Seen>>,
     typing: Arc<Typing>,
+    names: Option<&dyn NameSource>,
     message: &DiscordMessage,
     parts: Vec<Part>,
     message_id: String,
     addressed: bool,
-) -> impl Future<Output = ()> + Send + 'static {
+) {
     let channel: Id<ChannelMarker> = message.channel_id;
-    let mut sent = incoming(&format!("discord:@{}", message.author.id), parts);
+    let person = format!("discord:@{}", message.author.id);
+    // The name the store keeps for this person, else the one Discord gave: a
+    // speaker arrives named either way, never as a snowflake alone.
+    let stored = match names {
+        Some(names) => names.name(&person).await.unwrap_or_else(|error| {
+            tracing::warn!(%error, %person, "a Discord speaker's name was not read");
+            None
+        }),
+        None => None,
+    };
+    let named_by = stored.unwrap_or_else(|| display_name(&message.author));
+    let mut sent = incoming(&person, parts).named(named_by);
     sent.message_id = Some(message_id);
     if !addressed {
         sent = sent.overheard();
@@ -868,7 +918,7 @@ fn answer(
     // If the gate wakes it, the agent's wake hook starts the sign then
     // (`Discord::wake_typing`), so the channel sees typing from the wake on.
     let typing = addressed.then_some(typing);
-    deliver(wire, http, seen, typing, channel, sent)
+    deliver(wire, http, seen, typing, channel, sent).await
 }
 
 /// Send `sent` through the wire, and post the answer in `channel` the first time it is seen.
@@ -1965,6 +2015,7 @@ async fn backfill(
     typing: Arc<Typing>,
     roles: Arc<Roles>,
     images: Arc<dyn ImageFetcher>,
+    names: Option<Arc<dyn NameSource>>,
     high_water: Arc<HighWater>,
     me: Id<UserMarker>,
     places: Vec<(Id<ChannelMarker>, u64)>,
@@ -1978,6 +2029,7 @@ async fn backfill(
             &typing,
             &roles,
             Arc::clone(&images),
+            names.clone(),
             &high_water,
             me,
             channel,
@@ -2006,6 +2058,7 @@ async fn backfill_channel(
     typing: &Arc<Typing>,
     roles: &Arc<Roles>,
     images: Arc<dyn ImageFetcher>,
+    names: Option<Arc<dyn NameSource>>,
     high_water: &Arc<HighWater>,
     me: Id<UserMarker>,
     channel: Id<ChannelMarker>,
@@ -2061,6 +2114,7 @@ async fn backfill_channel(
                 Arc::clone(http),
                 Arc::clone(seen),
                 Arc::clone(typing),
+                names.as_deref(),
                 message,
                 parts,
                 format!("#{}/{}", message.channel_id, message.id),

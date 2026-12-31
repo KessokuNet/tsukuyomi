@@ -25,6 +25,7 @@ a2a-server.workspace = true
 async-trait.workspace = true
 axum.workspace = true
 futures.workspace = true
+moka.workspace = true
 twilight-gateway.workspace = true
 twilight-http.workspace = true
 twilight-model.workspace = true

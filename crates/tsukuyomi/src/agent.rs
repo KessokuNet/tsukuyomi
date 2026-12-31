@@ -467,16 +467,19 @@ impl Agent {
         self
     }
 
-    /// What the batch says, as one message: a line per arrival, headed by its address and
-    /// its sender when it has them.
+    /// What the batch says, as one message: a line per arrival, headed by its id
+    /// and who sent it, when it has them.
     ///
-    /// The address is what `send` and `react` take, so the agent can answer or react to a
-    /// message; the speaker is how it tells two people in a group apart.
+    /// The id is what `send` and `react` take, so the agent can answer or react
+    /// to a message; the speaker is how it tells two people in a group apart.
+    /// [`Message::speaker`] prefers the name the surface resolved, because a
+    /// platform id in front of every line is what had the model read two
+    /// snowflakes as two people.
     fn prompt(arrivals: &[Message]) -> String {
         arrivals
             .iter()
             .map(|arrival| {
-                let head = [arrival.message_id.as_deref(), arrival.person()]
+                let head = [arrival.message_id.as_deref(), arrival.speaker()]
                     .into_iter()
                     .flatten()
                     .collect::<Vec<_>>()
@@ -506,7 +509,7 @@ impl Agent {
         let mut lines: Vec<String> = Vec::new();
         let mut images = 0usize;
         for arrival in arrivals {
-            let head = [arrival.message_id.as_deref(), arrival.person()]
+            let head = [arrival.message_id.as_deref(), arrival.speaker()]
                 .into_iter()
                 .flatten()
                 .collect::<Vec<_>>()
@@ -1834,6 +1837,18 @@ mod tests {
         };
         assert_eq!(image.data, DocumentSourceKind::base64("aGk="));
         assert_eq!(image.media_type, Some(ImageMediaType::JPEG));
+    }
+
+    /// A speaker the surface named arrives by that name, without the id behind
+    /// it: an id in front of every line is what had the model read two
+    /// snowflakes as two people.
+    #[test]
+    fn a_named_speaker_reaches_the_turn_by_name() {
+        let arrival = Message::say("morning")
+            .identified("#1/2")
+            .by("discord:@246499597902544897")
+            .named("kuri");
+        assert_eq!(Agent::prompt(&[arrival]), "[#1/2 kuri] morning");
     }
 
     /// No media type stated: the filename's extension names the image, as

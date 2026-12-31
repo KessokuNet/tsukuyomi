@@ -267,6 +267,12 @@ impl Part {
 /// only ever written by a surface this process vouches for.
 pub const PERSON_METADATA_KEY: &str = "from";
 
+/// The metadata key carrying what the person is called (`{"name": "kuri"}`):
+/// the name a surface resolved for [`PERSON_METADATA_KEY`]'s address, written
+/// beside it so the transcript can name a speaker instead of printing an id.
+/// Absent when only the address is known.
+pub const NAME_METADATA_KEY: &str = "name";
+
 /// The metadata key carrying `"addressed": false` when a message was overheard
 /// rather than meant for the bot. Absent, a message is meant for it.
 pub const ADDRESSED_METADATA_KEY: &str = "addressed";
@@ -398,6 +404,21 @@ impl Message {
             .and_then(serde_json::Value::as_str)
     }
 
+    /// What the person is called, when the surface resolved a name: a name, not
+    /// an address. `None` when only the address is known.
+    pub fn name(&self) -> Option<&str> {
+        self.metadata
+            .get(NAME_METADATA_KEY)
+            .and_then(serde_json::Value::as_str)
+            .filter(|name| !name.trim().is_empty())
+    }
+
+    /// What a line naming this message's speaker should say: the name the
+    /// surface resolved, else the address.
+    pub fn speaker(&self) -> Option<&str> {
+        self.name().or(self.person())
+    }
+
     /// Whether it was meant for the bot: a DM, a mention, a click on its own
     /// component, or anything on a wire that is talking to the bot. A message
     /// it only overheard is not, and waits on the judge.
@@ -433,6 +454,13 @@ impl Message {
     pub fn by(mut self, person: impl Into<String>) -> Self {
         self.metadata
             .insert(PERSON_METADATA_KEY.to_string(), person.into().into());
+        self
+    }
+
+    /// The same message with the name the person is called.
+    pub fn named(mut self, name: impl Into<String>) -> Self {
+        self.metadata
+            .insert(NAME_METADATA_KEY.to_string(), name.into().into());
         self
     }
 }

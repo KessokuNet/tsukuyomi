@@ -244,6 +244,27 @@ impl Memories {
         Ok(answers.last().and_then(|answer| answer.result.as_bool()) == Some(true))
     }
 
+    /// The name `address`'s `person` row carries, when it has one: the identity someone
+    /// chose, which is not the id the platform handed out.
+    pub async fn person_name(&self, address: &str) -> Result<Option<String>> {
+        let answers = self
+            .sql(
+                "SELECT VALUE name FROM person WHERE address = $address LIMIT 1;",
+                &[var("address", address)],
+            )
+            .await?;
+        if let Some(failed) = answers.iter().find(|answer| !answer.ok()) {
+            return Err(Error::Store(reason(failed)));
+        }
+        Ok(answers
+            .iter()
+            .find(|answer| answer.ok())
+            .and_then(|answer| answer.result.get(0))
+            .and_then(Value::as_str)
+            .filter(|name| !name.trim().is_empty())
+            .map(str::to_string))
+    }
+
     /// What the memory and the bot's indexed tables hold that bears on `question`, best first,
     /// at most `limit`. `about` narrows the memory to one person's or place's. `vector` is the
     /// question's embedding, when there is one: it adds the texts nearest in meaning.

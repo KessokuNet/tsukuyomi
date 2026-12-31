@@ -73,6 +73,9 @@ tera = "2"
 turul-agent-skills = "0.1"
 
 async-trait = "0.1.83"
+# A speaker's name, read from the store once per address instead of once per message:
+# an asynchronous cache whose `get_with` lets one lookup fill for every waiter.
+moka = { version = "0.12", features = ["future"] }
 # The bus client: JetStream MessageScheduler holders for cron routines (the
 # `nats` scheduler backend) and the fire consumer that turns them into wakes.
 nats = { package = "async-nats", version = "0.45" }
