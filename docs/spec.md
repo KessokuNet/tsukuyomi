@@ -657,7 +657,20 @@ URL: a `media_url_origin_error` (a dead or expired origin — a Discord CDN URL 
 the replayed history, say), or a refusal of a plain URL where only a base64 data URL is
 accepted, drops URL-sourced image parts to a text placeholder naming the URL and retries the
 request, so one dead URL never fails the turn; every other image rejection still fails
-through the turn-error path. The judge that gates an overheard batch never sees pixels: it reads
+through the turn-error path. A refusal that names a tool degrades the same way, one step
+out: an endpoint that answers 400 `unavailable tool "…"` — a relay refusing `exa_search`,
+a tool its own harness never exposes, say — has that tool learned and
+withheld from every request the provider sends from then on, the conversation told in a
+system message that the tool is gone and to continue with those that remain, and the call
+retried, so one tool an endpoint does not have never costs a background task its turn; a
+body that names no tool, or names one in another sense (invalid arguments for a tool it
+does have), still fails through the turn-error path. A refusal for length degrades further up:
+a 400 that reads as the request being too large for the model — a fallback member's
+`context_length_exceeded`, a router's "request is too large for this model" — has the oldest
+half of the request's history dropped, moved forward to a user turn so a tool result never
+opens what is kept, and the call retried, down to the last two messages; past that the failure
+is the turn's, so a route that will not take the request ends in a report rather than a loop.
+The judge that gates an overheard batch never sees pixels: it reads
 names and types only. A surface's working sign (Discord's typing) follows the same boundary: an
 addressed arrival shows it from the arrival, an overheard one only from the gate's wake — the
 agent asks the surface once, when it wakes a batch nobody addressed to it, and holds the sign for
