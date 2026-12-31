@@ -83,6 +83,15 @@ pub use dreaming::Dreaming;
 /// SDK's any-engine joins that endpoint itself for `ws`/`wss` URLs.
 pub const DEFAULT_URL: &str = "ws://127.0.0.1:8000";
 
+/// How long a query waits for the database when its caller names no wait of its own.
+///
+/// A request that never answers must fail, not hold the future that sent it: a task's
+/// runner awaited its own `mark_working` on a database that had stopped answering and sat
+/// `working` with no turn ever started — wedged, silent, and invisible until someone killed
+/// it. Bounded here rather than at each call site because the next unbounded call is the
+/// same bug, and 60s is generous enough for the slowest honest query on a loaded host.
+pub const DEFAULT_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// The table a run in flight lives in.
 pub const RUN_TABLE: &str = "tsukuyomi_run";
 /// The table a conversation lives in.
@@ -432,9 +441,7 @@ impl SurrealRunStore {
             .header("accept", "application/json")
             .header("content-type", "text/plain")
             .body(query.to_string());
-        if let Some(wait) = wait {
-            request = request.timeout(wait);
-        }
+        request = request.timeout(wait.unwrap_or(DEFAULT_WAIT));
         let response = request.send().await.map_err(|error| {
             if error.is_timeout() {
                 Error::Store("the database did not answer in time".to_string())
