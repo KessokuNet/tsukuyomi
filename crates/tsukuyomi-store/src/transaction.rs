@@ -202,6 +202,59 @@ fn is_consequence(message: &str) -> bool {
         || message.contains("transaction was aborted")
 }
 
+/// Whether a store error names the transport dying under the client — a reset
+/// socket, a closed connection, a broken pipe — rather than the database
+/// refusing the work. A read that hit one of these has not been answered at
+/// all, so running it again is safe; a refusal is not, and is never retried.
+pub fn is_transport(error: &Error) -> bool {
+    let Error::Store(message) = error else {
+        return false;
+    };
+    let message = message.to_ascii_lowercase();
+    [
+        "connection reset",
+        "broken pipe",
+        "connection closed",
+        "unexpected eof",
+        "not connected",
+        "connection error",
+    ]
+    .iter()
+    .any(|needle| message.contains(needle))
+}
+
+/// How many times [`retrying`] runs a read again before giving up.
+const TRANSPORT_RETRIES: u32 = 2;
+
+/// Run a read again when the transport died under it.
+///
+/// The WebSocket session is one socket for every store operation, and the
+/// server closing it (a reset, an idle cull, a restart) surfaces as an error on
+/// the statement that happened to be in flight. The client's router reconnects
+/// on the next attempt, so one retry usually suffices; the caller passes work
+/// that may be repeated — reads, never writes.
+pub async fn retrying<T, F, Fut>(mut once: F) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    let mut retries = 0;
+    loop {
+        match once().await {
+            Err(error) if retries < TRANSPORT_RETRIES && is_transport(&error) => {
+                retries += 1;
+                tracing::warn!(
+                    error = %error,
+                    attempt = retries,
+                    "the socket died under a read; running it again"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(200 * retries as u64)).await;
+            }
+            outcome => return outcome,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -278,5 +331,35 @@ mod tests {
         assert!(is_consequence("The query was not executed due to a failed transaction"));
         assert!(is_consequence("Cannot COMMIT: the transaction was aborted due to a prior error"));
         assert!(!is_consequence("An error occurred: the conversation changed"));
+    }
+
+    /// A socket that died under a read is worth another look; a refusal is the
+    /// database's answer and stays one.
+    #[tokio::test]
+    async fn a_reset_is_read_again_and_a_refusal_is_not() {
+        let mut calls = 0;
+        let read = retrying(|| {
+            calls += 1;
+            let attempt = calls;
+            async move {
+                if attempt < 3 {
+                    Err(Error::Store("Connection reset".into()))
+                } else {
+                    Ok(7)
+                }
+            }
+        })
+        .await;
+        assert_eq!(read.expect("the third attempt answers"), 7);
+        assert_eq!(calls, 3);
+
+        let mut calls = 0;
+        let refused: Result<i32> = retrying(|| {
+            calls += 1;
+            async move { Err(Error::Store("the conversation changed".into())) }
+        })
+        .await;
+        assert!(refused.is_err());
+        assert_eq!(calls, 1, "a refusal is not retried");
     }
 }

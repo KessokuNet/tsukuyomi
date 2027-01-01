@@ -30,7 +30,7 @@ use tsukuyomi_core::compact::Summary;
 use tsukuyomi_core::{Checkpoint, Error, Result, RunStore, Stored, TurnState};
 
 use crate::model::{Entry, Summary as SummaryRow};
-use crate::transaction::transaction;
+use crate::transaction::{retrying, transaction};
 use crate::transcript::{entry_of, message_of};
 
 /// How many conversations one [`TypedRunStore::compaction_candidates`] scan
@@ -102,6 +102,41 @@ impl<C: Connection> TypedRunStore<C> {
             .map_err(|error| store("finding the conversation", error))
     }
 
+    /// The read behind [`RunStore::load`], without the transport retry: one
+    /// read-consistent look at the conversation, its open run and its summary.
+    async fn load_once(&self, key: &str) -> Result<Stored> {
+        let Some(conversation) = self.find(key).await? else {
+            return Ok(Stored::default());
+        };
+        // One read-consistent look, so a process resumes from one save and not half of two.
+        let (mut read, (checkpoint, entries, summary)) = transaction(&self.db, |tx| {
+            tx.bind("c", conversation);
+            Ok((
+                tx.run("SELECT VALUE checkpoint FROM run WHERE open = $c LIMIT 1"),
+                tx.run("SELECT * FROM entry WHERE conversation = $c ORDER BY seq"),
+                tx.run(
+                    "SELECT * FROM summary WHERE conversation = $c ORDER BY through_seq DESC LIMIT 1",
+                )
+            ))
+        })
+        .await?;
+        let checkpoint: Option<Option<String>> = read.take(checkpoint)?;
+        let entries: Vec<Entry> = read.take(entries)?;
+        let summary_rows: Vec<SummaryRow> = read.take(summary)?;
+
+        let run = checkpoint
+            .flatten()
+            .map(|json| Checkpoint::from_json(&json))
+            .transpose()?;
+        let messages = entries.iter().map(message_of).collect::<Result<Vec<_>>>()?;
+        let summary = summary_rows.into_iter().next().map(summary_of);
+        Ok(Stored {
+            run,
+            messages,
+            summary,
+        })
+    }
+
     /// The keys of conversations a background compaction sweep should try:
     /// at most `limit` whose unsummarized tail — `entry_count` past the
     /// latest summary's `through_seq` — is at least `min_unsummarized`
@@ -162,36 +197,9 @@ impl<C: Connection> TypedRunStore<C> {
 #[async_trait::async_trait]
 impl<C: Connection> RunStore for TypedRunStore<C> {
     async fn load(&self, key: &str) -> Result<Stored> {
-        let Some(conversation) = self.find(key).await? else {
-            return Ok(Stored::default());
-        };
-        // One read-consistent look, so a process resumes from one save and not half of two.
-        let (mut read, (checkpoint, entries, summary)) = transaction(&self.db, |tx| {
-            tx.bind("c", conversation);
-            Ok((
-                tx.run("SELECT VALUE checkpoint FROM run WHERE open = $c LIMIT 1"),
-                tx.run("SELECT * FROM entry WHERE conversation = $c ORDER BY seq"),
-                tx.run(
-                    "SELECT * FROM summary WHERE conversation = $c ORDER BY through_seq DESC LIMIT 1",
-                )
-            ))
-        })
-        .await?;
-        let checkpoint: Option<Option<String>> = read.take(checkpoint)?;
-        let entries: Vec<Entry> = read.take(entries)?;
-        let summary_rows: Vec<SummaryRow> = read.take(summary)?;
-
-        let run = checkpoint
-            .flatten()
-            .map(|json| Checkpoint::from_json(&json))
-            .transpose()?;
-        let messages = entries.iter().map(message_of).collect::<Result<Vec<_>>>()?;
-        let summary = summary_rows.into_iter().next().map(summary_of);
-        Ok(Stored {
-            run,
-            messages,
-            summary,
-        })
+        // Only reads: a socket that died under the transaction is worth another
+        // look, and the client reconnects on the next attempt.
+        retrying(|| self.load_once(key)).await
     }
 
     async fn save(&self, key: &str, state: TurnState<'_>) -> Result<()> {
