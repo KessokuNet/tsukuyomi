@@ -291,7 +291,15 @@ pub async fn connect(config: &crate::SurrealConfig) -> Result<Surreal<Any>> {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     }
     let credentials = Credentials::from_auth(&config.auth)?;
-    let db = surrealdb::engine::any::connect(config.url.as_str())
+    // The SDK's socket refuses one message past 64 MiB, and the busiest
+    // conversation already serialises its whole transcript past that on every
+    // load — the server answers, the client drops the frame, and the read
+    // surfaces as `Connection reset`. A higher ceiling costs nothing until a
+    // message is that big.
+    let options = surrealdb::opt::Config::new()
+        .websocket(surrealdb::opt::WebsocketConfig::new().max_message_size(MAX_MESSAGE_SIZE))
+        .map_err(|error| Error::Store(format!("configuring the socket: {error}")))?;
+    let db = surrealdb::engine::any::connect((config.url.as_str(), options))
         .await
         .map_err(|error| Error::Store(format!("connecting to {}: {error}", config.url)))?;
     db.signin(Root {
@@ -323,6 +331,11 @@ pub async fn connect(config: &crate::SurrealConfig) -> Result<Surreal<Any>> {
 /// This is the regression pin for the 2026-12-14 incident, where nothing re-signed-in and
 /// every store call failed 401 from ~63 minutes after process start until restart.
 pub const REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(900);
+
+/// The largest single WebSocket message this client will read: the SDK's 64 MiB
+/// default is under one conversation's serialised transcript, and the drop it
+/// causes arrives as a reset on whichever read was in flight.
+const MAX_MESSAGE_SIZE: usize = 256 << 20;
 
 /// The TTL a root sign-in token is issued with, as measured off the wire. Kept beside
 /// [`REFRESH_INTERVAL`] so the test that pins one against the other names the incident's
