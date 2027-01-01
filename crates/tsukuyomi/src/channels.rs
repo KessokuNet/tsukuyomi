@@ -1543,6 +1543,10 @@ async fn serve<T: Turns>(
     let mut answered: VecDeque<(String, Arc<Answer>)> = VecDeque::new();
     // What arrived during the last turn and was not taken by it: the next batch's start.
     let mut carried: Vec<Pending> = Vec::new();
+    // A cancelled turn's waiters and streams: the turn that answers the batch
+    // it was handed answers them too, so they wait for that one.
+    let mut held_waiters: Vec<oneshot::Sender<Reply>> = Vec::new();
+    let mut held_watchers = Watchers::none();
     let mut open = true;
     loop {
         let mut batch = std::mem::take(&mut carried);
@@ -1587,6 +1591,8 @@ async fn serve<T: Turns>(
         let mut arrivals = Vec::with_capacity(batch.len());
         let mut waiters = Vec::new();
         let mut watchers = Watchers::none();
+        // A cancelled batch's streams follow its answer into the next turn.
+        watchers.0.extend(std::mem::take(&mut held_watchers.0));
         let mut ids: Vec<String> = Vec::new();
         for Pending {
             message,
@@ -1684,6 +1690,10 @@ async fn serve<T: Turns>(
         // the turn or its answer, and progress keeps its order. Places
         // the poster does not want — a streaming endpoint's contexts, an
         // internal one — attach nothing and run unstreamed, as before.
+        // Where the client's streams end and the poster's begins: its drain
+        // belongs to this turn, and carrying it would say the next turn's
+        // steps a second time.
+        let streamed = watchers.0.len();
         if let Some(poster) = &progress
             && poster.wants(context.as_str())
         {
@@ -1742,13 +1752,35 @@ async fn serve<T: Turns>(
         }
         // The fragments end before the answer is sent, so a watcher that drains them and then
         // awaits its reply never waits on a stream nobody will close.
-        drop(watchers);
         let (taken, left) = steer.into_parts();
         // A turn stopped from outside (a preempting message, /stop, a dropped
-        // response) abandons its partial work, and nothing it took was saved:
-        // what it had taken leads the next batch, before what waited, and its
-        // waiters stay pending on it instead of failing with the turn.
+        // response) abandons its partial work, and nothing it was handed was
+        // saved: the batch it was answering, what it took and what waited all
+        // lead the next batch, in arrival order, and the waiters and streams
+        // of both stay pending on that turn's answer instead of failing with
+        // this one.
         let cancelled = turn.is_err() && steer.is_cancelled();
+        if cancelled && open {
+            let mut back: Vec<Pending> = arrivals
+                .into_iter()
+                .map(|message| Pending {
+                    message,
+                    reply: None,
+                    watcher: None,
+                })
+                .collect();
+            back.extend(taken);
+            back.extend(left);
+            carried = back;
+            held_waiters.extend(waiters);
+            let mut streams = std::mem::take(&mut watchers.0);
+            streams.truncate(streamed);
+            held_watchers.0.extend(streams);
+            intake_span.record("intake.outcome", "cancelled");
+            intake_span.record("intake.ms", intake_started.elapsed().as_millis() as i64);
+            drop(intake_span);
+            continue;
+        }
         let (taken, next_batch) = if cancelled {
             let mut back = taken;
             back.extend(left);
@@ -1756,6 +1788,7 @@ async fn serve<T: Turns>(
         } else {
             (taken, left)
         };
+        drop(watchers);
         carried = next_batch;
         // What arrived while the turn ran and joined it: its arrivals
         // (recorded now, as the turn took them) and the one steer span
@@ -1831,7 +1864,7 @@ async fn serve<T: Turns>(
                 Err(Arc::from("the turn failed; the context is still open"))
             }
         };
-        for waiter in waiters {
+        for waiter in held_waiters.drain(..).chain(waiters) {
             // A waiter that hung up is not a failure: the answer is still the turn's.
             let _ = waiter.send(reply.clone());
         }
@@ -1888,6 +1921,11 @@ async fn serve<T: Turns>(
         if !open && carried.is_empty() {
             break;
         }
+    }
+    // A context that ended with a cancelled batch still waiting has no next
+    // turn to answer it with: say so rather than dropping the waiter silently.
+    for waiter in held_waiters.drain(..) {
+        let _ = waiter.send(Err(Arc::from("the turn failed; the context is still open")));
     }
     tracing::debug!(context = %context, "a context's task ended");
 }
@@ -2029,6 +2067,11 @@ mod tests {
                     .await
                     .expect("the gate is never closed")
                     .forget();
+            }
+            // A cancelled turn stops at this boundary, as a driven run does.
+            if steer.is_cancelled() {
+                let _ = self.saw.send(Saw::Failed(context.to_string()));
+                return Err("the turn was cancelled".into());
             }
             let answer = format!("{context} heard {}", texts.join(" + "));
             // Watched, the answer leaves in two fragments before the turn returns it.
@@ -2238,8 +2281,10 @@ mod tests {
 
     /// The motivating case: while a turn is answering, a person says
     /// something new. The running turn is cancelled, so it reads nothing
-    /// from its steer, and the new message leads a turn of its own rather
-    /// than sharing the old answer.
+    /// from its steer, and the batch it was answering leads a turn of its
+    /// own — the new message and the preempted one in arrival order, their
+    /// waiters answered by that turn rather than failing with the cancelled
+    /// one.
     #[tokio::test]
     async fn a_person_message_preempts_the_running_turn_and_leads_the_next() {
         let (notes, mut saw) = mpsc::unbounded_channel();
@@ -2265,23 +2310,73 @@ mod tests {
         // Let the serve task offer the arrival to the running turn.
         tokio::time::sleep(Duration::from_millis(50)).await;
         gate.add_permits(2);
-        assert_eq!(next(&mut saw).await, Saw::Done("chat".into()));
+        assert_eq!(
+            next(&mut saw).await,
+            Saw::Failed("chat".into()),
+            "the preempting arrival cancels the turn"
+        );
         assert_eq!(
             next(&mut saw).await,
             Saw::Turn {
                 context: "chat".into(),
-                texts: vec!["correction".into()]
-            }
+                texts: vec!["first".into(), "correction".into()]
+            },
+            "the next turn carries the batch the cancelled one was handed"
         );
         assert_eq!(next(&mut saw).await, Saw::Done("chat".into()));
-        assert_eq!(first.await.unwrap().unwrap().text, "chat heard first");
-        assert_eq!(second.await.unwrap().unwrap().text, "chat heard correction");
+        assert_eq!(
+            first.await.unwrap().unwrap().text,
+            "chat heard first + correction",
+            "the preempted asker is answered by the turn that replaced it"
+        );
+        assert_eq!(second.await.unwrap().unwrap().text, "chat heard first + correction");
+        hub.shutdown().await;
+    }
+
+    /// The cancel route, mid-turn: the same treatment as a preempt, from the
+    /// other caller — the turn stops, its batch leads the next one, and its
+    /// waiter waits for that answer instead of being told the turn failed.
+    #[tokio::test]
+    async fn a_cancel_route_hands_its_batch_to_the_next_turn() {
+        let (notes, mut saw) = mpsc::unbounded_channel();
+        let gate = Arc::new(Semaphore::new(0));
+        let hub = Hub::new(Scripted::new(notes).gated("chat", gate.clone()));
+        let first = hub.ask("chat", Message::say("first")).await.unwrap();
+        assert_eq!(
+            next(&mut saw).await,
+            Saw::Turn {
+                context: "chat".into(),
+                texts: vec!["first".into()]
+            }
+        );
+        assert!(
+            hub.cancel(&ContextId::from("chat")).await,
+            "the running turn is flagged"
+        );
+        gate.add_permits(1);
+        assert_eq!(next(&mut saw).await, Saw::Failed("chat".into()));
+        assert_eq!(
+            next(&mut saw).await,
+            Saw::Turn {
+                context: "chat".into(),
+                texts: vec!["first".into()]
+            },
+            "the cancelled batch is asked again rather than lost"
+        );
+        gate.add_permits(1);
+        assert_eq!(next(&mut saw).await, Saw::Done("chat".into()));
+        assert_eq!(
+            first.await.unwrap().unwrap().text,
+            "chat heard first",
+            "the stopped asker is answered, not told it failed"
+        );
         hub.shutdown().await;
     }
 
     /// A turn that had already taken a steer when a later arrival cancelled
     /// it hands that steer back: the abandoned run never saved it, so the
-    /// next turn carries both, in arrival order.
+    /// next turn carries the batch it was answering, the steer it took and
+    /// what waited, in arrival order.
     #[tokio::test]
     async fn a_cancelled_turn_hands_back_what_it_took() {
         let (notes, mut saw) = mpsc::unbounded_channel();
@@ -2291,8 +2386,7 @@ mod tests {
             Scripted::new(notes)
                 .gated("chat", gate.clone())
                 .taking()
-                .held_after("chat", after.clone())
-                .failing(1),
+                .held_after("chat", after.clone()),
         );
         let first = hub.ask("chat", Message::say("first")).await.unwrap();
         assert_eq!(
@@ -2320,23 +2414,24 @@ mod tests {
             next(&mut saw).await,
             Saw::Turn {
                 context: "chat".into(),
-                texts: vec!["second".into(), "third".into()]
+                texts: vec!["first".into(), "second".into(), "third".into()]
             }
         );
         gate.add_permits(1);
         after.add_permits(1);
         assert_eq!(next(&mut saw).await, Saw::Done("chat".into()));
-        assert!(
-            first.await.unwrap().is_err(),
-            "the stopped turn answers an error"
+        assert_eq!(
+            first.await.unwrap().unwrap().text,
+            "chat heard first + second + third",
+            "the stopped turn's asker is answered by the next one"
         );
         assert_eq!(
             second.await.unwrap().unwrap().text,
-            "chat heard second + third"
+            "chat heard first + second + third"
         );
         assert_eq!(
             third.await.unwrap().unwrap().text,
-            "chat heard second + third"
+            "chat heard first + second + third"
         );
         hub.shutdown().await;
     }
